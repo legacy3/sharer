@@ -1,0 +1,96 @@
+# What has to pass before anything is built, for a push as well as for a release.
+name: Validate
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A workflow that is called does not inherit the environment of its caller.
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Lint and test on Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # GPUI's build script turns this into entity leak checks for the tests. Keep it on the
+      # whole job: a value that changes between steps makes Cargo rebuild GPUI every time.
+      GPUI_LEAK_DETECTION: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Restore Rust validation cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ci-native-v3-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml') }}
+
+      - name: Restore Rulewright
+        id: rulewright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cargo/bin/rulewright
+          key: rulewright-${{ runner.os }}-ubuntu-24.04-0.1.2
+
+      - name: Install Rulewright
+        if: steps.rulewright-cache.outputs.cache-hit != 'true'
+        run: cargo install rulewright --version 0.1.2 --locked
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Check Rulewright guidance
+        run: rulewright --llm > rulewright-report.md
+
+      - name: Enforce Rulewright defaults
+        run: rulewright --strict
+
+      - name: Keep UI test support out of shipped builds
+        shell: bash
+        run: |
+          tree="$(cargo tree --locked --features desktop --target all --edges normal,build --prefix none --format '{p} [{f}]')"
+          if grep -E '^gpui.*[[,](test-support|driver)[],]' <<<"$tree"; then
+            echo "test-only GPUI features reached the desktop build" >&2
+            exit 1
+          fi
+
+      - name: Check the notices about third parties
+        run: python3 .github/scripts/check-notices.py
+
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends desktop-file-utils ffmpeg libasound2-dev libayatana-appindicator3-dev libfontconfig-dev libgbm-dev libgtk-3-dev libpipewire-0.3-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev openbox xvfb
+
+      - name: Check the menu entry for Linux desktops
+        run: desktop-file-validate assets/linux/sharer.desktop
+
+      - name: Lint headless targets
+        run: cargo clippy --locked --profile ci --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
+
+      - name: Test headless targets
+        run: cargo test --locked --profile ci --lib --bins --tests --target x86_64-unknown-linux-gnu
+
+      - name: Lint desktop targets
+        run: cargo clippy --locked --profile ci --features desktop --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
+
+      - name: Lint desktop targets with UI tests
+        run: cargo clippy --locked --profile ci --features driver --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
+
+      - name: Test desktop targets
+        run: cargo test --locked --profile ci --features driver --lib --bins --tests --target x86_64-unknown-linux-gnu
+
+      - name: Test what needs FFmpeg or an X11 desktop
+        run: |
+          xvfb-run --auto-servernum bash -c 'openbox & cargo test --locked --profile ci --features driver --bin ShareR --target x86_64-unknown-linux-gnu -- --ignored --skip managed_download_verifies_the_release_and_installs_a_working_encoder'
+          xvfb-run --auto-servernum cargo test --locked --profile ci --features driver --test clipboard_lifetime --target x86_64-unknown-linux-gnu -- --ignored
