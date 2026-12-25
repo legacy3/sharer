@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use tray_icon::{
-    MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,6 +18,20 @@ pub(super) enum TrayAction {
     ChooseFile,
     OpenCaptureFolder,
     Quit,
+}
+
+/// A click on the icon itself, before it is known to be single or double.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TrayClick {
+    Released,
+    DoubleClicked,
+}
+
+/// What the user did with the icon or with its menu.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum TrayEvent {
+    Menu(TrayAction),
+    Icon(TrayClick),
 }
 
 const FALLBACK_DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
@@ -58,8 +72,9 @@ struct PendingClick {
     expires_at: Instant,
 }
 
+/// Tells a single click from a double click, which always opens the window.
 #[derive(Debug)]
-struct ClickState {
+pub(super) struct ClickState {
     double_click_interval: Duration,
     pending: Option<PendingClick>,
     suppress_double_click_until: Option<Instant>,
@@ -76,12 +91,30 @@ impl ClickState {
         }
     }
 
-    fn take_expired(&mut self, now: Instant) -> Option<TrayAction> {
+    /// Register a click. A single one only counts once no second click followed.
+    pub(super) fn clicked(
+        &mut self,
+        click: TrayClick,
+        now: Instant,
+        configured_action: Option<TrayAction>,
+    ) -> Option<TrayAction> {
+        match click {
+            TrayClick::Released => self.released(now, configured_action),
+            TrayClick::DoubleClicked => self.double_clicked(now),
+        }
+    }
+
+    /// The action of a single click whose waiting time is over.
+    pub(super) fn take_expired(&mut self, now: Instant) -> Option<TrayAction> {
         if self.pending.is_none_or(|pending| pending.expires_at > now) {
             return None;
         }
 
         self.pending.take().and_then(|pending| pending.action)
+    }
+
+    pub(super) const fn has_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     fn released(
@@ -132,10 +165,6 @@ impl ClickState {
 
         Some(TrayAction::Show)
     }
-
-    const fn has_pending(&self) -> bool {
-        self.pending.is_some()
-    }
 }
 
 impl Default for ClickState {
@@ -144,101 +173,141 @@ impl Default for ClickState {
     }
 }
 
+const TOOLTIP: &str = "ShareR";
+const RECORD: &str = "Record region";
+
+/// The icon with and without a running recording.
+#[derive(Clone, Debug)]
+pub(super) struct Icons {
+    pub idle: Icon,
+    pub recording: Icon,
+}
+
+/// The icon and its menu. Dropping it removes both.
 pub(super) struct Tray {
-    _icon: TrayIcon,
-    actions: [(MenuId, TrayAction); 8],
-    click_state: ClickState,
+    icon: TrayIcon,
+    icons: Icons,
+    /// Starts a recording and ends it. Missing where nothing can be recorded.
+    recording: Option<MenuItem>,
 }
 
 impl Tray {
-    pub(super) fn create(icon: tray_icon::Icon) -> Result<Self> {
-        let show = MenuItem::new("Show ShareR", true, None);
-        let region = MenuItem::new("Capture region", true, None);
-        let recording = MenuItem::new("Record region", true, None);
-        let screenshot = MenuItem::new("Capture screenshot", true, None);
-        let clipboard = MenuItem::new("Upload clipboard", true, None);
-        let choose_file = MenuItem::new("Upload file...", true, None);
-        let open_capture_folder = MenuItem::new("Open capture folder", true, None);
-        let quit = MenuItem::new("Quit", true, None);
-        let menu = Menu::new();
+    /// Create the icon on the current thread, which has to run a native event loop.
+    ///
+    /// `report` is called from that event loop.
+    /// Without `can_record` the menu offers no recording.
+    pub(super) fn create(
+        icons: Icons,
+        can_record: bool,
+        report: impl Fn(TrayEvent) + Clone + Send + Sync + 'static,
+    ) -> Result<Self> {
+        const ENTRIES: [Option<(&str, TrayAction)>; 11] = [
+            Some(("Show ShareR", TrayAction::Show)),
+            None,
+            Some(("Capture region", TrayAction::Region)),
+            Some((RECORD, TrayAction::Recording)),
+            Some(("Capture full screen", TrayAction::Screenshot)),
+            Some(("Upload clipboard", TrayAction::Clipboard)),
+            Some(("Upload file…", TrayAction::ChooseFile)),
+            None,
+            Some(("Open capture folder", TrayAction::OpenCaptureFolder)),
+            None,
+            Some(("Quit", TrayAction::Quit)),
+        ];
 
-        menu.append_items(&[
-            &show,
-            &PredefinedMenuItem::separator(),
-            &region,
-            &recording,
-            &screenshot,
-            &clipboard,
-            &choose_file,
-            &PredefinedMenuItem::separator(),
-            &open_capture_folder,
-            &PredefinedMenuItem::separator(),
-            &quit,
-        ])
-        .context("failed to build the tray menu")?;
+        let native_menu = Menu::new();
+        let mut recording = None;
+        let mut actions = Vec::with_capacity(ENTRIES.len());
+        let entries = ENTRIES.into_iter().filter(|entry| {
+            can_record || entry.is_none_or(|(_, action)| action != TrayAction::Recording)
+        });
+
+        for entry in entries {
+            let appended = match entry {
+                Some((label, action)) => {
+                    let item = MenuItem::new(label, true, None);
+
+                    actions.push((item.id().clone(), action));
+
+                    if action == TrayAction::Recording {
+                        recording = Some(item.clone());
+                    }
+
+                    native_menu.append(&item)
+                }
+
+                None => native_menu.append(&PredefinedMenuItem::separator()),
+            };
+
+            appended.context("failed to build the tray menu")?;
+        }
+
+        let report_menu = report.clone();
+
+        // The handlers have to exist before the first event: afterwards the crate keeps
+        // collecting events in a queue that nobody reads.
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            if let Some((_, action)) = actions.iter().find(|(id, _)| *id == event.id) {
+                report_menu(TrayEvent::Menu(*action));
+            }
+        }));
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } => report(TrayEvent::Icon(TrayClick::Released)),
+            TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => report(TrayEvent::Icon(TrayClick::DoubleClicked)),
+            _ => {}
+        }));
+
         let icon = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
+            .with_menu(Box::new(native_menu))
             .with_menu_on_left_click(false)
-            .with_tooltip("ShareR")
-            .with_icon(icon)
+            .with_tooltip(TOOLTIP)
+            .with_icon(icons.idle.clone())
+            .with_icon_as_template(crate::icon::IS_TEMPLATE)
             .build()
             .context("failed to create the system tray icon")?;
 
         Ok(Self {
-            _icon: icon,
-            actions: [
-                (show.id().clone(), TrayAction::Show),
-                (region.id().clone(), TrayAction::Region),
-                (recording.id().clone(), TrayAction::Recording),
-                (screenshot.id().clone(), TrayAction::Screenshot),
-                (clipboard.id().clone(), TrayAction::Clipboard),
-                (choose_file.id().clone(), TrayAction::ChooseFile),
-                (
-                    open_capture_folder.id().clone(),
-                    TrayAction::OpenCaptureFolder,
-                ),
-                (quit.id().clone(), TrayAction::Quit),
-            ],
-            click_state: ClickState::default(),
+            icon,
+            icons,
+            recording,
         })
     }
 
-    #[must_use]
-    pub(super) fn poll(
-        &mut self,
-        left_click_action: Option<TrayAction>,
-        now: Instant,
-    ) -> Option<TrayAction> {
-        if let Ok(event) = MenuEvent::receiver().try_recv() {
-            return self
-                .actions
-                .iter()
-                .find_map(|(id, action)| (event.id == *id).then_some(*action));
+    /// Say whether a recording runs, because the window may be away meanwhile.
+    ///
+    /// Call it on the thread that has created the icon.
+    pub(super) fn show_recording(&self, is_recording: bool) {
+        let (label, tooltip, icon) = if is_recording {
+            (
+                "Stop recording",
+                "ShareR is recording",
+                &self.icons.recording,
+            )
+        } else {
+            (RECORD, TOOLTIP, &self.icons.idle)
+        };
+
+        if let Some(item) = &self.recording {
+            item.set_text(label);
         }
 
-        if let Some(action) = self.click_state.take_expired(now) {
-            return Some(action);
-        }
-
-        TrayIconEvent::receiver()
-            .try_iter()
-            .find_map(|event| match event {
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } => self.click_state.released(now, left_click_action),
-                TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                } => self.click_state.double_clicked(now),
-                _ => None,
-            })
-    }
-
-    #[must_use]
-    pub(super) const fn has_pending_click(&self) -> bool {
-        self.click_state.has_pending()
+        let icon = Some(icon.clone());
+        // The menu says it as well. Not every tray can show another icon, or has a tooltip.
+        #[cfg(target_os = "macos")]
+        let _ = self
+            .icon
+            .set_icon_with_as_template(icon, crate::icon::IS_TEMPLATE);
+        // That function does nothing on other systems.
+        #[cfg(not(target_os = "macos"))]
+        let _ = self.icon.set_icon(icon);
+        let _ = self.icon.set_tooltip(Some(tooltip));
     }
 }
 

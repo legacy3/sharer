@@ -1,1182 +1,785 @@
-//! Interactive region selection and recording controls.
+//! Region selection for screenshots and recordings.
+//!
+//! This module decides when a selection may start, and what a selected rectangle means.
+//! A screenshot is cut out of the desktop as it was then, and only a recording looks at it again.
+//! The overlay windows belong to the interface.
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+use std::process::{Child, Command, Output, Stdio};
 use std::{
-    cell::{Cell, RefCell},
     path::PathBuf,
-    rc::Rc,
-    sync::{
-        Arc,
-        mpsc::{self, Sender},
-    },
-    time::Duration,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
 };
 
-#[cfg(target_os = "macos")]
-use std::process::Command;
-
-#[cfg(target_os = "macos")]
 use anyhow::{Context as _, Result};
-use num_traits::ToPrimitive as _;
-use slint::ComponentHandle as _;
-use slint::winit_030::WinitWindowAccessor as _;
-
-use crate::{AppWindow, RegionWindow, views};
+use gpui_kit::{App, RenderImage, Task};
+#[cfg(any(target_os = "macos", all(test, unix)))]
+use rustix::process::{Pid, Signal, kill_process};
 #[cfg(target_os = "macos")]
 use sharer::upload::UploadPayload;
 use sharer::{
-    capture,
-    config::{CaptureResolution, RecordingFormat, ResizeQuality},
-    upload::UploadCancellation,
+    capture::{
+        self, Canceled, CaptureColorMode, CapturedScreen, FrozenLight, NormalizedRegion,
+        RegionPixels,
+    },
+    config::{CaptureNameMode, CaptureNamingConfig, CaptureResolution, RecordingFormat},
+    presentation::by_system,
+    validate_recording_fps, validate_recording_gib, validate_recording_seconds,
 };
 
 use super::{
-    CAPTURE_HIDE_DELAY, FailureStage, Job, JobSource, RecordingControl, UploadOptions,
-    begin_artifact_attempt, present_error, upload_status_detail, valid_window_lifetime,
-    valid_window_upload_target,
+    capture::{WORKER_STOPPED, capture_upload_options, color_mode},
+    desktop::{Desktop, Effect},
+    fault::{FAULT, contained},
+    held::CaptureUpload,
+    job::{FailureStage, Job, JobSource, UploadOptions},
+    landing::Cut,
+    settings,
+    state::{RecordingWork, SelectionPurpose, ShortcutSlot, Status, Tone, WindowPresence, Work},
+};
+use crate::{
+    tray::TrayAction,
+    ui::{
+        picture::render_image,
+        selection::{Decision, Selection},
+    },
 };
 
+pub(super) const DISPLAY_GONE: &str = "the selected display is no longer available";
+/// How often somebody looks whether the selection tool of macOS has ended.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const TOOL_CHECK: Duration = Duration::from_millis(20);
+/// So many checks it may take to leave by itself, which is half a second.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const LAST_CHECKS: u32 = 25;
+
+/// Validated options that stay fixed while the user drags a rectangle.
 #[derive(Clone, Debug)]
-struct RegionUpload {
+pub(crate) struct RegionRequest {
+    pub purpose: SelectionPurpose,
+    pub color_mode: CaptureColorMode,
+    pub capture_resolution: CaptureResolution,
+    pub naming: CaptureNamingConfig,
+    pub save_directory: Option<PathBuf>,
+    /// The window was on screen and has to come back afterwards.
+    pub restore_window: bool,
     upload: Option<UploadOptions>,
-    filename_stem: String,
-    use_snapped_window_name: bool,
-    recording_fps: u32,
-    recording_max_seconds: u32,
-    recording_max_gib: u32,
-    recording_format: RecordingFormat,
-    capture_resolution: CaptureResolution,
-    resize_quality: ResizeQuality,
-    save_directory: Option<PathBuf>,
+    recording: RecordingLimits,
     remove_exif: bool,
-    restore_window: bool,
-    purpose: RegionPurpose,
-    cancellation: Arc<UploadCancellation>,
+    copy_image: bool,
 }
 
-#[derive(Clone, Debug)]
-enum RegionPurpose {
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    Screenshot,
-    Recording(RecordingControl),
+#[derive(Clone, Copy, Debug)]
+struct RecordingLimits {
+    frames_per_second: u32,
+    max_seconds: u32,
+    max_gib: u32,
+    format: RecordingFormat,
+    shows_pointer: bool,
 }
 
-#[cfg(not(target_os = "macos"))]
-pub(super) fn start_screenshot(
-    window: &AppWindow,
-    sender: Sender<Job>,
-    cancellation: Arc<UploadCancellation>,
-) {
-    begin_region_selection(window, sender, RegionPurpose::Screenshot, cancellation);
+/// A frozen desktop to select from, with the name a capture of it will get.
+#[derive(Debug)]
+pub(crate) struct RegionSources {
+    /// The displays without their pixels, which are in `images` and `lights`.
+    pub screens: Vec<CapturedScreen>,
+    /// What the overlays show. A screenshot is cut out of it.
+    pub images: Vec<Arc<RenderImage>>,
+    /// What the overlay of an HDR display cannot show.
+    pub lights: Vec<Option<FrozenLight>>,
+    pub filename_stem: String,
 }
 
-#[cfg(target_os = "macos")]
-pub(super) fn start_screenshot(
-    window: &AppWindow,
-    sender: Sender<Job>,
-    cancellation: Arc<UploadCancellation>,
-) {
-    if window.get_busy() {
-        return;
+impl RegionRequest {
+    /// Freeze every display. Blocks, so this belongs on a background thread.
+    pub(crate) fn capture_sources(&self) -> Result<RegionSources> {
+        let screens = capture::freeze_displays()?;
+        let filename_stem = crate::naming::screenshot_stem(&self.naming)?;
+
+        Ok(self.prepare(screens, filename_stem))
     }
 
-    if window.get_auto_upload_captures() {
-        if valid_window_lifetime(window).is_none() || valid_window_upload_target(window).is_none() {
-            return;
-        }
-    } else if !window.get_save_captures() {
-        present_error(
-            window,
-            FailureStage::Settings,
-            super::CAPTURE_OUTPUT_REQUIRED,
-        );
+    /// Cut the chosen region out of the frozen desktop, on a background thread.
+    ///
+    /// `window` is where the content of the hidden window begins. The picture flies there.
+    /// Whoever opens the window during a recording sees the picture, also much later.
+    pub(crate) fn cut_out(
+        &self,
+        selection: &Selection,
+        decision: Decision,
+        lights: Vec<Option<FrozenLight>>,
+        window: Option<(i32, i32)>,
+        cx: &App,
+    ) -> Option<Task<Result<CutOut>>> {
+        let Decision::Chosen { screen, region } = decision else {
+            return None;
+        };
 
-        return;
+        let found = (|| {
+            let image = selection.picture(screen, cx).context(DISPLAY_GONE)?;
+            let display = selection.screens().get(screen).context(DISPLAY_GONE)?;
+
+            Ok((
+                image,
+                display.part(region)?,
+                display.desktop_region(region)?,
+            ))
+        })();
+        let (image, part, place) = match found {
+            Ok(found) => found,
+            Err(error) => return Some(Task::ready(Err(error))),
+        };
+        let color_mode = self.color_mode;
+        let is_seen = self.restore_window || self.purpose == SelectionPurpose::Recording;
+        let work = move || {
+            // The light of the other displays is released before anything new is made.
+            let light = lights.into_iter().nth(screen).flatten();
+            let shown = image.as_bytes(0).context(DISPLAY_GONE)?;
+            let pixels = RegionPixels::cut(part, shown, light, color_mode)?;
+
+            drop(image);
+            let landing = is_seen.then(|| Cut::new(pixels.picture(), place, window));
+
+            Ok(CutOut { pixels, landing })
+        };
+
+        Some(answered(cx, work))
     }
 
-    let settings = (|| {
-        let naming = views::settings::naming_from_window(window)?;
-        let filename_stem = crate::naming::screenshot_stem(&naming)?;
-        let save_directory = views::settings::configured_capture_directory(window)?;
+    /// Let the selection tool of macOS take the picture. Blocks until the user has decided.
+    ///
+    /// The space bar changes there from a region to a window.
+    /// A window comes without its shadow, as on the other systems.
+    /// Its surroundings would be black wherever a host or a program ignores transparency.
+    ///
+    /// Returns `None` when the selection was canceled, there or by closing `withdrawn`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn capture_natively(
+        &self,
+        withdrawn: &mpsc::Receiver<()>,
+    ) -> Result<Option<UploadPayload>> {
+        let filename_stem = crate::naming::screenshot_stem(&self.naming)?;
+        let directory = tempfile::Builder::new()
+            .prefix("sharer-capture-")
+            .tempdir()
+            .context("failed to create a temporary capture directory")?;
+        let path = directory.path().join("capture.png");
+        let mut tool = Command::new("/usr/sbin/screencapture");
 
-        Ok::<_, anyhow::Error>((filename_stem, save_directory))
-    })();
-    let (filename_stem, save_directory) = match settings {
-        Ok(settings) => settings,
+        tool.args(["-i", "-o", "-x", "-t", "png"]).arg(&path);
 
-        Err(error) => {
-            present_error(window, FailureStage::Settings, &format!("{error:#}"));
+        let Some(output) = run_until_withdrawn(&mut tool, withdrawn)
+            .context("failed to launch the macOS capture tool")?
+        else {
+            return Ok(None);
+        };
 
-            return;
+        if path.is_file() {
+            let mut payload = UploadPayload::from_generated_path(&path)
+                .context("failed to read the screenshot produced by macOS")?;
+
+            anyhow::ensure!(!payload.is_empty(), "macOS produced an empty screenshot");
+            payload.filename = capture::named_capture_filename(&filename_stem, &payload.filename);
+
+            return Ok(Some(payload));
         }
-    };
-    let restore_window = window.window().is_visible() && !window.window().is_minimized();
 
-    begin_selection_activity(window, "Drag to capture a region, or press Esc to cancel");
-    let _ = window.hide();
-    let main_window = window.as_weak();
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
 
-    slint::Timer::single_shot(CAPTURE_HIDE_DELAY, move || {
-        let event_window = main_window.clone();
-        let event_sender = sender.clone();
-        let event_cancellation = Arc::clone(&cancellation);
-        let spawn_result = std::thread::Builder::new()
-            .name("sharer-macos-capture".to_owned())
-            .spawn(move || {
-                let result = native_macos_screenshot();
+        anyhow::ensure!(message.is_empty(), "macOS capture failed: {message}");
 
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(window) = event_window.upgrade() else {
-                        return;
-                    };
-
-                    match result {
-                        Ok(Some(mut payload)) => {
-                            payload.filename =
-                                capture::named_capture_filename(&filename_stem, &payload.filename);
-                            window.set_busy(false);
-                            restore_window_if_needed(&window, restore_window);
-                            super::queue_capture_job(
-                                &window,
-                                &event_sender,
-                                JobSource::Prepared {
-                                    payload,
-                                    save_directory,
-                                },
-                                event_cancellation,
-                            );
-                        }
-
-                        Ok(None) => {
-                            cancel_region_selection(&window, restore_window);
-                        }
-
-                        Err(error) => {
-                            restore_window_if_needed(&window, restore_window);
-                            present_error(&window, FailureStage::Capture, &format!("{error:#}"));
-                        }
-                    }
-                });
-            });
-
-        if let Err(error) = spawn_result {
-            if let Some(window) = main_window.upgrade() {
-                restore_window_if_needed(&window, restore_window);
-                present_error(
-                    &window,
-                    FailureStage::Capture,
-                    &format!("failed to start the macOS capture tool: {error}"),
-                );
-            }
-        }
-    });
-}
-
-#[cfg(target_os = "macos")]
-fn native_macos_screenshot() -> Result<Option<UploadPayload>> {
-    let directory = tempfile::Builder::new()
-        .prefix("sharer-capture-")
-        .tempdir()
-        .context("failed to create a temporary capture directory")?;
-    let path = directory.path().join("capture.png");
-    let output = Command::new("/usr/sbin/screencapture")
-        .args(["-i", "-s", "-x", "-t", "png"])
-        .arg(&path)
-        .output()
-        .context("failed to launch the macOS capture tool")?;
-
-    if path.is_file() {
-        let payload = UploadPayload::from_generated_path(&path)
-            .context("failed to read the screenshot produced by macOS")?;
-
-        anyhow::ensure!(!payload.is_empty(), "macOS produced an empty screenshot");
-
-        return Ok(Some(payload));
-    }
-
-    let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-
-    if message.is_empty() {
         Ok(None)
-    } else {
-        anyhow::bail!("macOS capture failed: {message}")
+    }
+
+    /// Turn the selected rectangle into a job for the worker.
+    ///
+    /// A screenshot is its `cut_out`. A recording begins from here on, also without one.
+    pub(crate) fn choose(
+        &self,
+        screen: &CapturedScreen,
+        region: NormalizedRegion,
+        filename_stem: &str,
+        cut_out: Option<Result<CutOut>>,
+    ) -> Result<RegionChoice> {
+        let filename_stem = if self.naming.mode == CaptureNameMode::ActiveWindow
+            && let Some(title) = screen.window_title_for_region(region)
+        {
+            crate::naming::window_title_stem(title)
+        } else {
+            filename_stem.to_owned()
+        };
+        let (target, landing) = match self.purpose {
+            SelectionPurpose::Screenshot => {
+                let CutOut { pixels, landing } = cut_out.context(DISPLAY_GONE)??;
+
+                (RegionTarget::Screenshot(pixels), landing)
+            }
+
+            SelectionPurpose::Recording => (
+                RegionTarget::Recording(screen.chosen_region(region)?),
+                cut_out
+                    .and_then(Result::ok)
+                    .and_then(|cut_out| cut_out.landing),
+            ),
+        };
+
+        Ok(RegionChoice {
+            filename_stem,
+            target,
+            landing,
+        })
+    }
+
+    /// Hand every pixel to the overlay that shows it, so that nothing is held twice.
+    fn prepare(&self, mut screens: Vec<CapturedScreen>, filename_stem: String) -> RegionSources {
+        let is_screenshot = self.purpose == SelectionPurpose::Screenshot;
+        let lights = screens
+            .iter_mut()
+            // A recording films the desktop later, so the light of this moment is of no use.
+            .map(|screen| screen.take_light().filter(|_| is_screenshot))
+            .collect();
+        let images = screens
+            .iter_mut()
+            .map(|screen| render_image(screen.take_preview()))
+            .collect();
+
+        RegionSources {
+            screens,
+            images,
+            lights,
+            filename_stem,
+        }
     }
 }
 
-fn recording_limits(window: &AppWindow, purpose: &RegionPurpose) -> Option<(u32, u32, u32)> {
-    if matches!(purpose, RegionPurpose::Screenshot) {
-        return Some((
-            sharer::MIN_RECORDING_FPS,
-            sharer::DEFAULT_RECORDING_SECONDS,
-            sharer::DEFAULT_RECORDING_GIB,
+/// Wait for the end of a program, or end it once `withdrawn` closes.
+///
+/// Returns `None` if it had to be ended.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn run_until_withdrawn(
+    program: &mut Command,
+    withdrawn: &mpsc::Receiver<()>,
+) -> std::io::Result<Option<Output>> {
+    let mut child = program
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    while child.try_wait()?.is_none() {
+        let word = withdrawn.recv_timeout(TOOL_CHECK);
+        let is_withdrawn = word == Err(mpsc::RecvTimeoutError::Disconnected);
+
+        // It may have ended meanwhile. What was chosen before the withdrawal is kept,
+        // as it is with the overlays.
+        if is_withdrawn && child.try_wait()?.is_none() {
+            end(&mut child)?;
+
+            return Ok(None);
+        }
+    }
+
+    child.wait_with_output().map(Some)
+}
+
+/// Ask a program to leave, and end it if it does not listen.
+///
+/// It gets the signal of Ctrl+C in a terminal, which not every program follows.
+/// Apple does not say what its own tool does with it.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn end(program: &mut Child) -> std::io::Result<()> {
+    kill_process(Pid::from_child(program), Signal::INT)?;
+
+    for _ in 0..LAST_CHECKS {
+        if program.try_wait()?.is_some() {
+            return Ok(());
+        }
+
+        std::thread::sleep(TOOL_CHECK);
+    }
+
+    program.kill()?;
+    program.wait().map(drop)
+}
+
+/// The chosen part of the frozen desktop. Everything else of it can be released.
+#[derive(Debug)]
+pub(crate) struct CutOut {
+    /// What the worker turns into the file of a screenshot.
+    pub(super) pixels: RegionPixels,
+    /// What the window shows until the file is there. Nothing without a window.
+    pub(super) landing: Option<Cut>,
+}
+
+/// A selection that a shortcut has ended, outside of its overlays.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Withdrawal {
+    /// The capture that somebody wants instead.
+    next: Option<TrayAction>,
+    /// The window still has to come back after that capture.
+    is_window_owed: bool,
+}
+
+/// The confirmed rectangle.
+#[derive(Debug)]
+pub(crate) struct RegionChoice {
+    filename_stem: String,
+    target: RegionTarget,
+    landing: Option<Cut>,
+}
+
+impl RegionChoice {
+    /// The region, if it is for a recording.
+    pub(super) const fn recorded(&self) -> Option<capture::DesktopRegion> {
+        match &self.target {
+            RegionTarget::Screenshot(_) => None,
+            RegionTarget::Recording(chosen) => Some(chosen.region()),
+        }
+    }
+}
+
+/// Why nothing can be recorded where [`Abilities::records`](super::state::Abilities) is off.
+pub(crate) const NO_RECORDING: &str = "Recording needs an X11 session on this desktop";
+
+#[derive(Debug)]
+enum RegionTarget {
+    Screenshot(RegionPixels),
+    Recording(capture::ChosenRegion),
+}
+
+impl Desktop {
+    /// Let the user drag a rectangle and capture it.
+    pub(crate) fn capture_region(&mut self) {
+        if self.can_start_job() && self.may_see_screen() {
+            self.select_region(SelectionPurpose::Screenshot);
+        }
+    }
+
+    /// Start a recording, or stop the running one.
+    pub(crate) fn toggle_recording(&mut self) {
+        if let Some(stop) = self.recording_stop.take() {
+            // A worker that has just stopped by itself reports the result on its own.
+            let _ = stop.send(());
+
+            self.finish_recording();
+
+            return;
+        }
+
+        if !self.can_start_job() || !self.may_see_screen() {
+            return;
+        }
+
+        if !self.state.abilities.records {
+            self.fail(FailureStage::Capture, NO_RECORDING);
+
+            return;
+        }
+
+        if self.config.recording_format == RecordingFormat::Mp4
+            && crate::recording::ffmpeg::find().is_none()
+        {
+            self.offer_encoder();
+
+            return;
+        }
+
+        self.select_region(SelectionPurpose::Recording);
+    }
+
+    /// No more frames are taken. What happens to the file was decided when it started.
+    pub(super) fn finish_recording(&mut self) {
+        let Work::Recording(recording) = self.state.work else {
+            return;
+        };
+
+        self.withdraw_wait();
+        self.pending.recorded = Some(recording.started.elapsed().min(recording.limit));
+        self.state.work = Work::Encoding;
+
+        if !self.shows_latest() {
+            // Whoever opens the window from now on sees the file itself.
+            self.give_up_landing();
+        }
+
+        self.tell(Status::new(
+            Tone::Working,
+            "Finishing recording…",
+            if recording.uploads {
+                "ShareR then uploads it."
+            } else {
+                by_system(
+                    "ShareR then saves it on this Mac.",
+                    "ShareR then saves it on this PC.",
+                )
+            },
         ));
     }
 
-    let fps = match views::settings::validated_recording_fps(window) {
-        Ok(fps) => fps,
-
-        Err(error) => {
-            present_error(window, FailureStage::Settings, &error.to_string());
-
-            return None;
-        }
-    };
-    let seconds = match views::settings::validated_recording_seconds(window) {
-        Ok(seconds) => seconds,
-
-        Err(error) => {
-            present_error(window, FailureStage::Settings, &error.to_string());
-
-            return None;
-        }
-    };
-    let gib = match views::settings::validated_recording_gib(window) {
-        Ok(gib) => gib,
-
-        Err(error) => {
-            present_error(window, FailureStage::Settings, &error.to_string());
-
-            return None;
-        }
-    };
-
-    Some((fps, seconds, gib))
-}
-
-fn begin_region_selection(
-    window: &AppWindow,
-    sender: Sender<Job>,
-    purpose: RegionPurpose,
-    cancellation: Arc<UploadCancellation>,
-) {
-    if window.get_busy() {
-        return;
-    }
-
-    if !window.get_auto_upload_captures() && !window.get_save_captures() {
-        present_error(
-            window,
-            FailureStage::Settings,
-            super::CAPTURE_OUTPUT_REQUIRED,
+    /// The shortcut of a selection also ends it, and another capture takes its place.
+    ///
+    /// Returns whether that is so. Nothing else happens during a selection.
+    pub(super) fn withdraw_selection(&mut self, action: TrayAction) -> bool {
+        let Work::Selecting(purpose) = self.state.work else {
+            return false;
+        };
+        let own = match purpose {
+            SelectionPurpose::Screenshot => TrayAction::Region,
+            SelectionPurpose::Recording => TrayAction::Recording,
+        };
+        let is_capture = matches!(
+            action,
+            TrayAction::Region | TrayAction::Recording | TrayAction::Screenshot
         );
 
-        return;
+        let is_another = is_capture && action != own;
+
+        if is_capture {
+            // Whoever has started `ShareR` for this region does not wait for it any more.
+            self.pending.owed = None;
+            self.withdraw_for(is_another.then_some(action));
+        }
+
+        is_another
     }
 
-    let upload = if window.get_auto_upload_captures() {
-        let Some(lifetime_seconds) = valid_window_lifetime(window) else {
-            return;
-        };
-        let Some(uploader) = valid_window_upload_target(window) else {
-            return;
-        };
-
-        Some(UploadOptions {
-            uploader,
-            lifetime_seconds,
-            require_tor: window.get_require_tor(),
-            copy_link: window.get_copy_link_after_upload(),
-        })
-    } else {
-        None
-    };
-    let Some((recording_fps, recording_max_seconds, recording_max_gib)) =
-        recording_limits(window, &purpose)
-    else {
-        return;
-    };
-    let Ok(naming) = views::settings::naming_from_window(window) else {
-        present_error(
-            window,
-            FailureStage::Settings,
-            "Choose a valid screenshot name",
-        );
-
-        return;
-    };
-    let use_snapped_window_name = naming.mode == sharer::config::CaptureNameMode::ActiveWindow;
-    let save_directory = match views::settings::configured_capture_directory(window) {
-        Ok(directory) => directory,
-
-        Err(error) => {
-            present_error(window, FailureStage::Settings, &error.to_string());
-
-            return;
-        }
-    };
-    let color_mode = capture_color_mode(window);
-    let capture_resolution = capture_resolution(window);
-    let restore_window = window.window().is_visible() && !window.window().is_minimized();
-
-    begin_selection_activity(window, "Drag across the preview  -  press Esc to cancel");
-    let _ = window.hide();
-    let main_window = window.as_weak();
-
-    slint::Timer::single_shot(CAPTURE_HIDE_DELAY, move || {
-        let capture = capture::capture_region_sources(color_mode, capture_resolution);
-        let Some(window) = main_window.upgrade() else {
-            return;
-        };
-        let filename_stem = match crate::naming::screenshot_stem(&naming) {
-            Ok(stem) => stem,
-
-            Err(error) => {
-                restore_window_if_needed(&window, restore_window);
-
-                present_error(&window, FailureStage::Settings, &error.to_string());
-
-                return;
-            }
-        };
-
-        match capture {
-            Ok(screens) => show_region_selectors(
-                &window,
-                &sender,
-                screens,
-                &RegionUpload {
-                    upload,
-                    filename_stem,
-                    use_snapped_window_name,
-                    recording_fps,
-                    recording_max_seconds,
-                    recording_max_gib,
-                    recording_format: views::settings::recording_format(&window),
-                    capture_resolution,
-                    resize_quality: resize_quality(&window),
-                    save_directory,
-                    remove_exif: window.get_remove_exif(),
-                    restore_window,
-                    purpose,
-                    cancellation,
-                },
-            ),
-
-            Err(error) => {
-                restore_window_if_needed(&window, restore_window);
-
-                present_error(&window, FailureStage::Capture, &format!("{error:#}"));
-            }
-        }
-    });
-}
-
-pub(super) fn capture_color_mode(window: &AppWindow) -> capture::CaptureColorMode {
-    if window.get_force_sdr_captures() {
-        capture::CaptureColorMode::Sdr
-    } else {
-        capture::CaptureColorMode::Automatic
-    }
-}
-
-pub(super) fn capture_resolution(window: &AppWindow) -> CaptureResolution {
-    CaptureResolution::from_index(window.get_capture_resolution()).unwrap_or_default()
-}
-
-pub(super) fn resize_quality(window: &AppWindow) -> ResizeQuality {
-    ResizeQuality::from_index(window.get_resize_quality()).unwrap_or_default()
-}
-
-pub(super) fn snap_changed(last: &Cell<Option<[f32; 4]>>, next: Option<[f32; 4]>) -> bool {
-    if last.get() == next {
-        false
-    } else {
-        last.set(next);
-        true
-    }
-}
-
-fn show_region_selectors(
-    main_window: &AppWindow,
-    sender: &Sender<Job>,
-    screens: Vec<capture::CapturedScreen>,
-    upload: &RegionUpload,
-) {
-    let holders = Rc::new(RefCell::new(Vec::<RegionWindow>::new()));
-
-    for screen in screens {
-        let selector = match RegionWindow::new() {
-            Ok(selector) => selector,
-
-            Err(error) => {
-                dismiss_region_selectors(&holders);
-                restore_window_if_needed(main_window, upload.restore_window);
-
-                present_error(
-                    main_window,
-                    FailureStage::Capture,
-                    &format!("failed to create region selector: {error}"),
-                );
-
-                return;
-            }
-        };
-        let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-            screen.preview().as_raw(),
-            screen.preview().width(),
-            screen.preview().height(),
-        );
-
-        selector.set_capture_image(slint::Image::from_rgba8(pixels));
-        selector.set_selection_instruction(
-            match &upload.purpose {
-                RegionPurpose::Screenshot => "Drag to capture  -  click a window  -  Esc to cancel",
-
-                RegionPurpose::Recording(_) => {
-                    "Drag to record  -  click a window  -  Esc to cancel"
-                }
-            }
-            .into(),
-        );
-        let (x, y) = screen.selector_position();
-        let (width, height) = screen.selector_dimensions();
-
-        // X11 needs the signed physical origin in its initial placement hints.
-        // Unlike size, Slint preserves a pre-creation physical position as-is.
-        // Wayland ignores this unsupported positioning request.
-        #[cfg(target_os = "linux")]
-        selector
-            .window()
-            .set_position(slint::PhysicalPosition::new(x, y));
-
-        let screen = Rc::new(screen);
-
-        wire_region_hover(
-            &selector,
-            Rc::clone(&screen),
-            #[cfg(target_os = "linux")]
-            main_window.as_weak(),
-        );
-
-        let holders_for_selection = Rc::clone(&holders);
-        let main_weak = main_window.as_weak();
-        let sender = sender.clone();
-        let upload_for_selection = (*upload).clone();
-
-        selector.on_selected(move |x, y, width, height| {
-            handle_region_selection(
-                [x, y, width, height],
-                &screen,
-                &holders_for_selection,
-                &main_weak,
-                &sender,
-                upload_for_selection.clone(),
-            );
-        });
-
-        wire_region_cancel(&selector, main_window, &holders, upload.restore_window);
-        wire_region_close(&selector);
-
-        holders.borrow_mut().push(selector.clone_strong());
-
-        if let Err(error) = show_selector_when_ready(
-            selector,
-            main_window.as_weak(),
-            Rc::clone(&holders),
-            upload.restore_window,
-            (x, y, width, height),
-        ) {
-            restore_window_if_needed(main_window, upload.restore_window);
-            dismiss_region_selectors(&holders);
-
-            present_error(
-                main_window,
-                FailureStage::Capture,
-                &format!("failed to initialize region selector: {error}"),
-            );
-
-            return;
-        }
-    }
-}
-
-fn show_selector_when_ready(
-    selector: RegionWindow,
-    main_window: slint::Weak<AppWindow>,
-    holders: Rc<RefCell<Vec<RegionWindow>>>,
-    restore_window: bool,
-    bounds: (i32, i32, u32, u32),
-) -> Result<(), slint::EventLoopError> {
-    slint::spawn_local(async move {
-        // Before native creation Slint stores requested physical dimensions as
-        // logical dimensions at scale 1. Wait for the actual monitor scale so a
-        // 2200-pixel screen never becomes a 4400-pixel overlay at 200% scaling.
-        let initialized = selector.window().winit_window().await;
-
-        // Another monitor's selector may have been cancelled while this one
-        // initialized. Never show a new overlay after the group was dismissed.
-        if holders.borrow().is_empty() {
-            return;
-        }
-
-        let result = async {
-            #[cfg(target_os = "linux")]
-            let native_window = initialized?;
-
-            #[cfg(not(target_os = "linux"))]
-            initialized?;
-
-            let (x, y, width, height) = bounds;
-
-            selector
-                .window()
-                .set_position(slint::PhysicalPosition::new(x, y));
-            selector
-                .window()
-                .set_size(slint::PhysicalSize::new(width, height));
-
-            #[cfg(target_os = "linux")]
-            wait_for_x11_selector_size(&selector, &native_window, &holders, width, height).await?;
-
-            if holders.borrow().is_empty() {
-                return Ok(());
-            }
-
-            #[cfg(target_os = "linux")]
-            if is_x11_window(&native_window) {
-                // Slint intentionally restores decorations for native
-                // fullscreen windows. A managed, monitor-sized X11 overlay
-                // keeps no-frame stable through every property update.
-                selector.set_keep_above(true);
-                selector.show()?;
-                wait_for_x11_selector_visibility(&native_window, &holders).await?;
-
-                if !holders.borrow().is_empty() {
-                    // Reassert the level after mapping so the WM observes it
-                    // even if it ignored the pre-map EWMH state request.
-                    native_window.set_window_level(
-                        slint::winit_030::winit::window::WindowLevel::AlwaysOnTop,
-                    );
-                    native_window.focus_window();
-                    native_window.request_redraw();
-                }
-
-                return Ok(());
-            }
-
-            #[cfg(target_os = "linux")]
-            selector.show()?;
-
-            stabilize_selector_on_monitor(&selector, x, y, width, height);
-
-            #[cfg(not(target_os = "linux"))]
-            selector.show()?;
-
-            Ok::<_, slint::PlatformError>(())
-        }
-        .await;
-
-        if let Err(error) = result {
-            dismiss_region_selectors(&holders);
-
-            if let Some(main_window) = main_window.upgrade() {
-                restore_window_if_needed(&main_window, restore_window);
-                present_error(
-                    &main_window,
-                    FailureStage::Capture,
-                    &format!("failed to show region selector: {error}"),
-                );
-            }
-        }
-    })?;
-
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn is_x11_window(native_window: &slint::winit_030::winit::window::Window) -> bool {
-    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-
-    native_window.window_handle().is_ok_and(|handle| {
-        matches!(
-            handle.as_raw(),
-            RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)
-        )
-    })
-}
-
-#[cfg(target_os = "linux")]
-async fn wait_for_x11_selector_size(
-    selector: &RegionWindow,
-    native_window: &slint::winit_030::winit::window::Window,
-    holders: &Rc<RefCell<Vec<RegionWindow>>>,
-    width: u32,
-    height: u32,
-) -> Result<(), slint::PlatformError> {
-    use std::{future::poll_fn, task::Poll, time::Instant};
-
-    // Wayland may acknowledge size only after mapping. Only X11 needs this
-    // wait: its resize request returns before Slint processes native Resized.
-    if !is_x11_window(native_window) {
-        return Ok(());
+    /// End a running selection, because nobody waits for its picture any more.
+    pub(super) fn leave_selection(&mut self) {
+        self.withdraw_for(None);
     }
 
-    let expected = slint::PhysicalSize::new(width, height);
-    let deadline = Instant::now() + Duration::from_secs(2);
+    /// Whether a shortcut has ended the selection while its overlays were not there.
+    pub(crate) const fn is_selection_withdrawn(&self) -> bool {
+        self.withdrawal.is_some()
+    }
 
-    poll_fn(|context| {
-        if holders.borrow().is_empty() {
-            return Poll::Ready(Ok(()));
+    /// The user left the overlay without choosing anything.
+    pub(crate) fn region_cancelled(&mut self, request: &RegionRequest) {
+        self.state.work = Work::Idle;
+
+        if self.pending.quit.take().is_some() {
+            self.withdrawal = None;
+
+            return self.quit_unless_drafting();
         }
 
-        let native_size = native_window.inner_size();
-
-        if selector.window().size() == expected
-            && native_size.width == width
-            && native_size.height == height
+        if let Some(next) = self
+            .withdrawal
+            .take()
+            .and_then(|withdrawal| withdrawal.next)
         {
-            return Poll::Ready(Ok(()));
-        }
+            self.withdrawal = Some(Withdrawal {
+                next: None,
+                is_window_owed: request.restore_window,
+            });
+            self.run(next);
+            self.withdrawal = None;
 
-        if Instant::now() >= deadline {
-            return Poll::Ready(Err(slint::PlatformError::from(
-                "the X11 region selector did not reach the monitor size in time",
-            )));
-        }
-
-        let waker = context.waker().clone();
-
-        slint::Timer::single_shot(Duration::from_millis(16), move || waker.wake());
-
-        Poll::Pending
-    })
-    .await
-}
-
-#[cfg(target_os = "linux")]
-async fn wait_for_x11_selector_visibility(
-    native_window: &slint::winit_030::winit::window::Window,
-    holders: &Rc<RefCell<Vec<RegionWindow>>>,
-) -> Result<(), slint::PlatformError> {
-    use std::{future::poll_fn, task::Poll, time::Instant};
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-
-    // Winit ignores X11 focus_window until VisibilityNotify acknowledges map.
-    // Wait for that state, never a fixed delay, and stop if any selector closes.
-    poll_fn(|context| {
-        if holders.borrow().is_empty() || native_window.is_visible() == Some(true) {
-            return Poll::Ready(Ok(()));
-        }
-
-        if Instant::now() >= deadline {
-            return Poll::Ready(Err(slint::PlatformError::from(
-                "the X11 region selector did not become visible in time",
-            )));
-        }
-
-        let waker = context.waker().clone();
-
-        slint::Timer::single_shot(Duration::from_millis(16), move || waker.wake());
-
-        Poll::Pending
-    })
-    .await
-}
-
-fn handle_region_selection(
-    coordinates: [f32; 4],
-    screen: &capture::CapturedScreen,
-    holders: &Rc<RefCell<Vec<RegionWindow>>>,
-    main_window: &slint::Weak<AppWindow>,
-    sender: &Sender<Job>,
-    mut upload: RegionUpload,
-) {
-    let region = capture::NormalizedRegion::new(coordinates);
-
-    if upload.use_snapped_window_name
-        && let Some(title) = screen.window_title_for_region(region)
-    {
-        upload.filename_stem = crate::naming::window_title_stem(title);
-    }
-
-    let schedule = |action: Box<dyn FnOnce(&AppWindow)>| {
-        let main_window = main_window.clone();
-
-        dismiss_region_selectors_then(holders, move || {
-            if let Some(window) = main_window.upgrade() {
-                action(&window);
+            if !self.state.work.is_busy() {
+                self.restore_window(request);
             }
-        });
-    };
-    let selected = match upload.purpose.clone() {
-        RegionPurpose::Screenshot => screen
-            .selected_region_capture(region)
-            .map(RegionSelection::Screenshot),
-
-        RegionPurpose::Recording(recording_stop) => screen
-            .desktop_region(region)
-            .map(|region| RegionSelection::Recording(region, recording_stop)),
-    };
-    let selected = match selected {
-        Ok(selected) => selected,
-
-        Err(error) => {
-            let restore_window = upload.restore_window;
-
-            schedule(Box::new(move |window| {
-                restore_window_if_needed(window, restore_window);
-                present_error(window, FailureStage::Capture, &format!("{error:#}"));
-            }));
 
             return;
         }
-    };
-    let sender = sender.clone();
 
-    schedule(Box::new(move |window| match selected {
-        RegionSelection::Screenshot(selection) => {
-            queue_cropped_region(window, &sender, selection, &upload);
-        }
+        self.capture_canceled("Region selection canceled");
+        self.restore_window(request);
+    }
 
-        RegionSelection::Recording(region, recording_stop) => {
-            start_region_recording(window, &sender, region, &upload, &recording_stop);
-        }
-    }));
-}
+    /// Somebody decided against a capture, so there is nothing to report but that.
+    pub(super) fn capture_canceled(&mut self, what: &'static str) {
+        self.pending.owed = None;
 
-enum RegionSelection {
-    Screenshot(capture::SelectedRegionCapture),
-    Recording(capture::DesktopRegion, RecordingControl),
-}
-
-#[cfg(not(target_os = "macos"))]
-fn stabilize_selector_on_monitor(selector: &RegionWindow, x: i32, y: i32, width: u32, height: u32) {
-    let positioned = selector.window().with_winit_window(|native_window| {
-        let monitor = native_window.available_monitors().find(|monitor| {
-            let position = monitor.position();
-
-            position.x == x && position.y == y
-        });
-
-        if let Some(monitor) = monitor {
-            native_window.set_fullscreen(Some(
-                slint::winit_030::winit::window::Fullscreen::Borderless(Some(monitor)),
-            ));
-            native_window
-                .set_window_level(slint::winit_030::winit::window::WindowLevel::AlwaysOnTop);
-            native_window.request_redraw();
-            true
+        if self.state.window == WindowPresence::Closed {
+            // Whoever opens the window later wants to see the latest result.
+            self.show_latest_outcome();
         } else {
-            false
+            self.tell(Status::ready(what));
         }
-    });
 
-    if positioned != Some(true) {
-        selector
-            .window()
-            .set_position(slint::PhysicalPosition::new(x, y));
-        selector
-            .window()
-            .set_size(slint::PhysicalSize::new(width, height));
-        selector.window().request_redraw();
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn stabilize_selector_on_monitor(
-    selector: &RegionWindow,
-    _x: i32,
-    _y: i32,
-    _width: u32,
-    _height: u32,
-) {
-    selector.window().set_fullscreen(true);
-    selector.window().request_redraw();
-}
-
-#[cfg(target_os = "linux")]
-fn synchronize_x11_selector_scale(
-    window: &slint::Window,
-    physical_size: slint::PhysicalSize,
-    scale_factor: f64,
-    inner_size_writer: &slint::winit_030::winit::event::InnerSizeWriter,
-) -> Result<(), slint::PlatformError> {
-    let mut writer = inner_size_writer.clone();
-
-    writer
-        .request_inner_size(slint::winit_030::winit::dpi::PhysicalSize::new(
-            physical_size.width,
-            physical_size.height,
-        ))
-        .map_err(|error| {
-            slint::PlatformError::from(format!(
-                "failed to keep the region selector on its monitor: {error}"
-            ))
-        })?;
-
-    // Winit can omit Resized when the physical size stays unchanged. Keep
-    // Slint's logical root consistent with its cached physical size before
-    // normal propagation; that still performs accessibility and input work.
-    if std::env::var("SLINT_SCALE_FACTOR").is_err() {
-        let scale_factor = scale_factor
-            .to_f32()
-            .filter(|scale| scale.is_finite() && *scale > 0.0)
-            .ok_or_else(|| {
-                slint::PlatformError::from("the monitor reported an unsupported display scale")
-            })?;
-
-        window
-            .try_dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor })
-            .map_err(|error| {
-                slint::PlatformError::from(format!(
-                    "failed to update the region display scale: {error}"
-                ))
-            })?;
+        self.turn_to_left_behind();
     }
 
-    window
-        .try_dispatch_event(slint::platform::WindowEvent::Resized {
-            size: window.size().to_logical(window.scale_factor()),
-        })
-        .map_err(|error| {
-            slint::PlatformError::from(format!("failed to resize the region preview: {error}"))
-        })
-}
+    /// The desktop could not be frozen, shown, or cropped.
+    pub(crate) fn region_failed(&mut self, request: &RegionRequest, error: &anyhow::Error) {
+        if error.is::<Canceled>() {
+            return self.region_cancelled(request);
+        }
 
-fn wire_region_hover(
-    selector: &RegionWindow,
-    screen: Rc<capture::CapturedScreen>,
-    #[cfg(target_os = "linux")] main_window: slint::Weak<AppWindow>,
-) {
-    let selector_weak = selector.as_weak();
-    let last_snap = Cell::new(None);
+        self.restore_window(request);
+        self.fail(FailureStage::Capture, &format!("{error:#}"));
+        self.work_settled();
+    }
 
-    selector
-        .window()
-        .on_winit_window_event(move |slint_window, event| {
-            let Some(selector) = selector_weak.upgrade() else {
-                return slint::winit_030::EventResult::Propagate;
+    /// Write the screenshot, whose pixels are all here, or start the recording.
+    pub(crate) fn region_chosen(
+        &mut self,
+        request: &RegionRequest,
+        choice: RegionChoice,
+        now: Instant,
+    ) {
+        // Until the overlays are off the screen, nothing has been recorded yet.
+        let is_recording = choice.recorded().is_some();
+
+        if is_recording && (self.is_selection_withdrawn() || self.pending.quit.is_some()) {
+            return self.region_cancelled(request);
+        }
+
+        let RegionChoice {
+            filename_stem,
+            target,
+            landing,
+        } = choice;
+
+        if let Some(cut) = landing {
+            self.expect_landing(cut);
+        }
+
+        match target {
+            RegionTarget::Screenshot(pixels) => {
+                self.send_capture(Job {
+                    source: JobSource::RegionCapture {
+                        pixels,
+                        filename_stem,
+                        save_directory: request.save_directory.clone(),
+                    },
+                    upload: request.upload.clone(),
+                    shown: None,
+                    remove_exif: request.remove_exif,
+                    copy_image: request.copy_image,
+                    cancellation: Arc::clone(&self.cancellation),
+                });
+                // Nobody looks at the screen again, so the window need not wait for the file.
+                self.restore_window(request);
+            }
+
+            RegionTarget::Recording(chosen) => {
+                self.start_recording(request, chosen, filename_stem, now);
+            }
+        }
+
+        self.work_settled();
+    }
+
+    /// A picture that the operating system's own selection tool produced.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn native_region_captured(
+        &mut self,
+        request: &RegionRequest,
+        payload: UploadPayload,
+    ) {
+        self.state.work = Work::Idle;
+        self.restore_window(request);
+        self.send_capture(Job {
+            source: JobSource::Prepared {
+                payload,
+                warning: None,
+                save_directory: request.save_directory.clone(),
+                is_unanswered: false,
+            },
+            upload: request.upload.clone(),
+            shown: None,
+            remove_exif: request.remove_exif,
+            copy_image: request.copy_image,
+            cancellation: Arc::clone(&self.cancellation),
+        });
+        self.work_settled();
+    }
+
+    /// Whether the window has to come back after a capture that begins now.
+    ///
+    /// One that was closed stays away, even if a draft keeps it alive.
+    pub(super) fn window_comes_back(&self) -> bool {
+        self.state.window.is_on_screen()
+            || self
+                .withdrawal
+                .is_some_and(|withdrawal| withdrawal.is_window_owed)
+    }
+
+    /// Whether a recording can be ended while the window is away.
+    pub(super) fn can_stop_unseen(&self) -> bool {
+        let slot = ShortcutSlot::Recording;
+        let has_shortcut = self.state.abilities.hears_shortcuts
+            && !slot.get(&self.config.shortcuts).trim().is_empty()
+            && !self.state.settings.dead_shortcuts.contains_key(&slot);
+
+        self.state.tray_available || has_shortcut
+    }
+
+    fn withdraw_for(&mut self, next: Option<TrayAction>) {
+        if matches!(self.state.work, Work::Selecting(_)) {
+            self.withdrawal = Some(Withdrawal {
+                next,
+                is_window_owed: false,
+            });
+            self.request(Effect::LeaveSelection);
+        }
+    }
+
+    fn select_region(&mut self, purpose: SelectionPurpose) {
+        let Some(request) = self.region_request(purpose) else {
+            return;
+        };
+
+        self.withdrawal = None;
+        // Selection is provisional: the previous result keeps its links and files until
+        // a confirmed attempt replaces it.
+        self.state.work = Work::Selecting(purpose);
+        self.tell(Status::new(
+            Tone::Working,
+            "Select a region",
+            "Drag across the screen, or press Esc to cancel.",
+        ));
+        self.request(Effect::SelectRegion(Box::new(request)));
+    }
+
+    fn region_request(&mut self, purpose: SelectionPurpose) -> Option<RegionRequest> {
+        let request = (|| {
+            let config = &self.config;
+            let upload = capture_upload_options(config)?;
+            let recording = RecordingLimits {
+                frames_per_second: config.recording_fps,
+                max_seconds: config.recording_max_seconds,
+                max_gib: config.recording_max_gib,
+                format: config.recording_format,
+                shows_pointer: config.behavior.record_pointer,
             };
 
-            match event {
-                #[cfg(target_os = "linux")]
-                slint::winit_030::winit::event::WindowEvent::ScaleFactorChanged {
-                    scale_factor,
-                    inner_size_writer,
-                } if slint_window.with_winit_window(is_x11_window) == Some(true) => {
-                    let (width, height) = screen.selector_dimensions();
-                    let result = synchronize_x11_selector_scale(
-                        slint_window,
-                        slint::PhysicalSize::new(width, height),
-                        *scale_factor,
-                        inner_size_writer,
-                    );
-
-                    if let Err(error) = result {
-                        selector.invoke_cancelled();
-
-                        if let Some(main_window) = main_window.upgrade() {
-                            present_error(&main_window, FailureStage::Capture, &error.to_string());
-                        }
-
-                        return slint::winit_030::EventResult::PreventDefault;
-                    }
-                }
-
-                slint::winit_030::winit::event::WindowEvent::CursorMoved { position, .. } => {
-                    let overlay_size = slint_window.size();
-
-                    if overlay_size.width > 0 && overlay_size.height > 0 {
-                        let point = [
-                            (position.x / f64::from(overlay_size.width))
-                                .to_f32()
-                                .unwrap_or(0.0),
-                            (position.y / f64::from(overlay_size.height))
-                                .to_f32()
-                                .unwrap_or(0.0),
-                        ];
-                        let target = screen.window_target_at(point);
-                        let next_snap =
-                            Some(target.map_or([0.0, 0.0, 1.0, 1.0], |(bounds, _title)| bounds));
-
-                        update_selector_snap(&selector, &last_snap, next_snap);
-                    }
-                }
-
-                slint::winit_030::winit::event::WindowEvent::CursorLeft { .. } => {
-                    update_selector_snap(&selector, &last_snap, None);
-                }
-
-                _ => {}
+            if purpose == SelectionPurpose::Recording {
+                validate_recording_fps(recording.frames_per_second)?;
+                validate_recording_seconds(recording.max_seconds)?;
+                validate_recording_gib(recording.max_gib)?;
             }
 
-            slint::winit_030::EventResult::Propagate
+            Ok::<_, anyhow::Error>(RegionRequest {
+                purpose,
+                color_mode: color_mode(config),
+                capture_resolution: config.behavior.capture_resolution,
+                naming: settings::naming(config)?,
+                save_directory: settings::configured_capture_directory(config)?,
+                restore_window: self.window_comes_back(),
+                upload,
+                recording,
+                remove_exif: config.privacy.remove_exif,
+                copy_image: config.behavior.copy_image_after_capture,
+            })
+        })();
+
+        match request {
+            Ok(request) => Some(request),
+
+            Err(error) => {
+                self.fail(FailureStage::Settings, &format!("{error:#}"));
+                None
+            }
+        }
+    }
+
+    fn start_recording(
+        &mut self,
+        request: &RegionRequest,
+        chosen: capture::ChosenRegion,
+        filename_stem: String,
+        now: Instant,
+    ) {
+        let (stop, stop_receiver) = mpsc::channel();
+        let limits = request.recording;
+
+        let region = chosen.region();
+        let size = frame_size(region, request.capture_resolution, limits.format);
+
+        self.pending.owed = None;
+        self.begin_attempt();
+        self.measure_landing(size);
+        self.recording_stop = Some(stop);
+        self.state.work = Work::Recording(RecordingWork {
+            started: now,
+            limit: Duration::from_secs(u64::from(limits.max_seconds)),
+            size,
+            uploads: request.upload.is_some(),
         });
-}
-
-fn update_selector_snap(
-    selector: &RegionWindow,
-    last_snap: &Cell<Option<[f32; 4]>>,
-    next_snap: Option<[f32; 4]>,
-) {
-    if !snap_changed(last_snap, next_snap) {
-        return;
-    }
-
-    if let Some(region) = next_snap {
-        selector.set_snap_x(region[0]);
-        selector.set_snap_y(region[1]);
-        selector.set_snap_width(region[2]);
-        selector.set_snap_height(region[3]);
-        selector.set_snap_active(true);
-    } else {
-        selector.set_snap_active(false);
-    }
-}
-
-fn begin_selection_activity(window: &AppWindow, detail: &str) {
-    // Selection is provisional. Preserve the artifact, including action feedback;
-    // a confirmed attempt keeps its recovery links until a replacement succeeds.
-    window.set_busy(true);
-    window.set_status_text("Select a region".into());
-    window.set_status_detail(detail.into());
-}
-
-fn cancel_region_selection(window: &AppWindow, restore_window: bool) {
-    window.set_busy(false);
-    window.set_status_text("Ready".into());
-    window.set_status_detail("Region selection cancelled".into());
-    restore_window_if_needed(window, restore_window);
-}
-
-fn wire_region_cancel(
-    selector: &RegionWindow,
-    main_window: &AppWindow,
-    holders: &Rc<RefCell<Vec<RegionWindow>>>,
-    restore_window: bool,
-) {
-    let holders = Rc::clone(holders);
-    let main_weak = main_window.as_weak();
-
-    selector.on_cancelled(move || {
-        dismiss_region_selectors(&holders);
-
-        if let Some(window) = main_weak.upgrade() {
-            cancel_region_selection(&window, restore_window);
-        }
-    });
-}
-
-fn wire_region_close(selector: &RegionWindow) {
-    let selector_weak = selector.as_weak();
-
-    selector.window().on_close_requested(move || {
-        if let Some(selector) = selector_weak.upgrade() {
-            selector.invoke_cancelled();
-        }
-
-        slint::CloseRequestResponse::KeepWindowShown
-    });
-}
-
-fn dismiss_region_selectors(holders: &Rc<RefCell<Vec<RegionWindow>>>) {
-    dismiss_region_selectors_then(holders, || {});
-}
-
-fn dismiss_region_selectors_then(
-    holders: &Rc<RefCell<Vec<RegionWindow>>>,
-    after_dismiss: impl FnOnce() + 'static,
-) {
-    // Pending native-window initializers must observe cancellation immediately,
-    // while the components themselves stay alive until input dispatch ends.
-    let selectors = std::mem::take(&mut *holders.borrow_mut());
-
-    for selector in &selectors {
-        let _ = selector.hide();
-    }
-
-    slint::Timer::single_shot(Duration::ZERO, move || {
-        drop(selectors);
-        after_dismiss();
-    });
-}
-
-fn restore_window_if_needed(window: &AppWindow, restore: bool) {
-    if restore {
-        let _ = window.show();
-
-        super::foreground_ui(window);
-    }
-}
-
-pub(super) fn toggle_recording(
-    window: &AppWindow,
-    sender: &Sender<Job>,
-    recording_stop: &RecordingControl,
-    cancellation: Arc<UploadCancellation>,
-) {
-    if let Some(stop) = recording_stop.borrow_mut().take() {
-        let requested = stop.send(()).is_ok();
-
-        window.set_recording(false);
-
-        if !requested {
-            return;
-        }
-
-        window.set_status_text("Encoding recording...".into());
-        window.set_status_detail(
-            if window.get_auto_upload_captures() {
-                "Finishing the recording before upload"
+        self.tell(Status::new(
+            Tone::Working,
+            "Recording region…",
+            if self.state.abilities.hears_shortcuts {
+                "Press Stop recording, or use the recording shortcut."
             } else {
-                "Finishing the recording for local storage"
-            }
-            .into(),
-        );
-
-        return;
-    }
-
-    if window.get_busy() {
-        return;
-    }
-
-    if let Err(error) = capture::ensure_recording_supported() {
-        present_error(window, FailureStage::Capture, &error.to_string());
-
-        return;
-    }
-
-    if views::settings::recording_format(window) == RecordingFormat::Mp4
-        && crate::recording::ffmpeg::find().is_none()
-    {
-        super::ffmpeg_setup::show_missing(window);
-
-        return;
-    }
-
-    begin_region_selection(
-        window,
-        sender.clone(),
-        RegionPurpose::Recording(Rc::clone(recording_stop)),
-        cancellation,
-    );
-}
-
-fn queue_cropped_region(
-    window: &AppWindow,
-    sender: &Sender<Job>,
-    selection: capture::SelectedRegionCapture,
-    upload: &RegionUpload,
-) {
-    let window = window.as_weak();
-    let sender = sender.clone();
-    let upload = upload.clone();
-
-    // Hidden selector components can remain in a compositor frame after destruction. Keep every
-    // ShareR window hidden until that frame has cleared before asking the worker to recapture.
-    slint::Timer::single_shot(CAPTURE_HIDE_DELAY, move || {
-        let Some(window) = window.upgrade() else {
-            return;
+                "Press Stop recording to end it."
+            },
+        ));
+        self.cancellation.reset();
+        self.progress.reset();
+        let job = Job {
+            source: JobSource::Recording {
+                region: chosen,
+                stop: stop_receiver,
+                filename_stem,
+                frames_per_second: limits.frames_per_second,
+                max_seconds: limits.max_seconds,
+                max_gib: limits.max_gib,
+                format: limits.format,
+                capture_resolution: request.capture_resolution,
+                shows_pointer: limits.shows_pointer,
+                save_directory: request.save_directory.clone(),
+                restore_window: request.restore_window,
+            },
+            upload: request.upload.clone(),
+            shown: None,
+            remove_exif: request.remove_exif,
+            copy_image: request.copy_image,
+            cancellation: Arc::clone(&self.cancellation),
         };
 
-        send_cropped_region_job(&window, &sender, selection, &upload);
-    });
-}
+        self.capture_upload = CaptureUpload::of(&job);
 
-fn send_cropped_region_job(
-    window: &AppWindow,
-    sender: &Sender<Job>,
-    selection: capture::SelectedRegionCapture,
-    upload: &RegionUpload,
-) {
-    begin_artifact_attempt(window);
-    window.set_upload_progress(0.0);
-
-    if let Some(options) = &upload.upload {
-        if upload.save_directory.is_some() {
-            window.set_uploading(false);
-            window.set_status_text("Saving capture...".into());
-            window.set_status_detail("Keeping a local copy before upload".into());
+        if self.jobs.send(job).is_err() {
+            self.recording_stop = None;
+            self.restore_window(request);
+            self.fail(FailureStage::Capture, WORKER_STOPPED);
+        } else if request.restore_window {
+            // A window over the region would be in the recording, and in the way.
+            self.request(Effect::StandBeside(region));
         } else {
-            window.set_uploading(true);
-            window.set_status_text("Uploading...".into());
-            window.set_status_detail(
-                upload_status_detail(&options.uploader, options.lifetime_seconds).into(),
-            );
+            self.tell_of_recording();
         }
-    } else {
-        window.set_uploading(false);
-        window.set_status_text("Saving capture...".into());
-        window.set_status_detail("Keeping this capture on your computer".into());
     }
 
-    upload.cancellation.reset();
-
-    if sender
-        .send(Job {
-            source: JobSource::RegionCapture {
-                selection,
-                filename_stem: upload.filename_stem.clone(),
-                capture_resolution: upload.capture_resolution,
-                resize_quality: upload.resize_quality,
-                save_directory: upload.save_directory.clone(),
-            },
-            upload: upload.upload.clone(),
-            remove_exif: upload.remove_exif,
-            cancellation: Arc::clone(&upload.cancellation),
-            restore_window_after_capture: upload.restore_window,
-        })
-        .is_err()
-    {
-        restore_window_if_needed(window, upload.restore_window);
-
-        present_error(
-            window,
-            FailureStage::Capture,
-            "Capture worker stopped unexpectedly",
-        );
+    fn restore_window(&mut self, request: &RegionRequest) {
+        if request.restore_window {
+            self.request(Effect::RestoreWindow);
+        }
     }
 }
 
-fn start_region_recording(
-    window: &AppWindow,
-    sender: &Sender<Job>,
+/// Do `work` on a background thread. The window waits for an answer, whatever goes wrong.
+fn answered<T>(cx: &App, work: impl FnOnce() -> Result<T> + Send + 'static) -> Task<Result<T>>
+where
+    T: Send + 'static,
+{
+    cx.background_executor()
+        .spawn(async move { contained(work).context(FAULT).flatten() })
+}
+
+/// The size of the recorded frames, if the selected rectangle alone tells it.
+///
+/// macOS selects in points, and only the recorder learns how many pixels they have.
+/// The recorder of MP4 files adds a line where a length is odd, because H.264 needs pairs.
+fn frame_size(
     region: capture::DesktopRegion,
-    upload: &RegionUpload,
-    recording_stop: &RecordingControl,
-) {
-    let (stop_sender, stop_receiver) = mpsc::channel();
+    resolution: CaptureResolution,
+    format: RecordingFormat,
+) -> Option<(u32, u32)> {
+    let is_exact = !cfg!(target_os = "macos") || resolution == CaptureResolution::Logical;
+    let step = match format {
+        RecordingFormat::Mp4 => 2,
+        RecordingFormat::Webp => 1,
+    };
 
-    begin_artifact_attempt(window);
-    *recording_stop.borrow_mut() = Some(stop_sender);
-    window.set_recording(true);
-    window.set_busy(true);
-    window.set_uploading(false);
-    window.set_upload_progress(0.0);
-    window.set_status_text("Recording region...".into());
-    window.set_status_detail("Press Stop or use the recording shortcut to finish".into());
-    restore_window_if_needed(window, upload.restore_window);
-    upload.cancellation.reset();
-
-    if sender
-        .send(Job {
-            source: JobSource::Recording {
-                region,
-                stop: stop_receiver,
-                filename_stem: upload.filename_stem.clone(),
-                frames_per_second: upload.recording_fps,
-                max_seconds: upload.recording_max_seconds,
-                max_gib: upload.recording_max_gib,
-                format: upload.recording_format,
-                capture_resolution: upload.capture_resolution,
-                save_directory: upload.save_directory.clone(),
-            },
-            upload: upload.upload.clone(),
-            remove_exif: upload.remove_exif,
-            cancellation: Arc::clone(&upload.cancellation),
-            restore_window_after_capture: false,
-        })
-        .is_err()
-    {
-        *recording_stop.borrow_mut() = None;
-        window.set_recording(false);
-        present_error(
-            window,
-            FailureStage::Capture,
-            "Capture worker stopped unexpectedly",
-        );
-    }
+    is_exact.then_some((
+        region.width().next_multiple_of(step),
+        region.height().next_multiple_of(step),
+    ))
 }
 
 #[cfg(test)]

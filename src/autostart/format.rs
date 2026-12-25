@@ -1,6 +1,30 @@
 //! Serialization for the three login startup formats used by `ShareR`.
 
+use std::path::PathBuf;
+
 use anyhow::Result;
+
+/// What the system starts as `ShareR` at login.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LoginEntry {
+    /// Nothing, or something that only looks like `ShareR`.
+    Nothing,
+    /// The program that asks.
+    ThisCopy,
+    /// The program of another copy, which is there after an update to another folder.
+    OtherCopy(PathBuf),
+}
+
+impl LoginEntry {
+    /// An entry that this program would write in another way starts nothing useful.
+    fn of_another(program: &str, executable: &str) -> Self {
+        if program.is_empty() || program == executable {
+            Self::Nothing
+        } else {
+            Self::OtherCopy(program.into())
+        }
+    }
+}
 
 #[cfg(any(target_os = "linux", test))]
 pub(super) const LINUX_LAUNCH_SCRIPT: &str = r#"exec "$@""#;
@@ -15,6 +39,26 @@ pub(super) fn windows_executable(executable: &str) -> Result<String> {
     // argv[0] has its own quoting rules; backslashes remain literal, including
     // the extended-length path prefix. No shell is involved in a Run entry.
     Ok(format!("\"{executable}\""))
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn windows_command(executable: &str) -> Result<String> {
+    Ok(format!("{} --background", windows_executable(executable)?))
+}
+
+/// The entry is approved. `Windows` starts it.
+#[cfg(any(windows, test))]
+pub(super) fn windows_entry(command: &str, executable: &str) -> Result<LoginEntry> {
+    if command == windows_command(executable)? {
+        return Ok(LoginEntry::ThisCopy);
+    }
+
+    let program = command
+        .strip_prefix('"')
+        .and_then(|command| command.split_once('"'))
+        .map_or(command, |(program, _)| program);
+
+    Ok(LoginEntry::of_another(program, executable))
 }
 
 #[cfg(any(windows, test))]
@@ -57,29 +101,50 @@ pub(super) fn linux_argument(argument: &str) -> Result<String> {
     Ok(encoded)
 }
 
+/// The way back from [`linux_argument`].
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn linux_unescaped(encoded: &str) -> Option<String> {
+    let encoded = encoded.strip_prefix('"')?.strip_suffix('"')?;
+
+    // No argument has control characters, so one of them can keep the place of a backslash.
+    Some(
+        encoded
+            .replace("%%", "%")
+            .replace(r"\\\\", "\0")
+            .replace(r"\\", "")
+            .replace('\0', r"\"),
+    )
+}
+
+/// What stands before the program and after it.
+#[cfg(any(target_os = "linux", test))]
+fn linux_launcher() -> Result<(String, &'static str)> {
+    let script = linux_argument(LINUX_LAUNCH_SCRIPT)?;
+
+    Ok((format!("/bin/sh -c {script} ShareR "), " --background"))
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn linux_exec(executable: &str) -> Result<String> {
-    Ok(format!(
-        "/bin/sh -c {} ShareR {} --background",
-        linux_argument(LINUX_LAUNCH_SCRIPT)?,
-        linux_argument(executable)?
-    ))
+    let (before, after) = linux_launcher()?;
+
+    Ok(format!("{before}{}{after}", linux_argument(executable)?))
 }
 
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn linux_desktop_entry(executable: &str) -> Result<String> {
     Ok(format!(
         "[Desktop Entry]\nType=Application\nVersion=1.0\nName=ShareR\n\
-         Comment=ShareR startup script\nExec={}\nStartupNotify=false\nTerminal=false\n",
+         Comment=ShareR startup script\nExec={}\nIcon=sharer\nStartupNotify=false\nTerminal=false\n",
         linux_exec(executable)?
     ))
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn linux_is_enabled(data: &str, executable: &str) -> Result<bool> {
-    let expected = linux_exec(executable)?;
+pub(super) fn linux_entry(data: &str, executable: &str) -> Result<LoginEntry> {
+    let (before, after) = linux_launcher()?;
     let mut in_entry = false;
-    let mut command_matches = false;
+    let mut program = None;
     let mut enabled = true;
 
     for line in data.lines().map(str::trim) {
@@ -87,16 +152,30 @@ pub(super) fn linux_is_enabled(data: &str, executable: &str) -> Result<bool> {
             in_entry = line == "[Desktop Entry]";
         } else if in_entry && let Some((key, value)) = line.split_once('=') {
             match key.trim() {
-                "Exec" => command_matches = value.trim() == expected,
+                "Exec" => {
+                    program = value
+                        .trim()
+                        .strip_prefix(&before)
+                        .and_then(|command| command.strip_suffix(after))
+                        .and_then(linux_unescaped);
+                }
+
                 "Hidden" => enabled &= value.trim() != "true",
+
                 "X-GNOME-Autostart-enabled" => enabled &= value.trim() != "false",
+
                 "Type" => enabled &= value.trim() == "Application",
+
                 _ => {}
             }
         }
     }
 
-    Ok(command_matches && enabled)
+    Ok(match program.filter(|_| enabled) {
+        None => LoginEntry::Nothing,
+        Some(program) if program == executable => LoginEntry::ThisCopy,
+        Some(program) => LoginEntry::of_another(&program, executable),
+    })
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -143,7 +222,7 @@ pub(super) fn launch_agent(executable: &str) -> Result<String> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(super) fn launch_agent_is_enabled(data: &str, executable: &str) -> bool {
+pub(super) fn launch_agent_entry(data: &str, executable: &str) -> LoginEntry {
     // Apple's plist tools emit a public DOCTYPE. Allow it without installing an
     // external entity resolver; reading a startup entry must never fetch a DTD.
     let options = roxmltree::ParsingOptions {
@@ -151,32 +230,32 @@ pub(super) fn launch_agent_is_enabled(data: &str, executable: &str) -> bool {
         ..roxmltree::ParsingOptions::default()
     };
     let Ok(document) = roxmltree::Document::parse_with_options(data, options) else {
-        return false;
+        return LoginEntry::Nothing;
     };
     let root = document.root_element();
     let mut values = root.children().filter(roxmltree::Node::is_element);
     let Some(dictionary) = values.next() else {
-        return false;
+        return LoginEntry::Nothing;
     };
 
     if !root.has_tag_name("plist") || !dictionary.has_tag_name("dict") || values.next().is_some() {
-        return false;
+        return LoginEntry::Nothing;
     }
 
     let mut nodes = dictionary.children().filter(roxmltree::Node::is_element);
-    let mut command_matches = false;
+    let mut arguments = Vec::new();
     let mut run_at_load = false;
     let mut label_matches = false;
     let mut disabled = false;
-    let mut program_matches = true;
+    let mut program = None;
 
     while let Some(key) = nodes.next() {
         let Some(value) = nodes.next() else {
-            return false;
+            return LoginEntry::Nothing;
         };
 
         if !key.has_tag_name("key") {
-            return false;
+            return LoginEntry::Nothing;
         }
 
         match key.text() {
@@ -185,7 +264,7 @@ pub(super) fn launch_agent_is_enabled(data: &str, executable: &str) -> bool {
             }
 
             Some("Program") => {
-                program_matches = value.has_tag_name("string") && value.text() == Some(executable);
+                program = Some(plist_string(value));
             }
 
             Some("RunAtLoad") => run_at_load = value.has_tag_name("true"),
@@ -193,20 +272,37 @@ pub(super) fn launch_agent_is_enabled(data: &str, executable: &str) -> bool {
             Some("Disabled") => disabled = value.has_tag_name("true"),
 
             Some("ProgramArguments") if value.has_tag_name("array") => {
-                let mut arguments = value.children().filter(roxmltree::Node::is_element);
-
-                command_matches = arguments.next().is_some_and(|argument| {
-                    argument.has_tag_name("string") && argument.text() == Some(executable)
-                }) && arguments.next().is_some_and(|argument| {
-                    argument.has_tag_name("string") && argument.text() == Some("--background")
-                }) && arguments.next().is_none();
+                arguments = value
+                    .children()
+                    .filter(roxmltree::Node::is_element)
+                    .map(plist_string)
+                    .collect();
             }
 
             _ => {}
         }
     }
 
-    label_matches && program_matches && command_matches && run_at_load && !disabled
+    if !label_matches || !run_at_load || disabled {
+        return LoginEntry::Nothing;
+    }
+
+    let program = program.unwrap_or_else(|| arguments.first().copied().unwrap_or_default());
+
+    if program == executable && arguments == [executable, "--background"] {
+        LoginEntry::ThisCopy
+    } else {
+        LoginEntry::of_another(program, executable)
+    }
+}
+
+/// The words of a string, and nothing for every other value.
+#[cfg(any(target_os = "macos", test))]
+fn plist_string<'a>(value: roxmltree::Node<'a, '_>) -> &'a str {
+    value
+        .text()
+        .filter(|_| value.has_tag_name("string"))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

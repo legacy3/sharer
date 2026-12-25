@@ -1,193 +1,281 @@
-//! Setup completion, replay, and reset without changing saved preferences until confirmation.
+//! Setup completion, replay, and reset without touching saved preferences before the end.
 
-use std::{cell::RefCell, rc::Rc};
+use std::path::PathBuf;
 
-use sharer::{config::AppConfig, storage::PlatformStorage};
-use slint::ComponentHandle as _;
+use sharer::{
+    config::AppConfig,
+    presentation::COMPUTER,
+    storage::{capture_directory_or_default, ensure_capture_directory},
+    upload::UploaderKind,
+};
 
-use crate::{AppWindow, hotkeys::Hotkeys, views};
+use super::{
+    desktop::{Desktop, Effect},
+    settings,
+    state::{Status, Tone, WizardStep},
+};
+use crate::tray::TrayAction;
 
-use super::preferences::{finish_shortcut_recording, save_settings, show_settings_error};
+const FIRST_SETUP_IS_OPEN: &str = "Finish the setup first, then you can capture.";
+const SETUP_IS_OPEN: &str = "Finish or cancel the setup before you capture.";
 
-pub(super) fn wire_onboarding_callbacks(
-    window: &AppWindow,
-    hotkeys: &Rc<RefCell<Option<Hotkeys>>>,
-    hotkey_status: &Rc<RefCell<String>>,
-    config: &Rc<RefCell<AppConfig>>,
-    storage: &Rc<PlatformStorage>,
-) {
-    wire_onboarding_finish_callbacks(window, hotkeys, hotkey_status, config, storage);
-    wire_onboarding_reset_callbacks(window, config);
-}
+impl Desktop {
+    /// Go on to the review once the chosen destination is complete.
+    pub(crate) fn continue_setup(&mut self) {
+        self.state.wizard.hint = "";
 
-fn wire_onboarding_finish_callbacks(
-    window: &AppWindow,
-    hotkeys: &Rc<RefCell<Option<Hotkeys>>>,
-    hotkey_status: &Rc<RefCell<String>>,
-    config: &Rc<RefCell<AppConfig>>,
-    storage: &Rc<PlatformStorage>,
-) {
-    let finish_window = window.as_weak();
-    let finish_hotkeys = Rc::clone(hotkeys);
-    let finish_status = Rc::clone(hotkey_status);
-    let finish_config = Rc::clone(config);
-    let finish_storage = Rc::clone(storage);
-
-    let continue_window = window.as_weak();
-    let continue_config = Rc::clone(config);
-
-    window.on_onboarding_continue(move || {
-        if let Some(window) = continue_window.upgrade() {
-            match views::settings::wizard_config_from_window(&window, &continue_config.borrow()) {
-                Ok(_) => {
-                    window.set_onboarding_error("".into());
-                    window.set_onboarding_step(1);
-                }
-
-                Err(error) => window.set_onboarding_error(error.to_string().into()),
+        match settings::wizard_config(&self.state.wizard, &self.config) {
+            Ok(_) => {
+                self.state.wizard.error.clear();
+                self.state.wizard.folder_error.clear();
+                self.state.wizard.step = WizardStep::Review;
             }
-        }
-    });
 
-    window.on_onboarding_finish(move || {
-        let Some(window) = finish_window.upgrade() else {
+            Err(error) => self.state.wizard.error = error.to_string(),
+        }
+    }
+
+    pub(crate) fn return_to_destination(&mut self) {
+        self.state.wizard.error.clear();
+        self.state.wizard.hint = "";
+        self.state.wizard.step = WizardStep::Destination;
+    }
+
+    /// Save what the setup describes.
+    pub(crate) fn finish_setup(&mut self) {
+        if self.state.work.is_busy() {
             return;
+        }
+
+        let next = match settings::wizard_config(&self.state.wizard, &self.config) {
+            Ok(next) => next,
+
+            Err(error) => {
+                self.state.wizard.step = WizardStep::Destination;
+                self.state.wizard.error = error.to_string();
+
+                return;
+            }
         };
 
-        if window.get_busy() {
+        if let Err(error) = prepare_folder(&next) {
+            self.state.wizard.step = WizardStep::Destination;
+            self.state.wizard.folder_error = error.root_cause().to_string();
+
             return;
         }
 
-        let next =
-            match views::settings::wizard_config_from_window(&window, &finish_config.borrow()) {
-                Ok(next) => next,
+        // The setup only opens over a clean draft, but a folder dialog may have answered since.
+        let settings = &self.state.settings;
+        let chosen_folder = settings
+            .dirty
+            .then(|| settings.draft.capture_directory.clone());
 
-                Err(error) => {
-                    window.set_onboarding_step(0);
-                    window.set_onboarding_error(error.to_string().into());
+        let was_complete = self.config.behavior.onboarding_complete;
+        let was_reset = self.state.wizard.reset;
+        let mut known = self.config.clone();
 
-                    return;
+        // The setup asks about uploads, so its answer counts even if it is the same as before.
+        known.behavior.auto_upload_captures = !next.behavior.auto_upload_captures;
+
+        // The chosen host counts in the same way, also if it is only for the button "Upload".
+        if self.state.wizard.provider.is_some() {
+            known.uploader_kind = other_than(next.uploader_kind);
+        }
+
+        match self.apply_answers(next, &known) {
+            Ok(()) => {
+                if was_complete {
+                    self.tell(self.finished_again(was_reset));
+                } else {
+                    self.ask_for_screen_access();
+                    self.state.status.amend(|status| {
+                        *status =
+                            Status::ready("Setup saved. You can change this later in Settings.");
+                    });
                 }
-            };
 
-        if save_settings(
-            &window,
-            &finish_hotkeys,
-            &finish_status,
-            &finish_config,
-            finish_storage.as_ref(),
-            next,
-        ) {
-            window.set_status_detail("Setup saved. You can change this later in Settings.".into());
+                if let Some(folder) = chosen_folder {
+                    self.edit_settings(|draft| draft.capture_directory = folder);
+                }
+            }
+
+            Err(error) => self.setup_failed(&error),
+        }
+    }
+
+    /// The configuration that finishing the setup would save, or nothing if an answer is missing.
+    pub(crate) fn setup_result(&self) -> Option<AppConfig> {
+        settings::wizard_config(&self.state.wizard, &self.config).ok()
+    }
+
+    /// Choose where the captures of the setup are saved.
+    pub(crate) fn choose_setup_folder(&mut self) {
+        let current = PathBuf::from(&self.state.wizard.draft.capture_directory);
+
+        self.state.wizard.picks_folder = true;
+        self.request(Effect::PickCaptureFolder(current));
+    }
+
+    /// Something was started while the setup is open. Returns whether it may go on.
+    ///
+    /// The last step of the first setup names the shortcut.
+    /// Whoever tries it has seen all answers, and so they are saved before the capture starts.
+    /// Nothing else that is open gets answered by a shortcut.
+    pub(super) fn setup_gives_way_to(&mut self, action: TrayAction) -> bool {
+        let is_first = !self.config.behavior.onboarding_complete;
+        let captures = matches!(
+            action,
+            TrayAction::Region | TrayAction::Screenshot | TrayAction::Recording
+        );
+
+        if is_first
+            && captures
+            && self.state.window.is_on_screen()
+            && self.state.wizard.step == WizardStep::Review
+        {
+            self.finish_setup();
         } else {
-            window.set_onboarding_error(window.get_status_detail());
+            self.state.wizard.hint = if is_first {
+                FIRST_SETUP_IS_OPEN
+            } else {
+                SETUP_IS_OPEN
+            };
         }
-    });
 
-    let skip_window = window.as_weak();
-    let skip_hotkeys = Rc::clone(hotkeys);
-    let skip_status = Rc::clone(hotkey_status);
-    let skip_config = Rc::clone(config);
-    let skip_storage = Rc::clone(storage);
+        !self.state.wizard.visible
+    }
 
-    window.on_onboarding_skip(move || {
-        let Some(window) = skip_window.upgrade() else {
-            return;
-        };
-
-        if window.get_busy() {
+    /// Keep captures on this computer, or leave a setup that was opened again.
+    pub(crate) fn skip_setup(&mut self) {
+        if self.state.work.is_busy() {
             return;
         }
 
-        if skip_config.borrow().behavior.onboarding_complete {
-            window.set_show_onboarding(false);
-            window.set_onboarding_error("".into());
+        if self.config.behavior.onboarding_complete {
+            self.state.wizard.visible = false;
+            self.state.wizard.error.clear();
 
             return;
         }
 
-        let mut next = skip_config.borrow().clone();
+        let mut next = self.config.clone();
 
         next.behavior.onboarding_complete = true;
         next.behavior.auto_upload_captures = false;
         next.behavior.save_captures = true;
 
-        if let Err(error) = views::settings::ensure_default_capture_directory(&mut next) {
-            window.set_onboarding_error(error.to_string().into());
+        if let Err(error) = settings::ensure_default_capture_directory(&mut next) {
+            self.state.wizard.error = error.to_string();
 
             return;
         }
 
-        if save_settings(
-            &window,
-            &skip_hotkeys,
-            &skip_status,
-            &skip_config,
-            skip_storage.as_ref(),
-            next,
-        ) {
-            window.set_show_onboarding(false);
-            window.set_onboarding_error("".into());
-            window.set_status_text("Ready".into());
-            window.set_status_detail(
-                "Captures stay on this computer. Add a provider later in Settings.".into(),
+        match self.apply_settings(next) {
+            Ok(()) => {
+                self.tell(Status::ready(format!(
+                    "Captures stay on this {COMPUTER}. You can add a host in Settings."
+                )));
+                self.ask_for_screen_access();
+            }
+
+            Err(error) => self.setup_failed(&error),
+        }
+    }
+
+    /// Open the setup again, filled with the saved configuration.
+    pub(crate) fn restart_setup(&mut self) {
+        self.open_setup(false);
+    }
+
+    /// Open the setup with default preferences. Connections and the capture folder stay.
+    ///
+    /// So does the answer to where captures go.
+    /// The defaults upload every capture, and nobody has agreed to that yet.
+    pub(crate) fn reset_settings(&mut self) {
+        self.open_setup(true);
+    }
+
+    /// Let macOS ask now, and not in the middle of the first capture.
+    ///
+    /// Without an answer that capture tells what to do.
+    fn ask_for_screen_access(&self) {
+        let _ = (self.screen_access)();
+    }
+
+    /// The setup leads back to another page, which has nothing new to show by itself.
+    fn finished_again(&self, was_reset: bool) -> Status {
+        if was_reset {
+            return Status::new(
+                Tone::Success,
+                "Settings reset",
+                "Your hosts, keys, capture folder, and history were kept.",
             );
+        }
+
+        let detail = match self.config.uploader_kind {
+            _ if !self.config.behavior.auto_upload_captures => {
+                format!("New captures stay on this {COMPUTER}.")
+            }
+
+            UploaderKind::Custom => "New captures are uploaded to your server.".to_owned(),
+
+            host => format!("New captures are uploaded to {}.", host.name()),
+        };
+
+        Status::new(Tone::Success, "Setup saved", detail)
+    }
+
+    fn setup_failed(&mut self, error: &anyhow::Error) {
+        self.show_settings_error(error);
+        self.state.wizard.error = self.state.settings.refusal();
+        self.state.settings.error = None;
+    }
+
+    fn open_setup(&mut self, reset: bool) {
+        if self.state.work.is_busy() || self.state.confirmation.is_some() {
+            return;
+        }
+
+        if self.state.settings.dirty {
+            self.show_settings_error(&anyhow::Error::msg(
+                "Save or discard your settings changes before you open the setup.",
+            ));
+
+            return;
+        }
+
+        self.finish_shortcut_recording();
+        let revision = self.state.wizard.revision.wrapping_add(1);
+
+        self.state.wizard = if reset {
+            let mut defaults = settings::reset_preferences(&self.config);
+            let behavior = &self.config.behavior;
+
+            defaults.behavior.auto_upload_captures =
+                behavior.onboarding_complete && behavior.auto_upload_captures;
+            settings::wizard_state(&defaults, true, revision)
         } else {
-            window.set_onboarding_error(window.get_status_detail());
-        }
-    });
+            settings::wizard_state(&self.config, false, revision)
+        };
+        self.state.wizard.visible = true;
+    }
 }
 
-fn wire_onboarding_reset_callbacks(window: &AppWindow, config: &Rc<RefCell<AppConfig>>) {
-    let restart_window = window.as_weak();
-    let restart_config = Rc::clone(config);
-
-    window.on_onboarding_restart(move || {
-        let Some(window) = restart_window.upgrade() else {
-            return;
-        };
-
-        if !can_open_setup(&window) {
-            return;
-        }
-
-        views::settings::initialize_wizard(&window, &restart_config.borrow(), false);
-        window.set_show_onboarding(true);
-    });
-
-    let reset_window = window.as_weak();
-    let reset_config = Rc::clone(config);
-
-    window.on_reset_settings(move || {
-        let Some(window) = reset_window.upgrade() else {
-            return;
-        };
-
-        if !can_open_setup(&window) {
-            return;
-        }
-
-        let defaults = views::settings::reset_preferences(&reset_config.borrow());
-
-        views::settings::initialize_wizard(&window, &defaults, true);
-        window.set_show_onboarding(true);
-    });
+/// Any other host. Compared with it, `chosen` is always a change.
+fn other_than(chosen: UploaderKind) -> UploaderKind {
+    if chosen == UploaderKind::Uguu {
+        UploaderKind::Catbox
+    } else {
+        UploaderKind::Uguu
+    }
 }
 
-fn can_open_setup(window: &AppWindow) -> bool {
-    if window.get_busy() || window.get_confirmation_visible() {
-        return false;
+/// Create the folder that the setup promises, while somebody can still choose another one.
+fn prepare_folder(config: &AppConfig) -> anyhow::Result<()> {
+    if !config.behavior.save_captures {
+        return Ok(());
     }
 
-    if window.get_settings_dirty() {
-        show_settings_error(
-            window,
-            "Save or discard your settings changes before opening setup.",
-        );
-
-        return false;
-    }
-
-    finish_shortcut_recording(window);
-    true
+    ensure_capture_directory(&capture_directory_or_default(&config.capture_directory)?)
 }
