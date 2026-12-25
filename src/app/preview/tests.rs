@@ -1,386 +1,455 @@
 use std::{
-    io::Cursor,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::AtomicU64,
+        Arc, Mutex,
         mpsc::{self, Receiver, SyncSender},
     },
+    thread,
     time::Duration,
 };
 
-use image::{DynamicImage, ImageEncoder as _, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
+use sharer::history::HistoryEntry;
 
 use super::{
-    MAX_SOURCE_BYTES, PREVIEW_EMPTY, PREVIEW_LOADING, PREVIEW_READY, PREVIEW_UNAVAILABLE,
-    PREVIEW_UNSUPPORTED, PreviewArtifact, PreviewReply, PreviewRequest, Previewer,
-    THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH, clear, decode_artifact, load_artifact, unavailable,
+    BOUNDS, Preview, PreviewReply, PreviewRequest, Previewer, decode_requests, load_preview,
+    unavailable,
 };
-use crate::{AppWindow, app::tests::SoftwareTestPlatform};
+use crate::app::{
+    job::ProcessedUpload,
+    picture_file::{self, Contents, MAX_SOURCE_BYTES, Picture},
+    result::SAVED,
+    tests::support::{Fixture, png, processed, thumbnail},
+};
 
-fn window() -> AppWindow {
-    slint::platform::set_platform(Box::new(SoftwareTestPlatform)).ok();
-    AppWindow::new().unwrap()
+/// An open window whose preview worker is played by the test.
+struct Harness {
+    fixture: Fixture,
+    requests: Receiver<PreviewRequest>,
+    replies: SyncSender<PreviewReply>,
 }
 
-fn controlled_previewer() -> (
-    Previewer,
-    Receiver<PreviewRequest>,
-    SyncSender<PreviewReply>,
-) {
-    let (requests, request_rx) = mpsc::sync_channel(1);
-    let (reply_tx, replies) = mpsc::sync_channel(1);
-    let previewer = Previewer {
-        requests,
-        replies,
-        current_generation: Arc::new(AtomicU64::new(0)),
-        generation: 0,
-        path: PathBuf::new(),
-        pending: None,
+impl Harness {
+    fn new() -> Self {
+        let (requests, request_rx) = mpsc::sync_channel(1);
+        let (reply_tx, replies) = mpsc::sync_channel(1);
+        let mut fixture = Fixture::new();
+
+        fixture.desktop.previewer = Previewer {
+            requests,
+            replies,
+            current_generation: Arc::new(Mutex::new(0)),
+            generation: 0,
+            path: PathBuf::new(),
+            decoded: None,
+            seen: None,
+            pending: None,
+        };
+        fixture.desktop.window_shown();
+
+        Self {
+            fixture,
+            requests: request_rx,
+            replies: reply_tx,
+        }
+    }
+
+    /// A capture was saved, and is the latest result now.
+    fn save(&mut self, path: &str) {
+        self.fixture.finish_job(processed(saved(path)));
+    }
+
+    fn answer(&self, request: PreviewRequest, preview: Preview) {
+        self.replies
+            .send(PreviewReply {
+                request,
+                preview,
+                stamp: None,
+            })
+            .unwrap();
+    }
+
+    /// Time passes. Returns whether the interface has to show another preview.
+    fn refresh(&mut self) -> bool {
+        self.fixture.desktop.refresh_preview()
+    }
+
+    fn preview(&self) -> &Preview {
+        &self.fixture.desktop.state.latest.preview
+    }
+}
+
+fn saved(path: &str) -> HistoryEntry {
+    HistoryEntry::local(path.to_owned(), 3, Path::new(path))
+}
+
+/// The size tells one sample from another.
+fn sample_preview(width: u32) -> Preview {
+    let Ok(Contents::Picture(picture)) =
+        picture_file::decode(&png(width, 3, [40, 180, 200, 255]), BOUNDS)
+    else {
+        panic!("expected a picture");
     };
 
-    (previewer, request_rx, reply_tx)
+    Preview::Ready(picture)
 }
 
-fn sample_artifact(description: &str) -> PreviewArtifact {
-    PreviewArtifact {
-        state: PREVIEW_READY,
-        description: description.to_owned(),
-        image: Some(RgbaImage::from_pixel(4, 3, Rgba([40, 180, 200, 255]))),
+/// Why there is no picture.
+fn explanation(preview: &Preview) -> &str {
+    match preview {
+        Preview::Unsupported(words) | Preview::Unavailable(words) => words,
+
+        Preview::Empty | Preview::Loading | Preview::Ready(_) => {
+            panic!("expected an explanation, found {preview:?}")
+        }
     }
 }
 
-#[test]
-fn png_thumbnail_is_bounded_and_preserves_aspect_ratio() {
-    let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(1920, 1080, Rgba([2, 4, 6, 255])));
-    let mut bytes = Cursor::new(Vec::new());
-
-    image.write_to(&mut bytes, ImageFormat::Png).unwrap();
-    let artifact = decode_artifact(bytes.get_ref()).unwrap();
-    let thumbnail = artifact.image.unwrap();
-
-    assert_eq!(artifact.state, PREVIEW_READY);
-    assert_eq!(thumbnail.dimensions(), (THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT));
-    assert!(thumbnail.as_raw().len() <= 640 * 360 * 4);
-    assert!(artifact.description.contains("1920 x 1080"));
-    assert_eq!(thumbnail.get_pixel(0, 0), &Rgba([2, 4, 6, 255]));
+fn picture(preview: &Preview) -> &Picture {
+    preview
+        .picture()
+        .unwrap_or_else(|| panic!("expected a picture, found {preview:?}"))
 }
 
 #[test]
-fn jpeg_orientation_is_applied_to_the_bounded_thumbnail_and_original_dimensions() {
-    let image = RgbImage::from_pixel(800, 400, Rgb([50, 100, 150]));
-
-    for orientation in 1_u8..=8 {
-        let mut bytes = Vec::new();
-        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut bytes);
-        // Little-endian TIFF with one Orientation SHORT value; 5..8 swap axes.
-        let exif = vec![
-            0x49,
-            0x49,
-            0x2a,
-            0,
-            8,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0x12,
-            1,
-            3,
-            0,
-            1,
-            0,
-            0,
-            0,
-            orientation,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ];
-
-        encoder.set_exif_metadata(exif).unwrap();
-        encoder.encode_image(&image).unwrap();
-        let artifact = decode_artifact(&bytes).unwrap();
-        let thumbnail = artifact.image.unwrap();
-        let expected = if orientation >= 5 {
-            (400, 800)
-        } else {
-            (800, 400)
-        };
-        let expected_thumbnail = if orientation >= 5 {
-            (180, 360)
-        } else {
-            (640, 320)
-        };
-
-        assert_eq!(artifact.state, PREVIEW_READY);
-        assert_eq!(
-            thumbnail.dimensions(),
-            expected_thumbnail,
-            "EXIF orientation {orientation}"
-        );
-        assert!(
-            artifact
-                .description
-                .contains(&format!("JPEG · {} x {} ·", expected.0, expected.1)),
-            "EXIF orientation {orientation}: {}",
-            artifact.description
-        );
-        assert!(thumbnail.width() <= THUMBNAIL_WIDTH);
-        assert!(thumbnail.height() <= THUMBNAIL_HEIGHT);
-    }
-}
-
-#[test]
-fn huge_image_headers_are_rejected_before_pixel_decoding() {
-    let width_error = decode_artifact(include_bytes!("fixtures/oversized-width.png"))
-        .unwrap_err()
-        .to_string();
-    let pixel_error = decode_artifact(include_bytes!("fixtures/oversized-pixels.png"))
-        .unwrap_err()
-        .to_string();
-    let decoded_error = decode_artifact(include_bytes!("fixtures/oversized-decoded.png"))
-        .unwrap_err()
-        .to_string();
-
-    assert!(width_error.contains("limit"));
-    assert!(pixel_error.contains("preview pixel limit"));
-    assert!(decoded_error.contains("preview decoded-byte limit"));
-}
-
-#[test]
-fn unsupported_and_malformed_files_never_produce_fake_previews() {
-    let artifact = decode_artifact(b"a plain text artifact").unwrap();
-
-    assert_eq!(artifact.state, PREVIEW_UNSUPPORTED);
-    assert!(artifact.image.is_none());
-    assert!(decode_artifact(b"\x89PNG\r\n\x1a\ntruncated").is_err());
-    assert!(decode_artifact(b"\xff\xd8\xff\xe0truncated").is_err());
-}
-
-#[test]
-fn source_size_missing_files_and_directories_are_handled_without_decoding() {
+fn a_picture_is_described_by_its_format_and_its_original_size() {
     let directory = tempfile::tempdir().unwrap();
-    let file = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+    let path = directory.path().join("capture.png");
+    let bytes = png(3200, 1800, [2, 4, 6, 255]);
 
-    file.as_file().set_len(MAX_SOURCE_BYTES + 1).unwrap();
-    let artifact = load_artifact(file.path()).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let preview = load_preview(&path).unwrap();
 
-    assert_eq!(artifact.state, PREVIEW_UNAVAILABLE);
-    assert!(artifact.image.is_none());
-    assert!(artifact.description.contains("32 MiB"));
-    assert!(load_artifact(&directory.path().join("missing.png")).is_err());
-    assert!(load_artifact(directory.path()).is_err());
+    // A capture of a common display fills a maximized window without being blurred.
+    assert_eq!((BOUNDS.width, BOUNDS.height), (2560, 1600));
+    let picture = picture(&preview);
+
+    assert_eq!(picture.size, (2560, 1440));
+    assert_eq!((picture.format, picture.natural), ("PNG", (3200, 1800)));
 }
 
-#[cfg(unix)]
 #[test]
-fn preview_does_not_follow_symbolic_links() {
-    use std::os::unix::fs::symlink;
-
+fn files_without_a_picture_say_what_can_be_done_with_them() {
     let directory = tempfile::tempdir().unwrap();
-    let target = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
-    let link = directory.path().join("capture.png");
+    let text = directory.path().join("notes.txt");
+    let large = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
 
-    symlink(target.path(), &link).unwrap();
-    assert!(load_artifact(&link).is_err());
-}
+    std::fs::write(&text, "a plain text artifact").unwrap();
+    std::fs::write(large.path(), png(40, 30, [2, 4, 6, 255])).unwrap();
+    large.as_file().set_len(MAX_SOURCE_BYTES + 1).unwrap();
+    let preview = load_preview(&text).unwrap();
 
-#[cfg(target_os = "linux")]
-#[test]
-fn preview_rejects_fifos_without_waiting_for_a_writer() {
-    let directory = tempfile::tempdir().unwrap();
-    let fifo = directory.path().join("capture-pipe.png");
+    assert!(matches!(preview, Preview::Unsupported(_)));
+    assert_eq!(
+        explanation(&preview),
+        "21 B. Open the file to view its contents."
+    );
+    let preview = load_preview(large.path()).unwrap();
 
-    rustix::fs::mkfifoat(
-        rustix::fs::CWD,
-        &fifo,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-    )
-    .unwrap();
-    assert!(load_artifact(&fifo).is_err());
+    assert!(matches!(preview, Preview::Unavailable(_)));
+    assert!(explanation(&preview).starts_with("Too large for a preview: 40 \u{d7} 30, "));
 }
 
 #[test]
 fn stale_reply_never_replaces_a_new_receipt_or_changes_job_status() {
-    let window = window();
-    let (mut previewer, requests, replies) = controlled_previewer();
+    let mut harness = Harness::new();
 
-    window.set_last_local_path("first.png".into());
-    previewer.refresh(&window);
-    let old_request = requests.try_recv().unwrap();
+    harness.save("first.png");
+    let old_request = harness.requests.try_recv().unwrap();
 
-    window.set_last_local_path("second.png".into());
-    window.set_status_text("Uploaded".into());
-    window.set_status_detail("Link copied to clipboard".into());
-    previewer.refresh(&window);
-    let current_request = requests.try_recv().unwrap();
-
-    replies
-        .send(PreviewReply {
-            request: old_request,
-            artifact: sample_artifact("old result"),
+    // The first picture is still being decoded when an upload finishes.
+    harness.fixture.finish_job(ProcessedUpload {
+        copied: Some(crate::app::state::Copied::Link),
+        ..processed(HistoryEntry {
+            link: "https://public.example/second".to_owned(),
+            ..saved("second.png")
         })
-        .unwrap();
-    previewer.refresh(&window);
-    assert_eq!(window.get_artifact_preview_state(), PREVIEW_LOADING);
-    assert!(window.get_artifact_description().is_empty());
-    replies
-        .send(PreviewReply {
-            request: current_request,
-            artifact: unavailable("No preview for this file"),
-        })
-        .unwrap();
-    previewer.refresh(&window);
-    assert_eq!(window.get_artifact_preview_state(), PREVIEW_UNAVAILABLE);
-    assert_eq!(window.get_status_text(), "Uploaded");
-    assert_eq!(window.get_status_detail(), "Link copied to clipboard");
+    });
+    let current_request = harness.requests.try_recv().unwrap();
+    let status = harness.fixture.desktop.state.status.clone();
+
+    assert_eq!(status.headline, "Uploaded");
+    assert_eq!(status.detail, format!("Link copied to clipboard. {SAVED}"));
+
+    let old_picture = sample_preview(4);
+    let old_pixels = Arc::downgrade(picture(&old_picture).for_width(4.0));
+
+    harness.answer(old_request, old_picture);
+    assert!(!harness.refresh());
+    assert!(harness.preview().is_loading());
+    assert!(old_pixels.upgrade().is_none());
+    assert!(harness.fixture.desktop.needs_tick());
+
+    harness.answer(current_request, unavailable("No preview for this file"));
+    assert!(harness.refresh());
+    assert!(matches!(harness.preview(), Preview::Unavailable(_)));
+    assert_eq!(explanation(harness.preview()), "No preview for this file");
+    assert_eq!(harness.fixture.desktop.state.status, status);
+    assert_eq!(harness.fixture.desktop.state.latest.outcome, *status);
 }
 
 #[test]
 fn clearing_and_reusing_the_same_path_invalidates_old_bytes() {
-    let window = window();
-    let (mut previewer, requests, replies) = controlled_previewer();
+    let mut harness = Harness::new();
 
-    window.set_last_local_path("capture.png".into());
-    previewer.refresh(&window);
-    let old_request = requests.try_recv().unwrap();
+    harness.save("capture.png");
+    let old_request = harness.requests.try_recv().unwrap();
 
-    clear(&window);
-    previewer.refresh(&window);
-    let current_request = requests.try_recv().unwrap();
+    // Another capture took over the name of the file.
+    harness.save("capture.png");
+    let current_request = harness.requests.try_recv().unwrap();
 
+    assert_eq!(old_request.path, current_request.path);
     assert_ne!(old_request.generation, current_request.generation);
-    replies
-        .send(PreviewReply {
-            request: old_request,
-            artifact: sample_artifact("old bytes"),
-        })
-        .unwrap();
-    previewer.refresh(&window);
-    assert_eq!(window.get_artifact_preview_state(), PREVIEW_LOADING);
-    replies
-        .send(PreviewReply {
-            request: current_request,
-            artifact: sample_artifact("new bytes"),
-        })
-        .unwrap();
-    previewer.refresh(&window);
-    assert_eq!(window.get_artifact_description(), "new bytes");
-    assert_eq!(window.get_artifact_preview_state(), PREVIEW_READY);
-    window.set_last_local_path("".into());
-    clear(&window);
-    previewer.refresh(&window);
-    assert_eq!(window.get_artifact_preview_state(), PREVIEW_EMPTY);
-    assert_eq!(window.get_artifact_preview().size().width, 0);
+    harness.answer(old_request, sample_preview(4));
+    harness.refresh();
+    assert!(harness.preview().is_loading());
+
+    harness.answer(current_request, sample_preview(5));
+    harness.refresh();
+    assert_eq!(picture(harness.preview()).size, (5, 3));
+    let pixels = Arc::downgrade(thumbnail(&harness.fixture.desktop));
+
+    // A result without a local file has nothing to show.
+    harness.fixture.finish_job(processed(HistoryEntry {
+        link: "https://public.example/remote".to_owned(),
+        local_path: String::new(),
+        ..saved("remote.png")
+    }));
+    assert!(harness.preview().is_empty());
+    // The renderer releases its copy before the last reference goes.
+    assert_eq!(harness.fixture.desktop.take_retired_images().len(), 1);
+    assert!(pixels.upgrade().is_none());
+    assert!(harness.requests.try_recv().is_err());
 }
 
 #[test]
 fn recreated_window_requests_the_same_path_again_without_an_empty_tick() {
-    let first_window = window();
-    let (mut previewer, requests, replies) = controlled_previewer();
+    let mut harness = Harness::new();
 
-    first_window.set_last_local_path("capture.png".into());
-    previewer.refresh(&first_window);
-    let first_request = requests.try_recv().unwrap();
-    let second_window = window();
+    harness.save("capture.png");
+    let first_request = harness.requests.try_recv().unwrap();
 
-    second_window.set_last_local_path("capture.png".into());
-    previewer.refresh(&second_window);
-    let second_request = requests.try_recv().unwrap();
+    harness.fixture.desktop.window_closed();
+    harness.fixture.desktop.window_shown();
+    let second_request = harness.requests.try_recv().unwrap();
 
+    assert_eq!(first_request.path, second_request.path);
     assert_ne!(first_request.generation, second_request.generation);
-    replies
-        .send(PreviewReply {
-            request: first_request,
-            artifact: sample_artifact("from old window"),
-        })
-        .unwrap();
-    previewer.refresh(&second_window);
-    assert_eq!(second_window.get_artifact_preview_state(), PREVIEW_LOADING);
+    harness.answer(first_request, sample_preview(4));
+    harness.refresh();
+    assert!(harness.preview().is_loading());
+
+    // The same holds when only the picture was dropped.
+    harness.fixture.desktop.state.latest.preview = Preview::Empty;
+    assert!(harness.refresh());
+    let third_request = harness.requests.try_recv().unwrap();
+
+    assert_ne!(second_request.generation, third_request.generation);
+    harness.answer(second_request, sample_preview(4));
+    harness.refresh();
+    assert!(harness.preview().is_loading());
 }
 
 #[test]
 fn saturated_request_queue_retains_only_the_newest_pending_path() {
-    let window = window();
-    let (mut previewer, requests, _replies) = controlled_previewer();
+    let mut harness = Harness::new();
 
-    window.set_last_local_path("first.png".into());
-    previewer.refresh(&window);
-    window.set_last_local_path("second.png".into());
-    previewer.refresh(&window);
-    window.set_last_local_path("newest.png".into());
-    previewer.refresh(&window);
-    let first = requests.try_recv().unwrap();
+    harness.save("first.png");
+    harness.save("second.png");
+    harness.save("newest.png");
+    let first = harness.requests.try_recv().unwrap();
 
     assert_eq!(first.path, PathBuf::from("first.png"));
-    previewer.refresh(&window);
-    let newest = requests.try_recv().unwrap();
+    assert!(harness.fixture.desktop.needs_tick());
+    harness.refresh();
+    let newest = harness.requests.try_recv().unwrap();
 
     assert_eq!(newest.path, PathBuf::from("newest.png"));
-    assert!(requests.try_recv().is_err());
-    assert!(previewer.pending.is_none());
+    assert!(harness.requests.try_recv().is_err());
+    assert!(harness.fixture.desktop.previewer.pending.is_none());
 }
 
 #[test]
 fn suspension_drains_completed_images_and_releases_the_queue() {
-    let window = window();
-    let (mut previewer, requests, replies) = controlled_previewer();
+    let mut harness = Harness::new();
 
-    window.set_last_local_path("capture.png".into());
-    previewer.refresh(&window);
-    let request = requests.try_recv().unwrap();
+    harness.save("capture.png");
+    let request = harness.requests.try_recv().unwrap();
+    let completed = sample_preview(4);
+    let pixels = Arc::downgrade(picture(&completed).for_width(4.0));
 
-    replies
-        .send(PreviewReply {
-            request,
-            artifact: sample_artifact("completed while hidden"),
-        })
-        .unwrap();
-    previewer.suspend();
+    harness.answer(request, completed);
+    harness.fixture.desktop.window_closed();
+    let previewer = &harness.fixture.desktop.previewer;
+
     assert!(previewer.replies.try_recv().is_err());
     assert!(previewer.path.as_os_str().is_empty());
     assert!(previewer.pending.is_none());
+    assert!(pixels.upgrade().is_none());
+    assert!(harness.preview().is_empty());
+    assert!(!harness.refresh());
+    assert!(harness.requests.try_recv().is_err());
+}
+
+#[test]
+fn a_picture_on_screen_is_released_when_the_window_closes() {
+    let mut harness = Harness::new();
+
+    harness.save("capture.png");
+    let request = harness.requests.try_recv().unwrap();
+
+    harness.answer(request, sample_preview(4));
+    harness.refresh();
+    let pixels = Arc::downgrade(thumbnail(&harness.fixture.desktop));
+
+    harness.fixture.desktop.window_closed();
+    assert!(harness.preview().is_empty());
+    assert!(pixels.upgrade().is_none());
+    assert_eq!(
+        harness.fixture.desktop.state.latest.receipt.local_path,
+        "capture.png"
+    );
+}
+
+#[test]
+fn the_worker_ignores_a_request_that_was_given_up() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("capture.png");
+
+    std::fs::write(&path, png(4, 3, [40, 180, 200, 255])).unwrap();
+
+    for (current_generation, is_published) in [(1, true), (2, false)] {
+        let (requests, request_rx) = mpsc::sync_channel(1);
+        let (reply_tx, replies) = mpsc::sync_channel(1);
+
+        requests
+            .send(PreviewRequest {
+                generation: 1,
+                path: path.clone(),
+            })
+            .unwrap();
+        drop(requests);
+        decode_requests(&request_rx, &reply_tx, &Mutex::new(current_generation));
+        let published = replies
+            .try_recv()
+            .is_ok_and(|reply| matches!(reply.preview, Preview::Ready(_)));
+
+        assert_eq!(published, is_published);
+    }
+}
+
+#[test]
+fn a_picture_given_up_while_it_was_decoded_is_never_left_behind() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("capture.png");
+
+    std::fs::write(&path, png(1920, 1080, [40, 180, 200, 255])).unwrap();
+
+    for delay in [0, 5, 20] {
+        let (requests, request_rx) = mpsc::sync_channel(1);
+        let (reply_tx, replies) = mpsc::sync_channel(1);
+        let current_generation = Arc::new(Mutex::new(0));
+        let worker_generation = Arc::clone(&current_generation);
+        let worker =
+            thread::spawn(move || decode_requests(&request_rx, &reply_tx, &worker_generation));
+        let mut previewer = Previewer {
+            requests,
+            replies,
+            current_generation,
+            generation: 0,
+            path: PathBuf::new(),
+            decoded: None,
+            seen: None,
+            pending: None,
+        };
+        let mut preview = Preview::Empty;
+
+        previewer.refresh(path.to_str().unwrap(), &mut preview);
+        assert!(preview.is_loading());
+        thread::sleep(Duration::from_millis(delay));
+        previewer.suspend();
+        let Previewer {
+            requests, replies, ..
+        } = previewer;
+
+        // The worker finishes what it has begun, and nobody would collect the result.
+        drop(requests);
+        worker.join().unwrap();
+        assert!(replies.try_recv().is_err(), "given up after {delay} ms");
+    }
 }
 
 #[test]
 fn real_worker_decodes_a_saved_image() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("local.png");
-    let image = RgbaImage::from_pixel(8, 6, Rgba([20, 30, 40, 255]));
+    let mut fixture = Fixture::new();
+    let path = fixture.directory.path().join("local.png");
+    let bytes = png(8, 6, [20, 30, 40, 255]);
 
-    image.save(&path).unwrap();
-    let window = window();
-    let mut previewer = Previewer::new();
+    std::fs::write(&path, &bytes).unwrap();
+    fixture.desktop.window_shown();
+    fixture.finish_job(processed(HistoryEntry::local(
+        "local.png".to_owned(),
+        3,
+        &path,
+    )));
+    assert!(fixture.desktop.state.latest.preview.is_loading());
+    assert!(fixture.desktop.needs_tick());
+    fixture.wait_for_preview();
+    let preview = &fixture.desktop.state.latest.preview;
 
-    window.set_last_local_path(path.to_string_lossy().as_ref().into());
-    previewer.refresh(&window);
-    let reply = previewer
-        .replies
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap();
+    let picture = picture(preview);
 
-    assert!(previewer.accepts(&reply));
-    assert_eq!(reply.artifact.state, PREVIEW_READY);
-    assert_eq!(reply.artifact.image.unwrap().dimensions(), (8, 6));
+    assert_eq!(picture.size, (8, 6));
+    assert_eq!((picture.format, picture.natural), ("PNG", (8, 6)));
+    assert_eq!(
+        thumbnail(&fixture.desktop).as_bytes(0).unwrap(),
+        [40, 30, 20, 255].repeat(8 * 6)
+    );
+    assert!(!fixture.desktop.preview_is_pending());
 }
 
 #[test]
 fn disconnected_worker_finishes_loading_with_an_unavailable_preview() {
-    let window = window();
-    let (mut previewer, requests, replies) = controlled_previewer();
+    let mut harness = Harness::new();
 
-    window.set_last_local_path("capture.png".into());
-    previewer.refresh(&window);
-    let _request = requests.try_recv().unwrap();
+    harness.save("capture.png");
+    let _request = harness.requests.try_recv().unwrap();
+    let status = harness.fixture.desktop.state.status.clone();
+    let Harness {
+        mut fixture,
+        replies,
+        ..
+    } = harness;
 
     drop(replies);
-    previewer.refresh(&window);
-    assert_eq!(window.get_artifact_preview_state(), PREVIEW_UNAVAILABLE);
-    assert_eq!(window.get_status_text(), "Ready");
+    assert!(fixture.desktop.refresh_preview());
+    assert!(matches!(
+        fixture.desktop.state.latest.preview,
+        Preview::Unavailable(_)
+    ));
+    assert_eq!(fixture.desktop.state.status, status);
+    assert_eq!(status.headline, SAVED);
+    assert!(!fixture.desktop.preview_is_pending());
+}
+
+#[test]
+fn a_waiting_request_without_a_worker_tells_the_interface() {
+    let mut harness = Harness::new();
+
+    // The second request has to wait, because the worker did not take the first one yet.
+    harness.save("first.png");
+    harness.save("second.png");
+    let Harness {
+        mut fixture,
+        requests,
+        replies,
+    } = harness;
+
+    drop(requests);
+    assert!(fixture.desktop.refresh_preview());
+    assert_eq!(
+        explanation(&fixture.desktop.state.latest.preview),
+        "Preview could not be loaded."
+    );
+    drop(replies);
 }

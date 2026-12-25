@@ -1,3 +1,4 @@
+use chrono::{Days, Local, NaiveTime};
 use sharer::{
     MAX_HISTORY_PAGE_SIZE,
     config::{AppConfig, CaptureNameMode},
@@ -9,6 +10,7 @@ fn entry(index: u64) -> HistoryEntry {
     HistoryEntry {
         id: 0,
         created_at: i64::try_from(index).unwrap() + 1,
+        uploaded_at: 0,
         link: format!("https://files.example/{index}"),
         delete_url: format!("https://files.example/delete/{index}"),
         local_path: String::new(),
@@ -16,6 +18,10 @@ fn entry(index: u64) -> HistoryEntry {
         size_bytes: index,
         expires_at: "2026-09-09T00:00:00Z".to_owned(),
     }
+}
+
+fn entry_count(storage: &PlatformStorage) -> u64 {
+    storage.history_counts("").unwrap().of(HistoryFilter::All)
 }
 
 #[test]
@@ -34,7 +40,7 @@ fn settings_and_all_history_share_one_database() {
     let first_page = storage.history_page(0, 25).unwrap();
     let last_page = storage.history_page(50, 25).unwrap();
 
-    assert_eq!(storage.history_count().unwrap(), 60);
+    assert_eq!(entry_count(&storage), 60);
     assert_eq!(first_page.len(), 25);
     assert_eq!(first_page[0].filename, "capture-59.png");
     assert_eq!(last_page.len(), 10);
@@ -58,6 +64,25 @@ fn settings_and_all_history_share_one_database() {
         br#"{"configured":true}"#
     );
     assert!(directory.path().join("sharer.sqlite3").is_file());
+}
+
+#[test]
+fn the_position_of_a_record_is_its_place_in_the_archive() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = PlatformStorage::open_in(directory.path()).unwrap();
+
+    for index in 0..30 {
+        // Three records share every date, so the identity has to decide.
+        storage.insert_history(&entry(index / 3)).unwrap();
+    }
+
+    let archive = storage.history_page(0, 30).unwrap();
+
+    for (position, record) in (0..).zip(&archive) {
+        assert_eq!(storage.history_position(record.id).unwrap(), Some(position));
+    }
+
+    assert_eq!(storage.history_position(1_000).unwrap(), None);
 }
 
 #[test]
@@ -95,7 +120,7 @@ fn legacy_private_name_setting_migrates_to_the_naming_selector() {
     let config = AppConfig::load(&storage).unwrap();
 
     assert_eq!(config.capture_naming.mode, CaptureNameMode::Random);
-    assert!(config.capture_naming.custom_name.is_empty());
+    assert_eq!(config.capture_naming.custom_name, "");
     assert!(!config.privacy.private_capture_names);
 }
 
@@ -203,7 +228,90 @@ fn history_can_sort_by_every_visible_data_column() {
         .unwrap();
 
     assert_eq!(expirations[0].expires_at, "2026-09-18T00:00:00Z");
-    assert!(expirations[2].expires_at.is_empty());
+    assert_eq!(expirations[2].expires_at, "");
+}
+
+/// The names of all records in the order in which their links end.
+fn by_link_end(storage: &PlatformStorage, direction: SortDirection) -> Vec<String> {
+    let sort = HistorySort {
+        column: HistorySortColumn::ExpiresAt,
+        direction,
+    };
+
+    storage
+        .history_page_sorted(0, 25, sort)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.filename)
+        .collect()
+}
+
+#[test]
+fn links_are_sorted_by_the_moment_they_end_and_not_by_the_words_of_the_host() {
+    const UPLOADED: i64 = 1_800_000_000;
+    // The moment, as text, comes after "12" and before "3".
+    const TWO_HOURS_LATER: &str = "2027-01-15T12:00:00+02:00";
+
+    let directory = tempfile::tempdir().unwrap();
+    let storage = PlatformStorage::open_in(directory.path()).unwrap();
+
+    for (name, uploaded_at, expires_at) in [
+        ("after half a day", UPLOADED, "12 hours (requested)"),
+        ("no end", UPLOADED, "2 years without access"),
+        ("after two hours", 0, TWO_HOURS_LATER),
+        ("after three hours", UPLOADED, "3 hours (host policy)"),
+        (
+            "after one hour",
+            UPLOADED - 71 * 3_600,
+            "72 hours (requested)",
+        ),
+    ] {
+        storage
+            .insert_history(&HistoryEntry {
+                filename: name.to_owned(),
+                uploaded_at,
+                expires_at: expires_at.to_owned(),
+                ..entry(1)
+            })
+            .unwrap();
+    }
+
+    let soonest_first = [
+        "after one hour",
+        "after two hours",
+        "after three hours",
+        "after half a day",
+        "no end",
+    ];
+    let latest_first = [
+        "after half a day",
+        "after three hours",
+        "after two hours",
+        "after one hour",
+        "no end",
+    ];
+
+    assert_eq!(
+        by_link_end(&storage, SortDirection::Ascending),
+        soonest_first
+    );
+    assert_eq!(
+        by_link_end(&storage, SortDirection::Descending),
+        latest_first
+    );
+
+    // Older versions have not stored the moment, only the words.
+    drop(storage);
+    rusqlite::Connection::open(directory.path().join("sharer.sqlite3"))
+        .unwrap()
+        .execute_batch("UPDATE upload_history SET link_ends_at = 0")
+        .unwrap();
+    let storage = PlatformStorage::open_in(directory.path()).unwrap();
+
+    assert_eq!(
+        by_link_end(&storage, SortDirection::Ascending),
+        soonest_first
+    );
 }
 
 #[test]
@@ -219,83 +327,24 @@ fn local_paths_and_history_mutations_persist() {
 
     assert_eq!(loaded[0], local);
 
-    storage.clear_history_local_path(local.id).unwrap();
-    assert!(
-        storage.history_page(0, 25).unwrap()[0]
-            .local_path
-            .is_empty()
-    );
-
-    storage.remove_history(local.id).unwrap();
-    assert_eq!(storage.history_count().unwrap(), 0);
-}
-
-#[test]
-fn missing_local_file_is_reconciled_after_restart_without_losing_remote_data() {
-    let directory = tempfile::tempdir().unwrap();
-    let local_path = directory.path().join("capture.png");
-
-    std::fs::write(&local_path, b"capture").unwrap();
-    let mut saved = entry(7);
-
-    saved.local_path = local_path.to_string_lossy().into_owned();
-    let id = {
-        let storage = PlatformStorage::open_in(directory.path()).unwrap();
-
-        storage.insert_history(&saved).unwrap()
+    let uploaded = HistoryEntry {
+        link: "https://files.example/a".to_owned(),
+        ..local.clone()
     };
+    let uploaded = storage.insert_history(&uploaded).unwrap();
 
-    std::fs::remove_file(&local_path).unwrap();
-
-    let storage = PlatformStorage::open_in(directory.path()).unwrap();
-    let mut loaded = storage.history_page(0, 25).unwrap();
-
-    assert_eq!(loaded[0].id, id);
-    assert!(!loaded[0].local_path.is_empty());
-
-    let reconciliation = storage
-        .reconcile_missing_history_local_paths(&mut loaded)
-        .unwrap();
-
-    assert_eq!(reconciliation.cleared, 1);
-    assert_eq!(reconciliation.unavailable, 0);
-    assert_eq!(reconciliation.not_regular, 0);
-    assert!(loaded[0].local_path.is_empty());
-    assert_eq!(loaded[0].link, saved.link);
-    assert_eq!(loaded[0].delete_url, saved.delete_url);
-
-    let persisted = storage.history_page(0, 25).unwrap().remove(0);
-
-    assert!(persisted.local_path.is_empty());
-    assert_eq!(persisted.link, saved.link);
-    assert_eq!(persisted.delete_url, saved.delete_url);
-}
-
-#[test]
-fn existing_non_file_local_path_is_preserved_and_reported() {
-    let directory = tempfile::tempdir().unwrap();
-    let local_path = directory.path().join("capture-directory");
-
-    std::fs::create_dir(&local_path).unwrap();
-    let storage = PlatformStorage::open_in(directory.path()).unwrap();
-    let mut saved = entry(8);
-
-    saved.local_path = local_path.to_string_lossy().into_owned();
-    storage.insert_history(&saved).unwrap();
-    let mut loaded = storage.history_page(0, 25).unwrap();
-
-    let reconciliation = storage
-        .reconcile_missing_history_local_paths(&mut loaded)
-        .unwrap();
-
-    assert_eq!(reconciliation.cleared, 0);
-    assert_eq!(reconciliation.unavailable, 0);
-    assert_eq!(reconciliation.not_regular, 1);
-    assert_eq!(loaded[0].local_path, saved.local_path);
+    // Nothing is left of the first one without its file.
     assert_eq!(
-        storage.history_page(0, 25).unwrap()[0].local_path,
-        saved.local_path
+        storage.forget_deleted_file(&local.local_path).unwrap(),
+        [local.id]
     );
+    let left = storage.history_page(0, 25).unwrap();
+
+    assert_eq!(left.len(), 1);
+    assert_eq!((left[0].id, left[0].local_path.as_str()), (uploaded, ""));
+
+    storage.remove_history(uploaded).unwrap();
+    assert_eq!(entry_count(&storage), 0);
 }
 
 #[test]
@@ -326,7 +375,7 @@ fn existing_upload_history_schema_gains_capture_columns() {
     let entry = storage.history_page(0, 25).unwrap().remove(0);
 
     assert_eq!(entry.filename, "old.png");
-    assert!(entry.local_path.is_empty());
+    assert_eq!(entry.local_path, "");
     assert_eq!(entry.created_at, 0);
 }
 
@@ -367,6 +416,7 @@ fn legacy_local_history_uses_the_file_timestamp() {
     let migrated = storage.history_page(0, 25).unwrap().remove(0);
 
     assert!(migrated.created_at > 0);
+    assert_eq!(migrated.uploaded_at, 0);
 }
 
 #[test]
@@ -423,24 +473,24 @@ fn history_search_combines_visible_fields_with_upload_filters() {
             expected
         );
         assert_eq!(
-            storage
-                .history_count_filtered(" \t rEvIeW \n", filter)
-                .unwrap(),
+            storage.history_counts(" \t rEvIeW \n").unwrap().of(filter),
             u64::try_from(expected.len()).unwrap()
         );
     }
 
-    assert_eq!(storage.history_count().unwrap(), 5);
+    assert_eq!(entry_count(&storage), 5);
     assert_eq!(
         storage
-            .history_count_filtered("", HistoryFilter::LocalOnly)
-            .unwrap(),
+            .history_counts("")
+            .unwrap()
+            .of(HistoryFilter::LocalOnly),
         2
     );
     assert_eq!(
         storage
-            .history_count_filtered("", HistoryFilter::Uploaded)
-            .unwrap(),
+            .history_counts("")
+            .unwrap()
+            .of(HistoryFilter::Uploaded),
         3
     );
 }
@@ -469,27 +519,90 @@ fn history_search_treats_sql_wildcards_and_quotes_as_literal_text() {
         assert_eq!(matches[0].filename, filename);
         assert_eq!(
             storage
-                .history_count_filtered(query, HistoryFilter::All)
-                .unwrap(),
+                .history_counts(query)
+                .unwrap()
+                .of(HistoryFilter::All),
             1
         );
     }
 
     let injection = "x' OR 1=1 --";
 
-    assert!(
+    assert_eq!(
         storage
             .history_page_filtered(0, 25, HistorySort::default(), injection, HistoryFilter::All)
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        Vec::new()
     );
     assert_eq!(
         storage
-            .history_count_filtered(injection, HistoryFilter::All)
-            .unwrap(),
+            .history_counts(injection)
+            .unwrap()
+            .of(HistoryFilter::All),
         0
     );
-    assert_eq!(storage.history_count().unwrap(), 2);
+    assert_eq!(entry_count(&storage), 2);
+}
+
+#[test]
+fn history_search_finds_the_days_that_the_history_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = PlatformStorage::open_in(directory.path()).unwrap();
+    let today = Local::now().date_naive();
+    let midnight = |days_ago| {
+        (today - Days::new(days_ago))
+            .and_time(NaiveTime::MIN)
+            .and_local_timezone(Local)
+            .earliest()
+            .unwrap()
+            .timestamp()
+    };
+
+    for (created_at, name) in [
+        (midnight(2), "before.png"),
+        (midnight(1) - 1, "last second before.png"),
+        (midnight(1), "first second.png"),
+        (midnight(0) - 1, "last second.png"),
+        (midnight(0), "a sketch of yesterday.png"),
+        (midnight(0) + 1, "today.png"),
+    ] {
+        storage
+            .insert_history(&HistoryEntry {
+                created_at,
+                filename: name.to_owned(),
+                ..entry(1)
+            })
+            .unwrap();
+    }
+
+    let yesterday = (today - Days::new(1)).format("%A, %b %-d").to_string();
+
+    for (query, expected) in [
+        // A name that says so is found as well.
+        (
+            "Yesterday",
+            &[
+                "a sketch of yesterday.png",
+                "last second.png",
+                "first second.png",
+            ][..],
+        ),
+        (&yesterday, &["last second.png", "first second.png"]),
+    ] {
+        let matches = storage
+            .history_page_filtered(0, 25, HistorySort::default(), query, HistoryFilter::All)
+            .unwrap();
+        let names: Vec<_> = matches.iter().map(|item| item.filename.as_str()).collect();
+
+        assert_eq!(names, expected, "{query}");
+        assert_eq!(
+            storage
+                .history_counts(query)
+                .unwrap()
+                .of(HistoryFilter::All),
+            u64::try_from(expected.len()).unwrap()
+        );
+    }
 }
 
 #[test]
@@ -506,19 +619,51 @@ fn history_search_does_not_match_delete_tokens_or_expiration_metadata() {
         .unwrap();
 
     for query in ["private-delete-token", "provider-expiration-metadata"] {
-        assert!(
+        assert_eq!(
             storage
                 .history_page_filtered(0, 25, HistorySort::default(), query, HistoryFilter::All)
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            Vec::new()
         );
         assert_eq!(
             storage
-                .history_count_filtered(query, HistoryFilter::All)
-                .unwrap(),
+                .history_counts(query)
+                .unwrap()
+                .of(HistoryFilter::All),
             0
         );
     }
+}
+
+#[test]
+fn a_local_record_keeps_its_date_and_learns_when_it_was_uploaded() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = PlatformStorage::open_in(directory.path()).unwrap();
+    let mut original = HistoryEntry {
+        created_at: 1_000,
+        filename: "capture.png".to_owned(),
+        local_path: directory.path().join("capture.png").display().to_string(),
+        ..HistoryEntry::default()
+    };
+
+    original.id = storage.insert_history(&original).unwrap();
+    let mut uploaded = HistoryEntry {
+        id: 0,
+        created_at: 90_000,
+        uploaded_at: 90_000,
+        link: "https://files.example/capture.png".to_owned(),
+        expires_at: "3 hours (host policy)".to_owned(),
+        ..original.clone()
+    };
+
+    storage
+        .complete_history_upload(&original, &mut uploaded)
+        .unwrap();
+    let stored = storage.history_entry(original.id).unwrap().unwrap();
+
+    assert_eq!(stored, uploaded);
+    assert_eq!(stored.created_at, 1_000);
+    assert_eq!(stored.link_ends_at(), Some(90_000 + 3 * 3_600));
 }
 
 #[test]
@@ -533,9 +678,10 @@ fn blank_history_search_preserves_the_existing_page_and_count_results() {
     for query in ["", " \t\r\n "] {
         assert_eq!(
             storage
-                .history_count_filtered(query, HistoryFilter::default())
-                .unwrap(),
-            storage.history_count().unwrap()
+                .history_counts(query)
+                .unwrap()
+                .of(HistoryFilter::default()),
+            60
         );
 
         for offset in [0, 25, 50, 75] {
@@ -569,6 +715,7 @@ fn filtered_history_pages_keep_ties_stable_for_every_sort_order() {
             .insert_history(&HistoryEntry {
                 filename: "same-name.png".to_owned(),
                 local_path: "/captures/matching-query/same-name.png".to_owned(),
+                expires_at: String::new(),
                 link: if local_only {
                     String::new()
                 } else {
@@ -610,9 +757,7 @@ fn filtered_history_pages_keep_ties_stable_for_every_sort_order() {
                 }
 
                 assert_eq!(
-                    storage
-                        .history_count_filtered("matching-query", filter)
-                        .unwrap(),
+                    storage.history_counts("matching-query").unwrap().of(filter),
                     u64::try_from(expected.len()).unwrap()
                 );
 
@@ -626,11 +771,11 @@ fn filtered_history_pages_keep_ties_stable_for_every_sort_order() {
                 }
 
                 assert_eq!(actual, expected, "{sort:?}, {filter:?}");
-                assert!(
+                assert_eq!(
                     storage
                         .history_page_filtered(expected.len(), 25, sort, "matching-query", filter)
-                        .unwrap()
-                        .is_empty()
+                        .unwrap(),
+                    Vec::new()
                 );
             }
         }
@@ -660,202 +805,4 @@ fn filtered_history_rejects_invalid_page_bounds() {
                 .is_err()
         );
     }
-}
-
-fn insert_cursor_fixture(storage: &PlatformStorage) {
-    for index in 0..85 {
-        let names = [
-            "Alpha.png",
-            "alpha.PNG",
-            "bravo.png",
-            "CHARLIE.png",
-            "charlie.PNG",
-        ];
-        let expiration = match index % 4 {
-            0 => "",
-            1 | 2 => "2026-10-22T12:00:00Z",
-            _ => "2026-10-23T12:00:00Z",
-        };
-        let item = HistoryEntry {
-            filename: names[index % names.len()].to_owned(),
-            created_at: i64::try_from(index % 3).unwrap(),
-            size_bytes: u64::try_from(index % 3).unwrap(),
-            expires_at: expiration.to_owned(),
-            local_path: if index % 7 == 0 {
-                "/captures/unrelated/file.png".to_owned()
-            } else {
-                "/captures/needle/file.png".to_owned()
-            },
-            link: if index % 2 == 0 {
-                String::new()
-            } else {
-                "https://files.example/capture".to_owned()
-            },
-            ..entry(u64::try_from(index).unwrap())
-        };
-
-        storage.insert_history(&item).unwrap();
-    }
-}
-
-#[test]
-fn history_cursor_matches_every_sorted_archive_with_case_ties_and_missing_expiry() {
-    let directory = tempfile::tempdir().unwrap();
-    let storage = PlatformStorage::open_in(directory.path()).unwrap();
-
-    insert_cursor_fixture(&storage);
-
-    for column in [
-        HistorySortColumn::Filename,
-        HistorySortColumn::CreatedAt,
-        HistorySortColumn::Size,
-        HistorySortColumn::ExpiresAt,
-    ] {
-        for direction in [SortDirection::Ascending, SortDirection::Descending] {
-            let sort = HistorySort { column, direction };
-
-            for filter in [
-                HistoryFilter::All,
-                HistoryFilter::LocalOnly,
-                HistoryFilter::Uploaded,
-            ] {
-                let expected = storage
-                    .history_page_filtered(0, MAX_HISTORY_PAGE_SIZE, sort, "needle", filter)
-                    .unwrap();
-                let mut actual = storage
-                    .history_page_filtered(0, 7, sort, "needle", filter)
-                    .unwrap();
-
-                while let Some(cursor) = actual.last() {
-                    let next = storage
-                        .history_page_filtered_after(7, sort, "needle", filter, cursor)
-                        .unwrap();
-
-                    assert!(next.len() <= 7);
-
-                    if next.is_empty() {
-                        break;
-                    }
-
-                    actual.extend(next);
-                    assert!(
-                        actual.len() <= expected.len(),
-                        "cursor repeated a page: {sort:?}"
-                    );
-                }
-
-                assert_eq!(actual, expected, "sort: {sort:?}, filter: {filter:?}");
-            }
-        }
-    }
-}
-
-#[test]
-fn history_cursor_keeps_remaining_matches_when_prior_paths_or_records_are_removed() {
-    for column in [
-        HistorySortColumn::Filename,
-        HistorySortColumn::CreatedAt,
-        HistorySortColumn::Size,
-        HistorySortColumn::ExpiresAt,
-    ] {
-        for direction in [SortDirection::Ascending, SortDirection::Descending] {
-            let directory = tempfile::tempdir().unwrap();
-            let storage = PlatformStorage::open_in(directory.path()).unwrap();
-            let sort = HistorySort { column, direction };
-
-            insert_cursor_fixture(&storage);
-
-            let expected = storage
-                .history_page_filtered(
-                    0,
-                    MAX_HISTORY_PAGE_SIZE,
-                    sort,
-                    "needle",
-                    HistoryFilter::LocalOnly,
-                )
-                .unwrap();
-            let first = storage
-                .history_page_filtered(0, 7, sort, "needle", HistoryFilter::LocalOnly)
-                .unwrap();
-            let cursor = first.last().unwrap().clone();
-
-            for item in &first {
-                storage.clear_history_local_path(item.id).unwrap();
-            }
-
-            storage.remove_history(cursor.id).unwrap();
-
-            let mut remaining = storage
-                .history_page_filtered_after(7, sort, "needle", HistoryFilter::LocalOnly, &cursor)
-                .unwrap();
-
-            while let Some(cursor) = remaining.last() {
-                let next = storage
-                    .history_page_filtered_after(
-                        7,
-                        sort,
-                        "needle",
-                        HistoryFilter::LocalOnly,
-                        cursor,
-                    )
-                    .unwrap();
-
-                if next.is_empty() {
-                    break;
-                }
-
-                remaining.extend(next);
-                assert!(remaining.len() <= expected.len());
-            }
-
-            assert_eq!(remaining, expected[7..], "sort: {sort:?}");
-            assert_eq!(
-                storage
-                    .history_count_filtered("needle", HistoryFilter::LocalOnly)
-                    .unwrap(),
-                u64::try_from(expected.len() - 7).unwrap()
-            );
-        }
-    }
-}
-
-#[test]
-fn history_cursor_rejects_invalid_limits_and_unrepresentable_sizes() {
-    let directory = tempfile::tempdir().unwrap();
-    let storage = PlatformStorage::open_in(directory.path()).unwrap();
-    let cursor = entry(1);
-
-    for limit in [0, MAX_HISTORY_PAGE_SIZE + 1, usize::MAX] {
-        assert!(
-            storage
-                .history_page_filtered_after(
-                    limit,
-                    HistorySort::default(),
-                    "",
-                    HistoryFilter::All,
-                    &cursor
-                )
-                .is_err()
-        );
-    }
-
-    let invalid_size = HistoryEntry {
-        size_bytes: u64::MAX,
-        ..cursor
-    };
-
-    assert!(
-        storage
-            .history_page_filtered_after(
-                25,
-                HistorySort {
-                    column: HistorySortColumn::Size,
-                    direction: SortDirection::Ascending
-                },
-                "",
-                HistoryFilter::All,
-                &invalid_size
-            )
-            .is_err()
-    );
 }

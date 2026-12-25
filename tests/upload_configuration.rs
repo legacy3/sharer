@@ -14,7 +14,7 @@ fn new_provider_credentials_default_empty_and_stay_redacted() {
     )
     .unwrap();
 
-    assert!(credentials.pixeldrain.is_empty());
+    assert_eq!(credentials.pixeldrain, "");
     credentials.set_for_provider(UploaderKind::Pixeldrain, "pixel-secret".to_owned());
     assert_eq!(
         credentials.for_provider(UploaderKind::Pixeldrain),
@@ -33,7 +33,7 @@ fn new_provider_credentials_default_empty_and_stay_redacted() {
         UploaderKind::TransferSh,
     ] {
         credentials.set_for_provider(kind, "must-not-leak".to_owned());
-        assert!(credentials.for_provider(kind).is_empty());
+        assert_eq!(credentials.for_provider(kind), "");
     }
 
     let debug = format!("{credentials:?}");

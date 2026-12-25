@@ -1,6 +1,16 @@
 //! Headless subprocess output must remain usable by scripts and pipelines.
 
-use std::process::{Command, Output, Stdio};
+use std::{
+    process::{Command, Output, Stdio},
+    thread,
+    time::Duration,
+};
+
+use sharer::{
+    config::AppConfig,
+    storage::{PlatformStorage, Storage as _},
+    upload::UploaderKind,
+};
 
 fn command(profile: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ShareR"));
@@ -42,6 +52,81 @@ fn initialization_and_history_preserve_piped_stdout() {
         serde_json::from_slice::<serde_json::Value>(&history.stdout).unwrap(),
         serde_json::json!([])
     );
+}
+
+/// Only the setup or the settings of the desktop app turn uploads of every capture on.
+#[test]
+fn initialization_leaves_uploads_of_every_capture_to_the_desktop_app() {
+    let config = |is_finished, uploads, saves| {
+        let mut config = AppConfig::default();
+
+        config.behavior.onboarding_complete = is_finished;
+        config.behavior.auto_upload_captures = uploads;
+        config.behavior.save_captures = saves;
+        config
+    };
+
+    for (stored, expected) in [
+        (None, config(true, false, true)),
+        // The app was open, but its setup was never finished.
+        (Some(config(false, true, false)), config(true, false, true)),
+        (Some(config(true, true, false)), config(true, true, false)),
+        (Some(config(true, false, true)), config(true, false, true)),
+    ] {
+        let profile = tempfile::tempdir().unwrap();
+        let storage = PlatformStorage::open_in(profile.path()).unwrap();
+
+        if let Some(stored) = stored {
+            stored.save(&storage).unwrap();
+        }
+
+        let initialized = command(profile.path())
+            .args(["--init", "catbox"])
+            .output()
+            .unwrap();
+
+        assert_success(&initialized);
+        assert_eq!(
+            AppConfig::load(&storage).unwrap(),
+            AppConfig {
+                uploader_kind: UploaderKind::Catbox,
+                ..expected
+            }
+        );
+    }
+}
+
+/// The desktop app can save its settings at the same moment.
+#[test]
+fn initialization_keeps_what_the_desktop_app_is_saving() {
+    let profile = tempfile::tempdir().unwrap();
+    let storage = PlatformStorage::open_in(profile.path()).unwrap();
+    let mut expected = AppConfig::default();
+    let mut initializer = None;
+
+    expected.behavior.onboarding_complete = true;
+    expected.save(&storage).unwrap();
+    expected.behavior.auto_upload_captures = false;
+    expected.privacy.require_tor = true;
+    storage
+        .update("application", |_| {
+            initializer = Some(
+                command(profile.path())
+                    .args(["--init", "catbox"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?,
+            );
+            // Long enough to read the old settings, and shorter than it waits for the database.
+            thread::sleep(Duration::from_secs(1));
+
+            Ok(serde_json::to_vec(&expected)?)
+        })
+        .unwrap();
+    assert_success(&initializer.unwrap().wait_with_output().unwrap());
+    expected.uploader_kind = UploaderKind::Catbox;
+
+    assert_eq!(AppConfig::load(&storage).unwrap(), expected);
 }
 
 #[test]

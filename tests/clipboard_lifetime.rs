@@ -71,7 +71,7 @@ fn copied_values_survive_return_and_overwrite() {
     let file = directory.path().join("clipboard fixture #1.txt");
 
     std::fs::write(&file, b"dummy clipboard fixture").unwrap();
-    copy_file(&file).unwrap();
+    copy_file(&file, || true).unwrap();
     assert_external_clipboard("file", file.to_str().unwrap());
     assert_eq!(read_payload().unwrap().filename, "clipboard fixture #1.txt");
 
@@ -83,7 +83,7 @@ fn copied_values_survive_return_and_overwrite() {
         .unwrap()
         .unwrap();
     assert_external_clipboard("text", second);
-    assert!(copy_file(&directory.path().join("missing.txt")).is_err());
+    assert!(copy_file(&directory.path().join("missing.txt"), || true).is_err());
     assert_external_clipboard("text", second);
     drop(other_session);
 }
