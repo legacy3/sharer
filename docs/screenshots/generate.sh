@@ -47,8 +47,16 @@ gallery_dir="$work_dir/gallery"
 app_pid=""
 xvfb_pid=""
 wm_pid=""
+tray_pid=""
 fixture_pid=""
 latest_view=""
+
+# The default window at 200%, on a screen that still has room around it.
+scale=2
+window_width=$((1000 * scale))
+window_height=$((680 * scale))
+screen_width=2200
+screen_height=1500
 
 stop_process() {
 	local process_id="$1"
@@ -97,6 +105,14 @@ cleanup() {
 	else
 		diagnostics_failed=1
 	fi
+	# Without a complete gallery, keep every picture that was taken so far.
+	if ((status != 0)); then
+		for picture in "$gallery_dir"/*.png; do
+			if [[ -f "$picture" ]]; then
+				cp -- "$picture" "$output_dir/diagnostic-${picture##*/}" || diagnostics_failed=1
+			fi
+		done
+	fi
 	if [[ -n "$xvfb_pid" ]] && kill -0 "$xvfb_pid" 2>/dev/null; then
 		timeout --kill-after=1s 5s import -window root "$output_dir/diagnostic-root.png" 2>/dev/null || diagnostics_failed=1
 		{
@@ -130,7 +146,7 @@ cleanup() {
 		done
 	fi
 	stop_app || status=1
-	for process_id in "$fixture_pid" "$wm_pid" "$xvfb_pid"; do
+	for process_id in "$fixture_pid" "$tray_pid" "$wm_pid" "$xvfb_pid"; do
 		if [[ -n "$process_id" ]]; then
 			stop_process "$process_id" || status=1
 		fi
@@ -155,14 +171,36 @@ if [[ "$frozen_hash" != "$source_hash" ]]; then
 	echo "desktop binary changed while freezing it" >&2
 	exit 1
 fi
-mkdir -p "$gallery_dir" "$work_dir/captures"
+mkdir -p "$gallery_dir"
 
 display_number=90
 while [[ -e "/tmp/.X11-unix/X$display_number" || -e "/tmp/.X$display_number-lock" ]]; do
 	display_number=$((display_number + 1))
 done
 export DISPLAY=":$display_number"
-export SLINT_BACKEND=winit-software SLINT_SCALE_FACTOR=2
+# The app prefers Wayland and would otherwise open on the developer's own session.
+unset WAYLAND_DISPLAY WAYLAND_SOCKET
+export XDG_SESSION_TYPE=x11
+export GPUI_X11_SCALE_FACTOR="$scale"
+# Nothing of the developer is read or changed. Without a session bus there is no file manager
+# and no preference for dark or light either.
+export HOME="$work_dir/home" TZ=UTC
+export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
+export XDG_CACHE_HOME="$HOME/.cache" XDG_STATE_HOME="$HOME/.local/state"
+export XDG_RUNTIME_DIR="$work_dir/run"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+mkdir -p "$HOME"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+# Draw with Mesa's software drivers everywhere: another GPU would change the pixels.
+# A multilib system lists one Vulkan driver per architecture; the loader skips the wrong ones.
+unset GPUI_DEVICE_ID
+software_drivers="$(find /usr/share/vulkan/icd.d /etc/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -printf '%p:' 2>/dev/null || true)"
+if [[ -z "$software_drivers" ]]; then
+	echo "missing Mesa's software Vulkan driver (Ubuntu package: mesa-vulkan-drivers)" >&2
+	exit 1
+fi
+export LIBGL_ALWAYS_SOFTWARE=1
+export VK_DRIVER_FILES="${software_drivers%:}" VK_ICD_FILENAMES="${software_drivers%:}"
 # Defense in depth only: the caller's network isolation is the hard boundary.
 # All capture actions below are local-only; no upload action is invoked.
 export HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9
@@ -171,7 +209,7 @@ export NO_PROXY="" no_proxy=""
 
 # Keep a full framebuffer below X11's request limit when shared-memory IPC is
 # unavailable in the sandbox. The app still fits at 200% scale.
-Xvfb "$DISPLAY" -screen 0 2200x1500x24 -nolisten tcp >"$work_dir/xvfb.log" 2>&1 &
+Xvfb "$DISPLAY" -screen 0 "${screen_width}x${screen_height}x24" -nolisten tcp >"$work_dir/xvfb.log" 2>&1 &
 xvfb_pid=$!
 for _ in {1..50}; do
 	if xdotool getmouselocation >/dev/null 2>&1; then
@@ -250,12 +288,68 @@ finally:
     xlib.XCloseDisplay(connection)
 PY
 
-config_root="$work_dir/config"
-export XDG_CONFIG_HOME="$config_root" XDG_DATA_HOME="$work_dir/data"
-export SHARER_CONFIG_DIR="$config_root/sharer"
+# Most desktops have a tray, and the General settings say what the app does with it. ShareR
+# recognizes a tray by the owner of this X11 selection, so nothing has to be drawn.
+python3 - "$work_dir/tray-ready" <<'PY' &
+import ctypes
+import ctypes.util
+import os
+from pathlib import Path
+import signal
+import sys
+
+xlib = ctypes.CDLL(ctypes.util.find_library('X11'))
+xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+xlib.XOpenDisplay.restype = ctypes.c_void_p
+xlib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+xlib.XDefaultRootWindow.restype = ctypes.c_ulong
+xlib.XCreateSimpleWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_ulong]
+xlib.XCreateSimpleWindow.restype = ctypes.c_ulong
+xlib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+xlib.XInternAtom.restype = ctypes.c_ulong
+xlib.XSetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+xlib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+connection = xlib.XOpenDisplay(os.environ['DISPLAY'].encode())
+if not connection:
+    raise RuntimeError('Cannot connect to private X server')
+owner = xlib.XCreateSimpleWindow(connection, xlib.XDefaultRootWindow(connection), 0, 0, 1, 1, 0, 0, 0)
+xlib.XSetSelectionOwner(connection, xlib.XInternAtom(connection, b'_NET_SYSTEM_TRAY_S0', 0), owner, 0)
+xlib.XSync(connection, 0)
+Path(sys.argv[1]).touch()
+signal.pause()
+PY
+tray_pid=$!
+for _ in {1..50}; do
+	if [[ -e "$work_dir/tray-ready" ]] || ! kill -0 "$tray_pid" 2>/dev/null; then
+		break
+	fi
+	sleep 0.1
+done
+if [[ ! -e "$work_dir/tray-ready" ]]; then
+	echo "the stand-in for the tray did not become ready" >&2
+	exit 1
+fi
+
+export SHARER_CONFIG_DIR="$XDG_CONFIG_HOME/sharer"
 "$binary" --init uguu >/dev/null
 database="$SHARER_CONFIG_DIR/sharer.sqlite3"
-capture_directory_sql="${work_dir//\'/\'\'}/captures"
+capture_directory="$HOME/Pictures/ShareR"
+sample_directory="$capture_directory/$(date +%Y-%m)"
+mkdir -p "$sample_directory"
+
+# Earlier captures for the history. Like the document below, they show nothing real.
+convert -size 960x600 xc:'#F7F3EA' \
+	-fill '#D9572B' -draw 'rectangle 60,60 220,540' -fill '#E8A33D' -draw 'rectangle 230,60 390,540' \
+	-fill '#6FAE8F' -draw 'rectangle 400,60 560,540' -fill '#2B7A8C' -draw 'rectangle 570,60 730,540' \
+	-fill '#23323B' -draw 'rectangle 740,60 900,540' "$sample_directory/color-study.png"
+convert -size 800x600 xc:'#E6EEF0' -fill none -stroke '#FFFFFF' -strokewidth 26 \
+	-draw 'line 0,170 800,120' -draw 'line 190,0 260,600' -draw 'line 560,0 520,600' -draw 'line 0,460 800,430' \
+	-stroke '#D9572B' -strokewidth 10 -draw 'polyline 90,452 243,446 212,158 545,136 531,436 720,433' \
+	-fill '#FFFFFF' -draw 'circle 90,452 90,468' -draw 'circle 720,433 720,449' "$sample_directory/route-map.png"
+# A quote in a path would end the SQL text too early.
+capture_directory_sql="${capture_directory//\'/\'\'}"
+sample_directory_sql="${sample_directory//\'/\'\'}"
 
 sqlite3 "$database" <<SQL
 UPDATE settings
@@ -275,11 +369,15 @@ SET value = CAST(json_set(
 ) AS BLOB)
 WHERE key = 'application';
 DELETE FROM upload_history;
-INSERT INTO upload_history (created_at, original_name, size_bytes, link, delete_url, expires_at)
-VALUES (1792690200, 'release-notes.pdf', 2411725, 'https://files.example/release-notes.pdf', 'https://files.example/private-delete/fixture-only', 'Retention set by host');
-INSERT INTO upload_history (created_at, original_name, size_bytes, link, delete_url, expires_at)
-VALUES (1792686600, 'capture-hdr.jpg', 7340032, 'https://files.example/capture-hdr.jpg', '', '2026-10-25 19:30 UTC');
+-- An ended link, one without a known end, one that still works, and a local file.
+INSERT INTO upload_history (created_at, uploaded_at, original_name, size_bytes, link, delete_url, expires_at, local_path)
+VALUES
+    (strftime('%s', 'now') - 180000, strftime('%s', 'now') - 180000, 'capture-hdr.jpg', 7340032, 'https://files.example/capture-hdr.jpg', '', '3 hours (host policy)', ''),
+    (strftime('%s', 'now') - 93600, strftime('%s', 'now') - 93600, 'release-notes.pdf', 2411725, 'https://files.example/release-notes.pdf', 'https://files.example/private-delete/fixture-only', 'managed by Custom', ''),
+    (strftime('%s', 'now') - 7200, strftime('%s', 'now') - 7200, 'color-study.png', $(stat -c %s "$sample_directory/color-study.png"), 'https://files.example/color-study.png', '', '72 hours (requested)', '$sample_directory_sql/color-study.png'),
+    (strftime('%s', 'now') - 3600, 0, 'route-map.png', $(stat -c %s "$sample_directory/route-map.png"), '', '', '', '$sample_directory_sql/route-map.png');
 SQL
+last_sample="$(sqlite3 "$database" 'SELECT max(id) FROM upload_history;')"
 if [[ "$(sqlite3 "$database" "SELECT json_extract(value, '$.auto_upload_captures') || ':' || json_extract(value, '$.save_captures') FROM settings WHERE key = 'application';")" != '0:1' ]]; then
 	echo "screenshot profile did not retain local-only capture settings" >&2
 	exit 1
@@ -288,16 +386,19 @@ fi
 # A synthetic document, shown on this private X server, is captured by ShareR
 # itself. The resulting preview is not injected into a component or screenshot.
 convert -size 600x400 xc:'#F2F5F7' \
-	-font "$project_root/assets/fonts/IBMPlexSans-SemiBold.ttf" \
+	-font "$project_root/assets/fonts/Archivo-SemiBold.ttf" \
 	-fill '#17372F' -draw 'roundrectangle 24,24 576,105 12,12' \
 	-fill '#82E0BF' -pointsize 28 -annotate +48+75 'Release checklist' \
 	-fill '#203C38' -pointsize 20 -annotate +82+162 'Capture the important details' \
 	-annotate +82+224 'Review before sharing' -annotate +82+286 'Keep a local copy' \
 	-fill '#4FA98A' -draw 'roundrectangle 46,144 62,160 3,3' \
 	-draw 'roundrectangle 46,206 62,222 3,3' -draw 'roundrectangle 46,268 62,284 3,3' \
-	-font "$project_root/assets/fonts/IBMPlexSans-Regular.ttf" \
+	-font "$project_root/assets/fonts/Archivo-Regular.ttf" \
 	-fill '#637B8D' -pointsize 16 -annotate +46+350 'Synthetic screenshot fixture · no personal data' \
 	"$work_dir/document.png"
+convert -size "${screen_width}x${screen_height}" gradient:'#2F4A5E'-'#8C5A4A' "$work_dir/wallpaper.png"
+# This form of display ends with an error code although it has drawn the wallpaper.
+display -window root "$work_dir/wallpaper.png" >/dev/null 2>&1 || true
 display -title 'ShareR synthetic fixture' -geometry +1200+180 "$work_dir/document.png" >"$work_dir/fixture.log" 2>&1 &
 fixture_pid=$!
 fixture_window=""
@@ -326,25 +427,60 @@ fixture_width=""
 fixture_height=""
 while IFS='=' read -r property value; do
 	case "$property" in
-	X) fixture_x="$value" ;;
-	Y) fixture_y="$value" ;;
 	WIDTH) fixture_width="$value" ;;
 	HEIGHT) fixture_height="$value" ;;
 	esac
 done < <(xdotool getwindowgeometry --shell "$fixture_window")
+# The position that getwindowgeometry prints counts the window frame twice. The pointer
+# shows where the document really starts.
+xdotool mousemove --window "$fixture_window" 0 0
+while IFS='=' read -r property value; do
+	case "$property" in
+	X) fixture_x="$value" ;;
+	Y) fixture_y="$value" ;;
+	esac
+done < <(xdotool getmouselocation --shell)
 if [[ ! "$fixture_x" =~ ^[0-9]+$ || ! "$fixture_y" =~ ^[0-9]+$ || "$fixture_width:$fixture_height" != 600:400 ]]; then
 	echo "cannot determine the synthetic fixture's client coordinates" >&2
 	exit 1
 fi
 
-window_id=""
-launch_app() {
-	local log_file="$1"
-	"$binary" >"$log_file" 2>&1 &
-	app_pid=$!
-	window_id=""
+# What a window shows. An image file would also contain the time.
+picture_of() {
+	timeout --kill-after=1s 10s import -window "$1" -depth 8 rgb:- | sha256sum
+}
+
+# Animations have ended and pictures from the background have arrived once a window
+# looks the same several times in a row. Leaves that picture in still_picture.
+still_picture=""
+wait_until_still() {
+	local current
+	local unchanged=0
+	still_picture=""
 	for _ in {1..100}; do
-		local window_ids
+		if current="$(picture_of "$1")"; then
+			if [[ "$current" == "$still_picture" ]]; then
+				unchanged=$((unchanged + 1))
+				if ((unchanged >= 3)); then
+					return 0
+				fi
+			else
+				unchanged=0
+				still_picture="$current"
+			fi
+		fi
+		sleep 0.1
+	done
+	echo "a window does not come to rest: $(xdotool getwindowname "$1" 2>/dev/null || true)" >&2
+	return 1
+}
+
+window_id=""
+find_app_window() {
+	local log_file="$1"
+	local window_ids
+	window_id=""
+	for _ in {1..300}; do
 		window_ids="$(xdotool search --onlyvisible --name '^ShareR$' 2>/dev/null || true)"
 		if [[ -n "$window_ids" ]]; then
 			window_id="${window_ids%%$'\n'*}"
@@ -361,57 +497,80 @@ launch_app() {
 		echo "ShareR window did not appear" >&2
 		exit 1
 	fi
-	xdotool windowsize "$window_id" 1840 1240 windowmove "$window_id" 0 0
+	xdotool windowsize "$window_id" "$window_width" "$window_height" windowmove "$window_id" 0 0
 	timeout 5s xdotool windowactivate --sync "$window_id"
-	sleep 0.5
 }
 
-# Input coordinates are logical pixels at the app's default 920×620 size.
-click_at() {
-	timeout 5s xdotool windowactivate --sync "$window_id"
-	xdotool mousemove --sync --window "$window_id" "$((2 * $1))" "$((2 * $2))" click 1
-	sleep 0.25
-}
-
-scroll_page() {
-	local count="$1"
-	local button="${2:-5}"
-	xdotool mousemove --sync --window "$window_id" 1764 1020 click --repeat "$count" --delay 25 "$button"
-	sleep 0.3
+launch_app() {
+	"$binary" >"$1" 2>&1 &
+	app_pid=$!
+	find_app_window "$1"
 }
 
 capture_view() {
 	local filename="$1"
-	xdotool mousemove --window "$window_id" 2 2
-	sleep 0.2
+	# A pointer that leaves over the corner of the window ends the focus ring of the
+	# keyboard and hovers over nothing.
+	xdotool mousemove --window "$window_id" "$((window_width - 1))" "$((window_height - 1))"
+	sleep 0.1
+	xdotool mousemove "$((screen_width - 1))" "$((screen_height - 1))"
+	wait_until_still "$window_id"
 	import -window "$window_id" "$gallery_dir/$filename"
-	mogrify -strip "$gallery_dir/$filename"
-	if [[ "$(identify -format '%w %h' "$gallery_dir/$filename")" != '1840 1240' ]]; then
-		echo "unexpected screenshot size: $filename" >&2
+	finish_picture "$filename" "$window_width $window_height"
+}
+
+finish_picture() {
+	mogrify -strip "$gallery_dir/$1"
+	if [[ "$(identify -format '%w %h' "$gallery_dir/$1")" != "$2" ]]; then
+		echo "unexpected screenshot size: $1" >&2
 		exit 1
 	fi
-	latest_view="$filename"
+	latest_view="$1"
+}
+
+# Pages are reached with the keyboard only: a changed layout must not break this script.
+# The view has to look different afterwards, or the gallery would show one page twice.
+press_for_view() {
+	local filename="$1"
+	local before="$still_picture"
+	local current
+	shift
+	timeout 5s xdotool windowactivate --sync "$window_id"
+	xdotool key --clearmodifiers "$@"
+	for _ in {1..50}; do
+		if current="$(picture_of "$window_id")" && [[ "$current" != "$before" ]]; then
+			break
+		fi
+		sleep 0.1
+	done
+	capture_view "$filename"
+	if [[ "$still_picture" == "$before" ]]; then
+		echo "$filename shows nothing new after pressing: $*" >&2
+		exit 1
+	fi
 }
 
 launch_app "$work_dir/sharer.log"
 capture_view capture.png
 
-click_at 284 150
+# The global shortcut hides the window and covers the screen with the selector: the
+# visible window of ShareR that is as large as the screen.
+xdotool key --clearmodifiers ctrl+Print
+full_screen="0,0 ${screen_width}x${screen_height}"
 selector_stable=0
 for _ in {1..100}; do
-	selector_windows="$(timeout --kill-after=1s 3s xdotool search --onlyvisible --name '^Select a region$' 2>/dev/null || true)"
-	if [[ -n "$selector_windows" ]]; then
-		selector_window="${selector_windows%%$'\n'*}"
-		selector_geometry="$(timeout --kill-after=1s 3s xdotool getwindowgeometry --shell "$selector_window" 2>/dev/null || true)"
-		selector_geometry=$'\n'"$selector_geometry"$'\n'
-		if [[ "$selector_geometry" == *$'\nX=0\n'* && "$selector_geometry" == *$'\nY=0\n'* &&
-			"$selector_geometry" == *$'\nWIDTH=2200\n'* && "$selector_geometry" == *$'\nHEIGHT=1500\n'* ]]; then
-			selector_stable=$((selector_stable + 1))
-			if ((selector_stable >= 3)); then
-				break
-			fi
-		else
-			selector_stable=0
+	selector_bounds=""
+	for selector_window in $(timeout --kill-after=1s 3s xdotool search --onlyvisible --class '^sharer$' 2>/dev/null || true); do
+		selector_bounds="$(timeout --kill-after=1s 3s xdotool getwindowgeometry --shell "$selector_window" 2>/dev/null |
+			awk -F= '{ value[$1] = $2 } END { print value["X"] "," value["Y"] " " value["WIDTH"] "x" value["HEIGHT"] }' || true)"
+		if [[ "$selector_bounds" == "$full_screen" ]]; then
+			break
+		fi
+	done
+	if [[ "$selector_bounds" == "$full_screen" ]]; then
+		selector_stable=$((selector_stable + 1))
+		if ((selector_stable >= 3)); then
+			break
 		fi
 	else
 		selector_stable=0
@@ -425,11 +584,17 @@ fi
 # Capture the document content, leaving the displayed fixture's bottom edge out.
 # The final text baseline is y=350; the inset keeps a clear lower margin.
 # ShareR hides its window during region selection, revealing the fixture below.
-xdotool mousemove "$((fixture_x + 1))" "$((fixture_y + 1))" mousedown 1 \
-	mousemove "$((fixture_x + 599))" "$((fixture_y + 375))" mouseup 1
+xdotool mousemove "$((fixture_x + 1))" "$((fixture_y + 1))"
+wait_until_still root
+xdotool mousedown 1 mousemove "$((fixture_x + 300))" "$((fixture_y + 200))" \
+	mousemove "$((fixture_x + 599))" "$((fixture_y + 375))"
+wait_until_still root
+import -window root "$gallery_dir/region.png"
+finish_picture region.png "$screen_width $screen_height"
+xdotool mouseup 1
 local_capture=""
 for _ in {1..150}; do
-	local_capture="$(sqlite3 -cmd '.timeout 1000' "$database" "SELECT local_path FROM upload_history WHERE link = '' AND local_path != '' ORDER BY id DESC LIMIT 1;")"
+	local_capture="$(sqlite3 -cmd '.timeout 1000' "$database" "SELECT local_path FROM upload_history WHERE link = '' AND local_path != '' AND id > $last_sample ORDER BY id DESC LIMIT 1;")"
 	if [[ -n "$local_capture" && -s "$local_capture" ]]; then
 		break
 	fi
@@ -439,45 +604,33 @@ if [[ -z "$local_capture" || ! -s "$local_capture" ]]; then
 	echo "ShareR did not save the local fixture capture" >&2
 	exit 1
 fi
-sleep 1
+find_app_window "$work_dir/sharer.log"
 capture_view capture-result.png
 
-click_at 80 142
-capture_view history.png
+press_for_view history.png ctrl+2
 
-click_at 80 188
-click_at 214 136
-capture_view settings-general.png
-click_at 289 136
-capture_view settings-capture.png
-click_at 326 88
-if [[ "$(sqlite3 -cmd '.timeout 1000' "$database" "SELECT json_extract(value, '$.settings_mode') FROM settings WHERE key = 'application';")" != advanced ]]; then
-	echo "Advanced mode did not become active" >&2
-	exit 1
-fi
-scroll_page 60 4
-# Keep the Recording heading and its complete card in the featured view.
-scroll_page 3
-capture_view settings-recording.png
-click_at 227 88
-if [[ "$(sqlite3 -cmd '.timeout 1000' "$database" "SELECT json_extract(value, '$.settings_mode') FROM settings WHERE key = 'application';")" != simple ]]; then
-	echo "Simple mode did not become active" >&2
-	exit 1
-fi
-click_at 359 136
-# Whole wheel steps overshoot this short pane. Use the observed thumb position.
-scroll_page 60
-xdotool mousemove --sync --window "$window_id" 1782 790 mousedown 1 \
-	mousemove --sync --window "$window_id" 1782 750 mouseup 1
-sleep 0.3
-capture_view settings-upload.png
-click_at 429 136
-capture_view settings-privacy.png
+# The settings show where captures go. The folder of this run would be a strange example, and
+# nothing is saved any more.
+stop_app
+sqlite3 "$database" "UPDATE settings SET value = CAST(json_set(CAST(value AS TEXT),
+    '$.capture_directory', '/home/you/Pictures/ShareR') AS BLOB) WHERE key = 'application';"
+launch_app "$work_dir/sharer.log"
+
+press_for_view settings-general.png ctrl+comma
+# Tab enters the list of sections, and the arrow keys walk through it.
+press_for_view settings-capture.png Tab Down
+press_for_view settings-upload.png Down
+press_for_view settings-privacy.png Down
 
 # First run has a separate empty profile; do not complete setup or capture here.
 stop_app
-export XDG_CONFIG_HOME="$work_dir/fresh-config" XDG_DATA_HOME="$work_dir/fresh-data"
+export HOME="$work_dir/fresh-home"
+export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
 export SHARER_CONFIG_DIR="$XDG_CONFIG_HOME/sharer"
+# A desktop session names the pictures folder, which is where captures go by default.
+mkdir -p "$HOME/Pictures" "$XDG_CONFIG_HOME"
+# shellcheck disable=SC2016 # The file contains the name of the variable.
+echo 'XDG_PICTURES_DIR="$HOME/Pictures"' >"$XDG_CONFIG_HOME/user-dirs.dirs"
 launch_app "$work_dir/sharer-fresh.log"
 capture_view onboarding.png
 stop_app
@@ -488,8 +641,8 @@ if [[ "${final_hash%% *}" != "$source_hash" ]]; then
 	exit 1
 fi
 mkdir -p "$output_dir"
-for screenshot in capture.png capture-result.png history.png settings-general.png \
-	settings-capture.png settings-recording.png settings-upload.png settings-privacy.png onboarding.png; do
+for screenshot in capture.png region.png capture-result.png history.png settings-general.png \
+	settings-capture.png settings-upload.png settings-privacy.png onboarding.png; do
 	if [[ ! -s "$gallery_dir/$screenshot" ]]; then
 		echo "failed to create $screenshot" >&2
 		exit 1
@@ -498,4 +651,4 @@ for screenshot in capture.png capture-result.png history.png settings-general.pn
 done
 echo "Generated full-application screenshots in $output_dir"
 echo "Binary SHA-256: $source_hash"
-echo "Linux/Xvfb, 920x620 logical pixels, 200% scale; independent visual review still required."
+echo "Linux/Xvfb, 1000x680 logical pixels, 200% scale; independent visual review still required."

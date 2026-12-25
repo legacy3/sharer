@@ -4,7 +4,7 @@ Research reviewed on **22 October 2026**. Limits below describe the services' pu
 
 ## Choosing a destination
 
-**Local only** and **Custom server** come first in setup. The larger public-host choices are services that need no credentials. Services requiring an account or API credential appear in a smaller **Account or API key** group. That label also covers Imgur: its Client-ID uploads are anonymous, but obtaining a client ID requires application registration.
+Setup asks first whether captures stay on the PC or are uploaded. Hosts that need no credentials come first in the list. Hosts that need an account or a key, and your own server, follow behind **More hosts, and your own server** in setup and **Show 4 more, including your own server** in Settings. Imgur is one of them: its Client-ID uploads are anonymous, but obtaining a client ID requires application registration.
 
 | Destination | Setup               | File limit                                                          | Retention                                            |
 | ----------- | ------------------- | ------------------------------------------------------------------- | ---------------------------------------------------- |
@@ -15,9 +15,9 @@ Research reviewed on **22 October 2026**. Limits below describe the services' pu
 | Pixeldrain  | Account and API key | Free plan: 10 GB; paid plans: 100 GB                                | Free plan: 60 days without qualifying access         |
 | s-ul        | Account and API key | No current public numeric limit verified                            | Host-managed; no lifetime requested                  |
 
-The **Litterbox retention** selector in setup and Settings offers 1, 12, 24 or 72 hours. Existing preferences default to 72 hours. This choice is saved independently of the custom-server lifetime, so switching destinations preserves exact custom values, including zero.
+For Litterbox, **Delete after** offers 1 hour, 12 hours, 1 day, or 3 days. The default is 3 days. This choice is saved independently of the custom-server lifetime, so switching destinations preserves exact custom values, including zero.
 
-The **Delete upload after** setting applies to a custom server. **No expiry** leaves the lifetime unspecified; the server can still enforce its own retention. It cannot override Uguu's expiry, Catbox's inactivity policy, or another public host's rules.
+**Ask the server to delete after** applies to your own server. **Never** leaves the lifetime unspecified; the server can still enforce its own retention. It cannot override Uguu's expiry, Catbox's inactivity policy, or another public host's rules.
 
 ## No-account services
 
@@ -31,7 +31,7 @@ Catbox's older FAQ and third-party integrations sometimes still say â€œforever.â
 
 **Verification limits:** Litterbox's pages returned HTTP 403 through the research browser or timed out directly. Its protocol and size limit were checked against the published client implementation, not a successful live upload. Catbox's official FAQ and API documentation were readable through the research browser, although direct requests still timed out. These results do not establish global availability or a shutdown.
 
-Litterbox returns a URL without an expiry timestamp. History therefore records the selected duration as **requested**, rather than calculating an exact deletion time from the local clock. Uguu's three-hour limit is labeled **host policy**. Custom-server timestamps are displayed as returned by the server; an upload receipt is not proof that the host will delete every copy at that time.
+Litterbox returns a URL without an expiry timestamp. ShareR therefore stores the selected duration as requested, and Uguu's three hours as the policy of the host. The end of a link that History shows for them is the time of the upload plus this duration. Catbox and Pixeldrain count from the last access, so ShareR stores that duration without an end; a paid Pixeldrain plan can keep files longer. The numbers are in `src/upload/retention.rs`, and every text takes them from there. A time that your own server returns is shown as it is. None of these is proof that the host deletes every copy at that time.
 
 ## Services requiring setup
 
