@@ -2,32 +2,45 @@
 
 use std::{
     cell::RefCell,
-    io::{Error as IoError, Result as IoResult},
+    ffi::OsString,
+    io::{Error as IoError, ErrorKind, Result as IoResult},
+    ops::Range,
     path::{Path, PathBuf},
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
 #[cfg(unix)]
-use cap_std::fs::{Permissions, PermissionsExt as _};
+use cap_std::fs::{OpenOptions, OpenOptionsExt as _, Permissions, PermissionsExt as _};
 use cap_std::{ambient_authority, fs::Dir};
+use chrono::{Local, NaiveDate};
 use directories::{ProjectDirs, UserDirs};
-use rusqlite::{Connection, OptionalExtension as _, params, types::Value};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 
 use crate::{
     MAX_HISTORY_PAGE_SIZE,
-    history::{HistoryEntry, HistoryFilter, HistorySort, HistorySortColumn, SortDirection},
+    history::{
+        self, HistoryCounts, HistoryEntry, HistoryFilter, HistorySort, HistorySortColumn,
+        SortDirection,
+    },
 };
+
+mod damage;
+mod schema;
+
+#[doc(inline)]
+pub use self::damage::{is_damaged, set_aside};
 
 const DATABASE_FILE: &str = "sharer.sqlite3";
 const SQLITE_CACHE_KIB: i64 = -512;
-const HISTORY_COLUMNS: &str =
-    "id, created_at, original_name, size_bytes, link, delete_url, expires_at, local_path";
+const HISTORY_COLUMNS: &str = "id, created_at, original_name, size_bytes, link, delete_url,
+    expires_at, local_path, uploaded_at";
 // Search only ordinary display values. Deletion URLs are private capabilities.
 const HISTORY_SELECTION: &str = "WHERE (?1 = ''
     OR instr(lower(original_name), lower(?1)) > 0
     OR instr(lower(link), lower(?1)) > 0
-    OR instr(lower(local_path), lower(?1)) > 0)
+    OR instr(lower(local_path), lower(?1)) > 0
+    OR (created_at >= ?3 AND created_at < ?4))
     AND (?2 = 0 OR (?2 = 1 AND link = '') OR (?2 = 2 AND link <> ''))";
 
 /// Minimal persistence interface used by configuration code.
@@ -45,6 +58,19 @@ pub trait Storage {
     ///
     /// Returns an error when the value cannot be committed.
     fn write(&self, name: &str, contents: &[u8]) -> IoResult<()>;
+
+    /// Replace a named settings value with what `change` makes of the stored one.
+    ///
+    /// No other process can write between the two.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `change` fails, or when the value cannot be read or committed.
+    fn update(
+        &self,
+        name: &str,
+        change: impl FnOnce(Option<Vec<u8>>) -> Result<Vec<u8>>,
+    ) -> Result<()>;
 }
 
 /// Storage rooted at this application's platform configuration directory.
@@ -53,20 +79,47 @@ pub struct PlatformStorage {
     directory: PathBuf,
 }
 
-/// Outcome of checking the local paths on one bounded history page.
+/// What is at the path of a saved capture right now.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct HistoryLocalPathReconciliation {
-    pub cleared: usize,
-    pub unavailable: usize,
-    pub not_regular: usize,
+pub enum LocalFile {
+    #[default]
+    Present,
+    /// Its folder is there, and no file has this name.
+    Missing,
+    /// Nobody can tell, for example because its drive is not connected.
+    Unreachable,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LocalPathState {
-    RegularFile,
-    Missing,
-    Unavailable,
-    NotRegular,
+/// Why a locked database refuses, in words for a user.
+const IN_USE: &str = "another program is using the ShareR database";
+
+/// Says what `SQLite` could not do.
+trait OrLocked<T> {
+    /// Name the failed action, or the lock if that was in the way.
+    ///
+    /// The lock is all that a user can do something about.
+    fn or_locked(self, action: &'static str) -> Result<T>;
+}
+
+impl<T> OrLocked<T> for rusqlite::Result<T> {
+    fn or_locked(self, action: &'static str) -> Result<T> {
+        self.map_err(|error| {
+            if is_lock(&error) {
+                IoError::new(ErrorKind::ResourceBusy, IN_USE).into()
+            } else {
+                anyhow::Error::new(error).context(action)
+            }
+        })
+    }
+}
+
+fn is_lock(error: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+
+    matches!(
+        error.sqlite_error_code(),
+        Some(DatabaseBusy | DatabaseLocked)
+    )
 }
 
 /// Resolve the directory that holds settings, history, and the instance lock.
@@ -75,13 +128,48 @@ enum LocalPathState {
 ///
 /// Returns an error when no configuration directory is available.
 pub fn config_directory() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("SHARER_CONFIG_DIR").filter(|path| !path.is_empty()) {
-        return Ok(PathBuf::from(path));
-    }
+    chosen_directory(
+        std::env::var_os("SHARER_CONFIG_DIR"),
+        ProjectDirs::config_dir,
+    )
+    .context("configuration directory unavailable")
+}
 
-    ProjectDirs::from("re", "", "sharer")
-        .map(|directories| directories.config_dir().to_owned())
-        .context("configuration directory unavailable")
+/// Resolve the directory for large files that belong to this computer alone.
+///
+/// Every profile has one of its own, so the lock of a profile covers what is there.
+///
+/// # Errors
+///
+/// Returns an error when no such directory is available.
+pub fn local_data_directory() -> Result<PathBuf> {
+    chosen_directory(std::env::var_os("SHARER_CONFIG_DIR"), place_of_large_files)
+        .context("data directory unavailable")
+}
+
+/// Where a profile that nobody has chosen keeps its large files.
+fn place_of_large_files(directories: &ProjectDirs) -> &Path {
+    if cfg!(windows) {
+        // Windows can copy the settings to a server at every sign-out, or keep them there.
+        directories.data_local_dir()
+    } else {
+        // Linux has a directory for data as well. Two profiles that differ only in
+        // `XDG_CONFIG_HOME` would share it, and take each other's files away.
+        directories.config_dir()
+    }
+}
+
+/// The directory of a profile that somebody has chosen holds everything.
+fn chosen_directory(
+    chosen: Option<OsString>,
+    usual: impl FnOnce(&ProjectDirs) -> &Path,
+) -> Option<PathBuf> {
+    chosen
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            ProjectDirs::from("re", "", "sharer").map(|directories| usual(&directories).to_owned())
+        })
 }
 
 impl PlatformStorage {
@@ -104,94 +192,24 @@ impl PlatformStorage {
     ///
     /// Returns an error when the directory or `SQLite` database cannot be initialized.
     pub fn open_in(path: &Path) -> Result<Self> {
-        let authority = ambient_authority();
         let profile_directory =
             std::path::absolute(path).context("failed to resolve the ShareR profile directory")?;
 
-        Dir::create_ambient_dir_all(path, authority)
+        create_profile_directory(path)
             .with_context(|| format!("failed to create {}", path.display()))?;
         #[cfg(unix)]
-        let directory = Dir::open_ambient_dir(path, authority)
-            .with_context(|| format!("failed to open {}", path.display()))?;
-        let connection = Connection::open(path.join(DATABASE_FILE))
-            .context("failed to open the ShareR database")?;
+        protect_database(path).context("failed to make the ShareR database private")?;
+        let mut connection = Connection::open(path.join(DATABASE_FILE))
+            .or_locked("failed to open the ShareR database")?;
 
         connection
             .pragma_update(None, "cache_size", SQLITE_CACHE_KIB)
-            .context("failed to limit the SQLite page cache")?;
+            .or_locked("failed to limit the SQLite page cache")?;
+        // Without this a removed record stays readable in the file, with its deletion link.
         connection
-            .execute_batch(
-                "PRAGMA foreign_keys = ON;
-                 CREATE TABLE IF NOT EXISTS settings (
-                     key TEXT PRIMARY KEY NOT NULL,
-                     value BLOB NOT NULL
-                 ) WITHOUT ROWID;
-                 CREATE TABLE IF NOT EXISTS upload_history (
-                     id INTEGER PRIMARY KEY,
-                     created_at INTEGER NOT NULL DEFAULT 0,
-                     original_name TEXT NOT NULL,
-                     size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
-                     link TEXT NOT NULL,
-                     delete_url TEXT NOT NULL,
-                     expires_at TEXT NOT NULL,
-                     local_path TEXT NOT NULL DEFAULT ''
-                 );",
-            )
-            .context("failed to initialize the ShareR database")?;
-        let history_columns = {
-            let mut statement = connection
-                .prepare("PRAGMA table_info(upload_history)")
-                .context("failed to inspect upload history schema")?;
-            let columns = statement
-                .query_map([], |row| row.get::<_, String>(1))
-                .context("failed to read upload history schema")?;
-            let mut names = Vec::new();
-
-            for column in columns {
-                names.push(column.context("failed to decode upload history schema")?);
-            }
-
-            names
-        };
-
-        if !history_columns.iter().any(|column| column == "local_path") {
-            connection
-                .execute(
-                    "ALTER TABLE upload_history ADD COLUMN local_path TEXT NOT NULL DEFAULT ''",
-                    [],
-                )
-                .context("failed to migrate upload history for local captures")?;
-        }
-
-        if !history_columns.iter().any(|column| column == "created_at") {
-            connection
-                .execute(
-                    "ALTER TABLE upload_history ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
-                    [],
-                )
-                .context("failed to migrate upload history creation dates")?;
-        }
-
-        backfill_history_creation_dates(&connection)?;
-        connection
-            .execute_batch(
-                "CREATE INDEX IF NOT EXISTS history_filename
-                     ON upload_history (original_name COLLATE NOCASE, id);
-                 CREATE INDEX IF NOT EXISTS history_created_at
-                     ON upload_history (created_at, id);
-                 CREATE INDEX IF NOT EXISTS history_size
-                     ON upload_history (size_bytes, id);
-                 CREATE INDEX IF NOT EXISTS history_expiration_ascending
-                     ON upload_history ((expires_at = '') ASC, expires_at ASC, id ASC);
-                 CREATE INDEX IF NOT EXISTS history_expiration_descending
-                     ON upload_history ((expires_at = '') ASC, expires_at DESC, id DESC);",
-            )
-            .context("failed to index capture history")?;
-
-        #[cfg(unix)]
-        directory
-            .set_permissions(DATABASE_FILE, Permissions::from_mode(0o600))
-            .context("failed to make the ShareR database private")?;
+            .execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")
+            .or_locked("failed to configure the ShareR database")?;
+        schema::prepare(&mut connection)?;
 
         Ok(Self {
             connection: RefCell::new(connection),
@@ -214,7 +232,7 @@ impl PlatformStorage {
         self.connection
             .borrow()
             .busy_timeout(timeout)
-            .context("failed to configure the database lock timeout")
+            .or_locked("failed to configure the database lock timeout")
     }
 
     /// Insert one upload without retaining previous entries in memory.
@@ -230,8 +248,9 @@ impl PlatformStorage {
             .borrow()
             .execute(
                 "INSERT INTO upload_history
-                 (created_at, original_name, size_bytes, link, delete_url, expires_at, local_path)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (created_at, original_name, size_bytes, link, delete_url, expires_at, local_path,
+                  uploaded_at, link_ends_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     entry.created_at,
                     entry.filename,
@@ -239,10 +258,12 @@ impl PlatformStorage {
                     entry.link,
                     entry.delete_url,
                     entry.expires_at,
-                    entry.local_path
+                    entry.local_path,
+                    entry.uploaded_at,
+                    entry.link_ends_at()
                 ],
             )
-            .context("failed to append upload history")?;
+            .or_locked("failed to append upload history")?;
 
         Ok(self.connection.borrow().last_insert_rowid())
     }
@@ -256,19 +277,20 @@ impl PlatformStorage {
         self.connection
             .borrow()
             .query_row(
-                "SELECT id, created_at, original_name, size_bytes, link, delete_url, expires_at, local_path
-                 FROM upload_history WHERE id = ?1",
+                &format!("SELECT {HISTORY_COLUMNS} FROM upload_history WHERE id = ?1"),
                 [id],
                 history_entry_from_row,
             )
             .optional()
-            .context("failed to read history entry")
+            .or_locked("failed to read history entry")
     }
 
     /// Attach an upload receipt to an unchanged local-only record.
     ///
     /// Preserve a new receipt if its original record was changed or removed.
     /// This avoids overwriting another row or losing returned deletion links.
+    /// A record whose file disappeared during the upload is still the same record.
+    /// It gets its path back, because only a look at the disk tells whether the file is gone.
     /// Files on disk are never changed.
     ///
     /// # Errors
@@ -296,9 +318,11 @@ impl PlatformStorage {
             .borrow()
             .execute(
                 "UPDATE upload_history
-             SET original_name = ?1, size_bytes = ?2, link = ?3, delete_url = ?4, expires_at = ?5
+             SET original_name = ?1, size_bytes = ?2, link = ?3, delete_url = ?4, expires_at = ?5,
+                 uploaded_at = ?13, local_path = ?12, link_ends_at = ?14
              WHERE id = ?6 AND created_at = ?7 AND original_name = ?8 AND size_bytes = ?9
-               AND link = '' AND delete_url = ?10 AND expires_at = ?11 AND local_path = ?12",
+               AND link = '' AND delete_url = ?10 AND expires_at = ?11
+               AND local_path IN (?12, '')",
                 params![
                     uploaded.filename,
                     uploaded_size,
@@ -312,9 +336,11 @@ impl PlatformStorage {
                     original.delete_url,
                     original.expires_at,
                     original.local_path,
+                    uploaded.uploaded_at,
+                    uploaded.link_ends_at(),
                 ],
             )
-            .context("failed to update local capture history")?;
+            .or_locked("failed to update local capture history")?;
 
         if updated == 0 {
             uploaded.id = self.insert_history(uploaded)?;
@@ -322,6 +348,26 @@ impl PlatformStorage {
             uploaded.id = original.id;
             uploaded.created_at = original.created_at;
         }
+
+        Ok(())
+    }
+
+    /// Remember that the host may have the file of a local-only record.
+    ///
+    /// A record that was removed or uploaded meanwhile stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `SQLite` cannot write the record.
+    pub fn mark_unanswered(&self, entry: &HistoryEntry) -> Result<()> {
+        self.connection
+            .borrow()
+            .execute(
+                "UPDATE upload_history SET uploaded_at = ?1
+                 WHERE id = ?2 AND created_at = ?3 AND link = ''",
+                params![entry.uploaded_at, entry.id, entry.created_at],
+            )
+            .or_locked("failed to update local capture history")?;
 
         Ok(())
     }
@@ -349,9 +395,35 @@ impl PlatformStorage {
         self.history_page_filtered(offset, limit, sort, "", HistoryFilter::All)
     }
 
+    /// How many records stand before this one in the newest-first archive.
+    ///
+    /// There is no answer for a record that does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `SQLite` cannot read the archive.
+    pub fn history_position(&self, id: i64) -> Result<Option<u64>> {
+        // The same order as the default one of `history_page`.
+        const NEWER: &str = "SELECT count(*) FROM upload_history
+             WHERE (created_at, id) > (SELECT created_at, id FROM upload_history WHERE id = ?1)";
+
+        if self.history_entry(id)?.is_none() {
+            return Ok(None);
+        }
+
+        let newer: i64 = self
+            .connection
+            .borrow()
+            .query_row(NEWER, [id], |row| row.get(0))
+            .or_locked("failed to find a record in the upload history")?;
+
+        Ok(u64::try_from(newer).ok())
+    }
+
     /// Load one bounded, sorted page matching a literal substring and receipt state.
     ///
     /// Search matches filenames, public links, and local paths with `SQLite`'s ASCII case folding.
+    /// It also matches the days that [`crate::history::days`] understands, in local time.
     /// Whitespace around the query is ignored, and deletion URLs are never searched.
     /// Local-only records include missing files so their history can still be found and removed.
     ///
@@ -371,138 +443,60 @@ impl PlatformStorage {
         let order = history_order(sort);
         let sql = format!(
             "SELECT {HISTORY_COLUMNS}
-             FROM upload_history {HISTORY_SELECTION} ORDER BY {order} LIMIT ?3 OFFSET ?4"
+             FROM upload_history {HISTORY_SELECTION} ORDER BY {order} LIMIT ?5 OFFSET ?6"
         );
+        let created = moments_of(query);
         let connection = self.connection.borrow();
 
         read_history_page(
             &connection,
             &sql,
-            params![query.trim(), filter.index(), page_limit, offset],
+            params![
+                query.trim(),
+                filter.index(),
+                created.start,
+                created.end,
+                page_limit,
+                offset
+            ],
             limit,
         )
     }
 
-    /// Continue a matching history page strictly after its last sorted record.
+    /// Count the records that match a search, separately for local and uploaded ones.
     ///
-    /// The cursor retains the supplied record's sort value and ID even after clearing or deletion.
-    /// Search and filter semantics match [`Self::history_page_filtered`].
-    /// Records without an expiration remain last in either order.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the page limit or cursor cannot be represented or `SQLite` fails.
-    pub fn history_page_filtered_after(
-        &self,
-        limit: usize,
-        sort: HistorySort,
-        query: &str,
-        filter: HistoryFilter,
-        after: &HistoryEntry,
-    ) -> Result<Vec<HistoryEntry>> {
-        let page_limit = history_page_limit(limit)?;
-        let value = history_cursor_value(sort.column, after)?;
-        let (ties, following) = history_cursor_predicates(sort);
-        let order = match (sort.column, sort.direction) {
-            (HistorySortColumn::ExpiresAt, SortDirection::Ascending) => "expires_at ASC, id ASC",
-            (HistorySortColumn::ExpiresAt, SortDirection::Descending) => "expires_at DESC, id DESC",
-            _ => history_order(sort),
-        };
-        let sql = format!(
-            "SELECT {HISTORY_COLUMNS} FROM upload_history
-             {HISTORY_SELECTION} AND {ties} ORDER BY {order} LIMIT ?3"
-        );
-        let connection = self.connection.borrow();
-        let mut entries = read_history_page(
-            &connection,
-            &sql,
-            params![query.trim(), filter.index(), page_limit, value, after.id],
-            limit,
-        )?;
-
-        // Separate equal-key rows from later keys so SQLite seeks directly to the cursor ID.
-        // A tuple comparison can still walk every earlier tie, even with a composite index.
-        if entries.len() < limit
-            && (sort.column != HistorySortColumn::ExpiresAt || !after.expires_at.is_empty())
-        {
-            let remaining = limit - entries.len();
-            let sql = format!(
-                "SELECT {HISTORY_COLUMNS} FROM upload_history
-                 {HISTORY_SELECTION} AND {following} ORDER BY {order} LIMIT ?3"
-            );
-
-            entries.extend(read_history_page(
-                &connection,
-                &sql,
-                params![
-                    query.trim(),
-                    filter.index(),
-                    history_page_limit(remaining)?,
-                    value
-                ],
-                remaining,
-            )?);
-        }
-
-        // Keep expiry groups separate so both directions seek their index without sorting.
-        if sort.column == HistorySortColumn::ExpiresAt
-            && !after.expires_at.is_empty()
-            && entries.len() < limit
-        {
-            let remaining = limit - entries.len();
-            let sql = format!(
-                "SELECT {HISTORY_COLUMNS} FROM upload_history {HISTORY_SELECTION}
-                 AND (expires_at = '') = 1 ORDER BY {order} LIMIT ?3"
-            );
-
-            entries.extend(read_history_page(
-                &connection,
-                &sql,
-                params![query.trim(), filter.index(), history_page_limit(remaining)?],
-                remaining,
-            )?);
-        }
-
-        Ok(entries)
-    }
-
-    /// Count every upload retained in the database.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when `SQLite` cannot count the archive.
-    pub fn history_count(&self) -> Result<u64> {
-        let count = self
-            .connection
-            .borrow()
-            .query_row("SELECT COUNT(*) FROM upload_history", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .context("failed to count upload history")?;
-
-        u64::try_from(count).context("SQLite returned a negative history count")
-    }
-
-    /// Count records matching the same public-field search and filter as a page.
+    /// Search semantics match [`Self::history_page_filtered`].
     ///
     /// # Errors
     ///
     /// Returns an error when `SQLite` cannot count the matching records.
-    pub fn history_count_filtered(&self, query: &str, filter: HistoryFilter) -> Result<u64> {
-        if query.trim().is_empty() && filter == HistoryFilter::All {
-            return self.history_count();
-        }
-
-        let sql = format!("SELECT COUNT(*) FROM upload_history {HISTORY_SELECTION}");
-        let count = self
+    pub fn history_counts(&self, query: &str) -> Result<HistoryCounts> {
+        let sql = format!(
+            "SELECT COUNT(*) FILTER (WHERE link = ''), COUNT(*) FILTER (WHERE link <> '')
+             FROM upload_history {HISTORY_SELECTION}"
+        );
+        let created = moments_of(query);
+        let (local_only, uploaded) = self
             .connection
             .borrow()
-            .query_row(&sql, params![query.trim(), filter.index()], |row| {
-                row.get::<_, i64>(0)
-            })
-            .context("failed to count upload history")?;
+            .query_row(
+                &sql,
+                params![
+                    query.trim(),
+                    HistoryFilter::All.index(),
+                    created.start,
+                    created.end
+                ],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .or_locked("failed to count upload history")?;
+        let count =
+            |value| u64::try_from(value).context("SQLite returned a negative history count");
 
-        u64::try_from(count).context("SQLite returned a negative history count")
+        Ok(HistoryCounts {
+            local_only: count(local_only)?,
+            uploaded: count(uploaded)?,
+        })
     }
 
     /// Remove one history record without deleting local or remote files.
@@ -514,120 +508,47 @@ impl PlatformStorage {
         self.connection
             .borrow()
             .execute("DELETE FROM upload_history WHERE id = ?1", [id])
-            .context("failed to remove history entry")?;
+            .or_locked("failed to remove history entry")?;
 
         Ok(())
     }
 
-    /// Clear the saved local path after its file has been deleted.
+    /// Forget where a file was after `ShareR` has deleted it. Returns the records that are gone.
+    ///
+    /// A record that knows an upload loses the path and keeps everything else.
+    /// Nothing is left of the others, see [`HistoryEntry::knows_an_upload`].
+    /// Nothing else may do this: a file that cannot be found can come back with its drive.
     ///
     /// # Errors
     ///
-    /// Returns an error when the history record cannot be updated.
-    pub fn clear_history_local_path(&self, id: i64) -> Result<()> {
-        self.connection
-            .borrow()
-            .execute(
-                "UPDATE upload_history SET local_path = '' WHERE id = ?1",
-                [id],
+    /// Returns an error when the history records cannot be updated. All of them stay then.
+    pub fn forget_deleted_file(&self, local_path: &str) -> Result<Vec<i64>> {
+        const FAILURE: &str = "failed to update history entry";
+
+        let connection = self.connection.borrow();
+        let transaction = connection.unchecked_transaction().or_locked(FAILURE)?;
+        let removed = transaction
+            .prepare(
+                "DELETE FROM upload_history
+                 WHERE local_path = ?1 AND link = '' AND delete_url = '' AND uploaded_at <= 0
+                 RETURNING id",
             )
-            .context("failed to update history entry")?;
-
-        Ok(())
-    }
-
-    /// Clear local actions for loaded history rows whose files no longer exist.
-    ///
-    /// Only the supplied, already bounded page is inspected.
-    /// Remote links and the history records themselves are preserved.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the stale local paths cannot be cleared atomically.
-    pub fn reconcile_missing_history_local_paths(
-        &self,
-        entries: &mut [HistoryEntry],
-    ) -> Result<HistoryLocalPathReconciliation> {
-        self.reconcile_missing_history_local_paths_cancellable(entries, || false)
-    }
-
-    /// Reconcile missing paths while allowing cancellation between filesystem checks and writes.
-    ///
-    /// Cancellation before commit rolls back all pending changes and preserves the supplied paths.
-    /// After a successful commit, every cleared path is reflected in the supplied records.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the stale local paths cannot be cleared atomically.
-    pub fn reconcile_missing_history_local_paths_cancellable(
-        &self,
-        entries: &mut [HistoryEntry],
-        mut cancelled: impl FnMut() -> bool,
-    ) -> Result<HistoryLocalPathReconciliation> {
-        let mut report = HistoryLocalPathReconciliation::default();
-        let mut missing = Vec::new();
-
-        for entry in entries.iter().filter(|entry| !entry.local_path.is_empty()) {
-            if cancelled() {
-                return Ok(report);
-            }
-
-            match classify_local_path(Path::new(&entry.local_path)) {
-                LocalPathState::RegularFile => {}
-                LocalPathState::Missing => missing.push((entry.id, entry.local_path.clone())),
-                LocalPathState::Unavailable => report.unavailable += 1,
-                LocalPathState::NotRegular => report.not_regular += 1,
-            }
-        }
-
-        if missing.is_empty() || cancelled() {
-            return Ok(report);
-        }
-
-        let mut connection = self.connection.borrow_mut();
-        let transaction = connection
-            .transaction()
-            .context("failed to start local history reconciliation")?;
-        let mut reconciled = Vec::with_capacity(missing.len());
-
-        for (id, path) in &missing {
-            if cancelled() {
-                return Ok(report);
-            }
-
-            let changed = transaction
-                .execute(
-                    "UPDATE upload_history SET local_path = ''
-                     WHERE id = ?1 AND local_path = ?2",
-                    params![id, path],
-                )
-                .context("failed to reconcile a missing local capture")?;
-
-            if changed != 0 {
-                reconciled.push((*id, path.as_str()));
-            }
-        }
-
-        if cancelled() {
-            return Ok(report);
-        }
+            .and_then(|mut statement| {
+                statement
+                    .query_map([local_path], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()
+            })
+            .or_locked(FAILURE)?;
 
         transaction
-            .commit()
-            .context("failed to commit local history reconciliation")?;
+            .execute(
+                "UPDATE upload_history SET local_path = '' WHERE local_path = ?1",
+                [local_path],
+            )
+            .or_locked(FAILURE)?;
+        transaction.commit().or_locked(FAILURE)?;
 
-        for entry in entries {
-            if reconciled
-                .iter()
-                .any(|(id, path)| *id == entry.id && *path == entry.local_path)
-            {
-                entry.local_path.clear();
-            }
-        }
-
-        report.cleared = reconciled.len();
-
-        Ok(report)
+        Ok(removed)
     }
 
     fn read_setting(&self, name: &str) -> rusqlite::Result<Option<Vec<u8>>> {
@@ -648,6 +569,39 @@ impl PlatformStorage {
 
         Ok(())
     }
+
+    fn update_setting(
+        &self,
+        name: &str,
+        change: impl FnOnce(Option<Vec<u8>>) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        let connection = self.connection.borrow();
+        // The lock for writing comes before the read, or two processes could read the same.
+        let transaction = Transaction::new_unchecked(&connection, TransactionBehavior::Immediate)
+            .map_err(sqlite_io_error)?;
+        let contents = change(self.read(name)?)?;
+
+        self.write(name, &contents)?;
+        transaction.commit().map_err(sqlite_io_error)?;
+
+        Ok(())
+    }
+}
+
+/// The moments from the first to the last day that a search names. Mostly there are none.
+fn moments_of(query: &str) -> Range<i64> {
+    history::days(query, Local::now().date_naive())
+        .and_then(|days| Some(start_of(days.start)?..start_of(days.end)?))
+        .unwrap_or_default()
+}
+
+/// When a day begins here. Some clocks skip the first hour when summer comes.
+fn start_of(day: NaiveDate) -> Option<i64> {
+    (0..3).find_map(|hour| {
+        let start = day.and_hms_opt(hour, 0, 0)?.and_local_timezone(Local);
+
+        start.earliest().map(|start| start.timestamp())
+    })
 }
 
 fn history_page_limit(limit: usize) -> Result<i64> {
@@ -667,71 +621,17 @@ fn read_history_page(
 ) -> Result<Vec<HistoryEntry>> {
     let mut statement = connection
         .prepare(sql)
-        .context("failed to prepare history page query")?;
+        .or_locked("failed to prepare history page query")?;
     let rows = statement
         .query_map(parameters, history_entry_from_row)
-        .context("failed to query upload history")?;
+        .or_locked("failed to query upload history")?;
     let mut entries = Vec::with_capacity(limit);
 
     for row in rows {
-        entries.push(row.context("failed to decode upload history")?);
+        entries.push(row.or_locked("failed to decode upload history")?);
     }
 
     Ok(entries)
-}
-
-fn history_cursor_value(column: HistorySortColumn, after: &HistoryEntry) -> Result<Value> {
-    Ok(match column {
-        HistorySortColumn::Filename => Value::Text(after.filename.clone()),
-
-        HistorySortColumn::CreatedAt => Value::Integer(after.created_at),
-
-        HistorySortColumn::Size => Value::Integer(
-            i64::try_from(after.size_bytes).context("history cursor size is too large")?,
-        ),
-
-        HistorySortColumn::ExpiresAt => Value::Text(after.expires_at.clone()),
-    })
-}
-
-fn history_cursor_predicates(sort: HistorySort) -> (&'static str, &'static str) {
-    match (sort.column, sort.direction) {
-        (HistorySortColumn::Filename, SortDirection::Ascending) => (
-            "original_name = ?4 COLLATE NOCASE AND id > ?5",
-            "original_name > ?4 COLLATE NOCASE",
-        ),
-
-        (HistorySortColumn::Filename, SortDirection::Descending) => (
-            "original_name = ?4 COLLATE NOCASE AND id < ?5",
-            "original_name < ?4 COLLATE NOCASE",
-        ),
-
-        (HistorySortColumn::CreatedAt, SortDirection::Ascending) => {
-            ("created_at = ?4 AND id > ?5", "created_at > ?4")
-        }
-
-        (HistorySortColumn::CreatedAt, SortDirection::Descending) => {
-            ("created_at = ?4 AND id < ?5", "created_at < ?4")
-        }
-
-        (HistorySortColumn::Size, SortDirection::Ascending) => {
-            ("size_bytes = ?4 AND id > ?5", "size_bytes > ?4")
-        }
-
-        (HistorySortColumn::Size, SortDirection::Descending) => {
-            ("size_bytes = ?4 AND id < ?5", "size_bytes < ?4")
-        }
-
-        (HistorySortColumn::ExpiresAt, SortDirection::Ascending) => (
-            "(expires_at = '') = (?4 = '') AND expires_at = ?4 AND id > ?5",
-            "(expires_at = '') = (?4 = '') AND expires_at > ?4",
-        ),
-
-        (HistorySortColumn::ExpiresAt, SortDirection::Descending) => (
-            "(expires_at = '') = (?4 = '') AND expires_at = ?4 AND id < ?5",
-            "(expires_at = '') = (?4 = '') AND expires_at < ?4",
-        ),
-    }
 }
 
 fn history_order(sort: HistorySort) -> &'static str {
@@ -753,11 +653,11 @@ fn history_order(sort: HistorySort) -> &'static str {
         (HistorySortColumn::Size, SortDirection::Descending) => "size_bytes DESC, id DESC",
 
         (HistorySortColumn::ExpiresAt, SortDirection::Ascending) => {
-            "(expires_at = '') ASC, expires_at ASC, id ASC"
+            "(link_ends_at IS NULL) ASC, link_ends_at ASC, id ASC"
         }
 
         (HistorySortColumn::ExpiresAt, SortDirection::Descending) => {
-            "(expires_at = '') ASC, expires_at DESC, id DESC"
+            "(link_ends_at IS NULL) ASC, link_ends_at DESC, id DESC"
         }
     }
 }
@@ -772,88 +672,17 @@ fn history_entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEn
         delete_url: row.get(5)?,
         expires_at: row.get(6)?,
         local_path: row.get(7)?,
+        uploaded_at: row.get(8)?,
     })
 }
 
-fn classify_local_path(path: &Path) -> LocalPathState {
-    classify_local_path_metadata(path_metadata(path).map(|metadata| metadata.is_file()))
-}
-
-fn classify_local_path_metadata(metadata: IoResult<bool>) -> LocalPathState {
-    match metadata {
-        Ok(true) => LocalPathState::RegularFile,
-        Ok(_) => LocalPathState::NotRegular,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => LocalPathState::Missing,
-        Err(_) => LocalPathState::Unavailable,
-    }
-}
-
-fn path_metadata(path: &Path) -> IoResult<cap_std::fs::Metadata> {
-    let parent = path
+fn open_folder_of(path: &Path) -> IoResult<Dir> {
+    let folder = path
         .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
+        .filter(|folder| !folder.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let filename = path
-        .file_name()
-        .ok_or_else(|| IoError::new(std::io::ErrorKind::InvalidInput, "path has no filename"))?;
-    let directory = Dir::open_ambient_dir(parent, ambient_authority())?;
 
-    directory.metadata(filename)
-}
-
-fn backfill_history_creation_dates(connection: &Connection) -> Result<()> {
-    let candidates = {
-        let mut statement = connection
-            .prepare(
-                "SELECT id, local_path FROM upload_history
-                 WHERE created_at = 0 AND local_path <> ''",
-            )
-            .context("failed to prepare history date migration")?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })
-            .context("failed to read legacy local capture paths")?;
-        let mut candidates = Vec::new();
-
-        for row in rows {
-            candidates.push(row.context("failed to decode a legacy local capture path")?);
-        }
-
-        candidates
-    };
-
-    for (id, path) in candidates {
-        let Some(created_at) = local_file_timestamp(Path::new(&path)) else {
-            continue;
-        };
-
-        connection
-            .execute(
-                "UPDATE upload_history SET created_at = ?1 WHERE id = ?2 AND created_at = 0",
-                params![created_at, id],
-            )
-            .context("failed to backfill a local capture date")?;
-    }
-
-    Ok(())
-}
-
-fn local_file_timestamp(path: &Path) -> Option<i64> {
-    let metadata = path_metadata(path).ok()?;
-
-    if !metadata.is_file() {
-        return None;
-    }
-
-    let timestamp = metadata.created().or_else(|_| metadata.modified()).ok()?;
-    let seconds = timestamp
-        .into_std()
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-
-    i64::try_from(seconds).ok()
+    Dir::open_ambient_dir(folder, ambient_authority())
 }
 
 impl Storage for PlatformStorage {
@@ -863,6 +692,14 @@ impl Storage for PlatformStorage {
 
     fn write(&self, name: &str, contents: &[u8]) -> IoResult<()> {
         self.write_setting(name, contents).map_err(sqlite_io_error)
+    }
+
+    fn update(
+        &self,
+        name: &str,
+        change: impl FnOnce(Option<Vec<u8>>) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        self.update_setting(name, change)
     }
 }
 
@@ -874,25 +711,44 @@ impl std::fmt::Debug for PlatformStorage {
     }
 }
 
+/// The kind says what stands in the way, so a user can be told.
 fn sqlite_io_error(error: rusqlite::Error) -> IoError {
-    IoError::other(error)
+    use rusqlite::ErrorCode;
+
+    let kind = match error.sqlite_error_code() {
+        Some(ErrorCode::ReadOnly | ErrorCode::PermissionDenied | ErrorCode::CannotOpen) => {
+            ErrorKind::PermissionDenied
+        }
+
+        Some(ErrorCode::DiskFull) => ErrorKind::StorageFull,
+
+        _ if is_lock(&error) => ErrorKind::ResourceBusy,
+
+        _ => ErrorKind::Other,
+    };
+
+    IoError::new(kind, error)
 }
 
 /// Return the default user-visible directory for retained captures.
 ///
 /// # Errors
 ///
-/// Returns an error when no suitable user or application directory is available.
+/// Returns an error when nobody is known whose home this could be.
 pub fn default_capture_directory() -> Result<PathBuf> {
-    if let Some(pictures) = UserDirs::new()
-        .and_then(|directories| directories.picture_dir().map(std::path::Path::to_path_buf))
-    {
-        return Ok(pictures.join("ShareR"));
-    }
+    let directories = UserDirs::new().context("could not find the home directory")?;
 
-    ProjectDirs::from("re", "", "sharer")
-        .map(|directories| directories.data_local_dir().join("captures"))
-        .context("capture directory unavailable")
+    Ok(capture_directory_in(
+        directories.picture_dir(),
+        directories.home_dir(),
+    ))
+}
+
+/// Not every Linux desktop has set up a folder for pictures. Captures never go to a hidden one.
+fn capture_directory_in(pictures: Option<&Path>, home: &Path) -> PathBuf {
+    pictures
+        .map_or_else(|| home.join("Pictures"), Path::to_path_buf)
+        .join("ShareR")
 }
 
 /// Return whether a configured capture root must be replaced with the platform default.
@@ -932,14 +788,97 @@ pub fn ensure_capture_directory(path: &Path) -> Result<()> {
         .with_context(|| format!("failed to create {}", path.display()))
 }
 
+/// Look for the file of a saved capture.
+///
+/// Only a folder that can be opened proves that a file is not in it.
+#[must_use]
+pub fn look_for_local_file(path: &Path) -> LocalFile {
+    let Some(filename) = path.file_name() else {
+        return LocalFile::Missing;
+    };
+    let Ok(folder) = open_folder_of(path) else {
+        return LocalFile::Unreachable;
+    };
+
+    match folder.metadata(filename) {
+        Ok(metadata) if metadata.is_file() => LocalFile::Present,
+        // Something else has taken the name of the capture.
+        Ok(_) => LocalFile::Missing,
+        Err(error) if error.kind() == ErrorKind::NotFound => LocalFile::Missing,
+        Err(_) => LocalFile::Unreachable,
+    }
+}
+
+/// Create the folder of a profile, which only its owner may look into.
+///
+/// A folder that exists already keeps its permissions.
+///
+/// # Errors
+///
+/// Returns an error when the folder cannot be created.
+pub fn create_profile_directory(path: &Path) -> IoResult<()> {
+    let mut builder = std::fs::DirBuilder::new();
+
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        builder.mode(0o700);
+    }
+
+    builder.create(path)
+}
+
+/// Make sure that nobody else can ever read the database.
+///
+/// `SQLite` would create it for everybody, and it holds secrets from its first moment on.
+/// The files that `SQLite` puts beside it get the same permissions.
+#[cfg(unix)]
+fn protect_database(profile: &Path) -> IoResult<()> {
+    let directory = Dir::open_ambient_dir(profile, ambient_authority())?;
+    let mut options = OpenOptions::new();
+
+    options.write(true).create_new(true).mode(0o600);
+
+    match directory.open_with(DATABASE_FILE, &options) {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            directory.set_permissions(DATABASE_FILE, Permissions::from_mode(0o600))
+        }
+
+        created => created.map(drop),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::io::{Error, ErrorKind};
+    use std::{io::ErrorKind, path::Path, time::Duration};
+
+    use anyhow::Context as _;
+    use directories::ProjectDirs;
 
     use super::{
-        LocalPathState, PlatformStorage, capture_directory_needs_default,
-        capture_directory_or_default, classify_local_path_metadata, default_capture_directory,
+        LocalFile, PlatformStorage, Storage as _, capture_directory_in,
+        capture_directory_needs_default, capture_directory_or_default, chosen_directory,
+        default_capture_directory, look_for_local_file, place_of_large_files,
     };
+    use crate::history::HistoryEntry;
+
+    #[test]
+    fn only_a_chosen_directory_holds_settings_and_large_files() {
+        let settings = |chosen: Option<&str>| {
+            chosen_directory(chosen.map(Into::into), ProjectDirs::config_dir).unwrap()
+        };
+        let large = |chosen: Option<&str>| {
+            chosen_directory(chosen.map(Into::into), place_of_large_files).unwrap()
+        };
+
+        assert_eq!(settings(Some("stick")), Path::new("stick"));
+        assert_eq!(large(Some("stick")), Path::new("stick"));
+        assert_eq!(large(Some("")), large(None));
+        // Everywhere else the lock of the settings has to cover both.
+        assert_eq!(settings(None) == large(None), !cfg!(windows));
+    }
 
     #[test]
     fn relative_capture_directories_fall_back_to_the_user_pictures_folder() {
@@ -949,6 +888,19 @@ mod tests {
         assert!(!capture_directory_needs_default(
             std::env::temp_dir().to_string_lossy().as_ref()
         ));
+    }
+
+    #[test]
+    fn captures_never_go_to_a_hidden_folder() {
+        let home = Path::new("/home/someone");
+        let directory =
+            |pictures: Option<&str>| capture_directory_in(pictures.map(Path::new), home);
+
+        assert_eq!(
+            directory(Some("/home/someone/Bilder")),
+            Path::new("/home/someone/Bilder/ShareR")
+        );
+        assert_eq!(directory(None), Path::new("/home/someone/Pictures/ShareR"));
     }
 
     #[test]
@@ -967,74 +919,153 @@ mod tests {
     }
 
     #[test]
-    fn only_not_found_metadata_is_classified_as_missing() {
+    fn only_a_folder_that_can_be_opened_proves_that_a_file_is_gone() {
         let directory = tempfile::tempdir().unwrap();
-        let file = directory.path().join("capture.png");
+        let folder = directory.path().join("2026-12");
+        let away = directory.path().join("unplugged");
+        let file = folder.join("capture.png");
 
+        assert_eq!(look_for_local_file(&file), LocalFile::Unreachable);
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(look_for_local_file(&file), LocalFile::Missing);
         std::fs::write(&file, b"capture").unwrap();
+        assert_eq!(look_for_local_file(&file), LocalFile::Present);
 
+        std::fs::rename(&folder, &away).unwrap();
+        assert_eq!(look_for_local_file(&file), LocalFile::Unreachable);
+        std::fs::rename(&away, &folder).unwrap();
+        assert_eq!(look_for_local_file(&file), LocalFile::Present);
+
+        // A file cannot hold another one, and a folder is no capture.
         assert_eq!(
-            classify_local_path_metadata(
-                std::fs::metadata(&file).map(|metadata| metadata.is_file())
-            ),
-            LocalPathState::RegularFile
+            look_for_local_file(&file.join("inside.png")),
+            LocalFile::Unreachable
         );
-        assert_eq!(
-            classify_local_path_metadata(
-                std::fs::metadata(directory.path()).map(|metadata| metadata.is_file())
-            ),
-            LocalPathState::NotRegular
-        );
-        assert_eq!(
-            classify_local_path_metadata(Err(Error::new(ErrorKind::NotFound, "injected"))),
-            LocalPathState::Missing
-        );
-        assert_eq!(
-            classify_local_path_metadata(Err(Error::new(ErrorKind::PermissionDenied, "injected"))),
-            LocalPathState::Unavailable
-        );
+        assert_eq!(look_for_local_file(&folder), LocalFile::Missing);
     }
 
     #[test]
-    fn cancelling_reconciliation_at_each_boundary_never_persists_a_partial_batch() {
-        use crate::history::HistoryEntry;
+    fn a_deleted_file_leaves_only_records_that_know_an_upload() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = PlatformStorage::open_in(directory.path()).unwrap();
+        let [deleted, kept] = ["deleted.png", "kept.png"].map(|name| directory.path().join(name));
+        let of = |path| HistoryEntry::local("capture.png".to_owned(), 1, path);
+        let link = "https://files.example/a".to_owned();
+        let records = [
+            of(&deleted),
+            HistoryEntry {
+                link: link.clone(),
+                ..of(&deleted)
+            },
+            of(&deleted),
+            HistoryEntry {
+                delete_url: link,
+                ..of(&deleted)
+            },
+            // The host has not told whether it took the file.
+            HistoryEntry {
+                uploaded_at: 1,
+                ..of(&deleted)
+            },
+            of(&kept),
+        ];
+        let ids = records
+            .each_ref()
+            .map(|entry| storage.insert_history(entry).unwrap());
+        let removed = storage
+            .forget_deleted_file(&deleted.to_string_lossy())
+            .unwrap();
 
-        for cancel_at in 0..=6 {
-            let directory = tempfile::tempdir().unwrap();
-            let storage = PlatformStorage::open_in(directory.path()).unwrap();
-            let mut entries = Vec::new();
+        assert_eq!(removed, [ids[0], ids[2]]);
 
-            for name in ["first.png", "second.png"] {
-                let mut entry =
-                    HistoryEntry::local(name.to_owned(), 1, &directory.path().join(name));
-
-                entry.id = storage.insert_history(&entry).unwrap();
-                entries.push(entry);
-            }
-
-            let original = entries.clone();
-            let mut boundary = 0;
-            let report = storage
-                .reconcile_missing_history_local_paths_cancellable(&mut entries, || {
-                    let cancelled = boundary == cancel_at;
-
-                    boundary += 1;
-
-                    cancelled
-                })
-                .unwrap();
-
-            assert!(report.cleared == 0 || report.cleared == 2);
-
-            for (entry, original) in entries.iter().zip(&original) {
-                assert_eq!(storage.history_entry(entry.id).unwrap().unwrap(), *entry);
-
-                if report.cleared == 0 {
-                    assert_eq!(entry.local_path, original.local_path);
+        for (id, before) in ids.into_iter().zip(records) {
+            let expected = (!removed.contains(&id)).then(|| HistoryEntry {
+                id,
+                local_path: if before.local_path == kept.to_string_lossy() {
+                    before.local_path.clone()
                 } else {
-                    assert!(entry.local_path.is_empty());
-                }
-            }
+                    String::new()
+                },
+                ..before
+            });
+
+            assert_eq!(storage.history_entry(id).unwrap(), expected);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_profile_belongs_to_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("config").join("sharer");
+        let database = profile.join(super::DATABASE_FILE);
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        super::create_profile_directory(&profile).unwrap();
+        super::protect_database(&profile).unwrap();
+        // This is what stands there before SQLite writes the first byte.
+        assert_eq!(mode(&profile), 0o700);
+        assert_eq!(mode(&database), 0o600);
+        drop(PlatformStorage::open_in(&profile).unwrap());
+        assert_eq!(mode(&database), 0o600);
+
+        // An older version has left the file open to everybody.
+        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(PlatformStorage::open_in(&profile).unwrap());
+        assert_eq!(mode(&database), 0o600);
+    }
+
+    #[test]
+    fn nobody_else_writes_while_a_setting_is_updated() {
+        let directory = tempfile::tempdir().unwrap();
+        let [storage, other] =
+            [(); 2].map(|()| PlatformStorage::open_in(directory.path()).unwrap());
+
+        other.set_lock_wait_timeout(Duration::ZERO).unwrap();
+        storage.write("choice", b"first").unwrap();
+        storage
+            .update("choice", |stored| {
+                assert_eq!(stored.unwrap(), b"first");
+                assert_eq!(
+                    other.write("choice", b"lost").unwrap_err().kind(),
+                    ErrorKind::ResourceBusy
+                );
+
+                Ok(b"second".to_vec())
+            })
+            .unwrap();
+        assert_eq!(other.read("choice").unwrap().unwrap(), b"second");
+
+        storage
+            .update("choice", |_| anyhow::bail!("no idea"))
+            .unwrap_err();
+        // The lock is gone, and nothing has changed.
+        other.write("other", b"third").unwrap();
+        assert_eq!(storage.read("choice").unwrap().unwrap(), b"second");
+    }
+
+    #[test]
+    fn a_locked_database_is_explained_without_its_own_words() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = PlatformStorage::open_in(directory.path()).unwrap();
+        let other =
+            rusqlite::Connection::open(directory.path().join(super::DATABASE_FILE)).unwrap();
+
+        storage.set_lock_wait_timeout(Duration::ZERO).unwrap();
+        other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let error = storage
+            .history_counts("")
+            .context("Could not load history")
+            .unwrap_err();
+
+        assert_eq!(
+            format!("{error:#}"),
+            "Could not load history: another program is using the ShareR database"
+        );
+        other.execute_batch("COMMIT").unwrap();
+        storage.history_counts("").unwrap();
     }
 }

@@ -4,12 +4,36 @@ use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 
 use anyhow::{Context, Result, bail};
 
+use self::xmp::{Lengths, Rest, Role};
 use super::ReadSeek;
 
-const XMP_HEADER: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
-const MAX_XMP_BYTES: usize = 64 * 1024;
+mod exif;
+mod video;
+mod xmp;
+
+pub use video::RECORDING_COVER_ID;
+pub(super) use video::tells_nothing;
+
 const MAX_MPF_IMAGES: usize = 32;
+/// Where the TIFF header of an MPF segment begins. The offsets in there count from it.
+const MPF_TIFF: usize = 8;
 const IO_BUFFER_BYTES: usize = 1024;
+/// What libultrahdr writes about itself is shorter than this, with room for longer versions.
+const MAX_ENCODER_COMMENT_BYTES: usize = 96;
+/// The numbers in two segments of a JPEG file, after which nothing has to follow.
+const JFIF_BYTES: usize = 14;
+const ADOBE_BYTES: usize = 12;
+/// Two markers of a JPEG file: its pixels begin, and it is over.
+const JPEG_SCAN: u8 = 0xda;
+const JPEG_END: u8 = 0xd9;
+/// What describes a gain map in ISO 21496-1, and the curve of one from Apple.
+const ISO_GAIN_MAP: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
+/// The picture that has the gain map writes only a version behind these words.
+const ISO_VERSION_BYTES: usize = 4;
+const APPLE_CURVE: &[u8] = b"AROT\0\0";
+/// The flags in a WebP file that promise EXIF and XMP.
+const WEBP_EXIF: u8 = 0x08;
+const WEBP_XMP: u8 = 0x04;
 
 /// Keep small container reads and forward skips inside one bounded input buffer.
 /// `BufReader::seek(Start(_))` would otherwise discard that buffer for every chunk.
@@ -71,43 +95,61 @@ pub(super) enum MetadataFormat {
     Jpeg,
     Png,
     Webp,
+    Gif,
 }
 
 impl MetadataFormat {
+    /// The format that a file claims to have.
+    pub(super) fn claimed(mime: &str) -> Option<Self> {
+        [Self::Jpeg, Self::Png, Self::Webp, Self::Gif]
+            .into_iter()
+            .find(|format| format.mime() == mime)
+    }
+
     pub(super) const fn mime(self) -> &'static str {
         match self {
             Self::Jpeg => "image/jpeg",
             Self::Png => "image/png",
             Self::Webp => "image/webp",
+            Self::Gif => "image/gif",
+        }
+    }
+
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Jpeg => "JPEG",
+            Self::Png => "PNG",
+            Self::Webp => "WebP",
+            Self::Gif => "GIF",
         }
     }
 }
 
-pub(super) fn sniff(bytes: &[u8]) -> Option<MetadataFormat> {
-    if bytes.starts_with(&[0xff, 0xd8]) {
+pub(super) fn sniff(header: &[u8; 16]) -> Option<MetadataFormat> {
+    if header.starts_with(&[0xff, 0xd8]) {
         Some(MetadataFormat::Jpeg)
-    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    } else if header.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some(MetadataFormat::Png)
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+    } else if header.starts_with(b"RIFF") && &header[8..12] == b"WEBP" {
         Some(MetadataFormat::Webp)
+    } else if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+        Some(MetadataFormat::Gif)
     } else {
         None
     }
 }
 
-pub(super) fn sniff_reader(
-    reader: &mut dyn ReadSeek,
-    length: u64,
-) -> Result<Option<MetadataFormat>> {
+/// The first bytes of a file, followed by zeros if it has less.
+pub(super) fn read_header(reader: &mut dyn ReadSeek, length: u64) -> Result<[u8; 16]> {
     verify_length(reader, length)?;
-    let mut header = [0; 12];
-    let count = usize::try_from(length.min(12)).unwrap_or(12);
+    let mut header = [0; 16];
+    let count = usize::try_from(length.min(16)).unwrap_or(16);
 
     reader
         .read_exact(&mut header[..count])
         .context("failed to inspect image signature")?;
     reader.seek(SeekFrom::Start(0))?;
-    Ok(sniff(&header[..count]))
+    Ok(header)
 }
 
 /// Copy only changed file/reader payloads to a private, automatically deleted file.
@@ -148,10 +190,11 @@ fn strip_buffered_to_file(
 
     let output = tempfile::tempfile().context("failed to create private image temporary file")?;
     let mut output = BufWriter::with_capacity(IO_BUFFER_BYTES, output);
-    let mut position = 0;
+    let mut pieces = Pieces::new(format, length);
 
-    while let Some(piece) = next_piece(reader, length, format, &mut position)? {
-        if matches!(piece.kind, PieceKind::Drop) {
+    while let Some(piece) = pieces.next(reader)? {
+        if let Some(bytes) = piece.substitute() {
+            output.write_all(bytes)?;
             continue;
         }
 
@@ -165,7 +208,7 @@ fn strip_buffered_to_file(
         if matches!(piece.kind, PieceKind::WebpFlags) {
             let mut prefix = read_exact::<9>(reader)?;
 
-            prefix[8] &= !0x0c; // EXIF and XMP flags; ICC and animation flags are retained.
+            prefix[8] &= !prepared.stale_flags;
             output.write_all(&prefix)?;
             copy_exact(reader, &mut output, piece.end - piece.start - 9)?;
         } else {
@@ -202,32 +245,31 @@ pub(super) fn strip_in_place(bytes: &mut Vec<u8>, format: MetadataFormat) -> Res
         return Ok(false);
     }
 
-    let mut position = 0;
+    let mut pieces = Pieces::new(format, length);
     let mut write_position = 0;
 
-    while let Some(piece) = next_piece(
-        &mut Cursor::new(bytes.as_slice()),
-        length,
-        format,
-        &mut position,
-    )? {
+    while let Some(piece) = pieces.next(&mut Cursor::new(bytes.as_slice()))? {
         let start = usize::try_from(piece.start)?;
         let end = usize::try_from(piece.end)?;
 
-        if matches!(piece.kind, PieceKind::Drop) {
+        if let Some(substitute) = piece.substitute() {
+            // It is never longer than the piece, so nothing is overwritten that is still needed.
+            bytes[write_position..write_position + substitute.len()].copy_from_slice(substitute);
+            write_position += substitute.len();
             continue;
         }
 
         if let Some(mpf) = prepared.mpf.as_ref().filter(|mpf| mpf.start == piece.start) {
             bytes[write_position..write_position + mpf.bytes.len()].copy_from_slice(&mpf.bytes);
-        } else {
-            if matches!(piece.kind, PieceKind::WebpFlags) {
-                bytes[start + 8] &= !0x0c;
-            }
-
-            bytes.copy_within(start..end, write_position);
+            write_position += mpf.bytes.len();
+            continue;
         }
 
+        if matches!(piece.kind, PieceKind::WebpFlags) {
+            bytes[start + 8] &= !prepared.stale_flags;
+        }
+
+        bytes.copy_within(start..end, write_position);
         write_position += end - start;
     }
 
@@ -244,10 +286,11 @@ pub(super) fn strip_in_place(bytes: &mut Vec<u8>, format: MetadataFormat) -> Res
 }
 
 fn verify_length(reader: &mut dyn ReadSeek, length: u64) -> Result<()> {
-    anyhow::ensure!(
-        reader.seek(SeekFrom::End(0))? == length,
-        "image length changed during inspection"
-    );
+    if reader.seek(SeekFrom::End(0))? != length {
+        // This says nothing about the image. Another program is still at work.
+        return Err(io::Error::other("the file changed while it was read").into());
+    }
+
     reader.seek(SeekFrom::Start(0))?;
     Ok(())
 }
@@ -279,21 +322,53 @@ fn read_exact<const N: usize>(reader: &mut dyn ReadSeek) -> Result<[u8; N]> {
     Ok(bytes)
 }
 
-#[derive(Clone, Copy)]
 enum PieceKind {
     Keep,
     Drop,
+    /// These bytes come in its place. They are never more than before.
+    Replace(Vec<u8>),
     Mpf,
     WebpFlags,
     JpegEnd,
-    GainMapLength(u64),
-    UnsupportedReferences,
+    /// What an HDR picture says about its gain map, with a clean version if necessary.
+    HdrXmp {
+        lengths: Lengths,
+        clean: Option<Vec<u8>>,
+    },
 }
 struct Piece {
     start: u64,
     end: u64,
     kind: PieceKind,
 }
+
+impl Piece {
+    /// What comes in its place, or nothing if it stays.
+    fn substitute(&self) -> Option<&[u8]> {
+        match &self.kind {
+            PieceKind::Drop => Some(&[]),
+            PieceKind::Replace(bytes)
+            | PieceKind::HdrXmp {
+                clean: Some(bytes), ..
+            } => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// How many bytes the file has less without it.
+    fn removed(&self) -> Result<u64> {
+        let length = self.end - self.start;
+        let kept = match self.substitute() {
+            Some(bytes) => u64::try_from(bytes.len())?,
+            None => length,
+        };
+
+        length
+            .checked_sub(kept)
+            .context("clean metadata are longer than before")
+    }
+}
+
 struct Mpf {
     start: u64,
     bytes: Vec<u8>,
@@ -301,16 +376,20 @@ struct Mpf {
 struct Prepared {
     changed: bool,
     mpf: Option<Mpf>,
+    /// The flags in a WebP file for what is no longer in there.
+    stale_flags: u8,
 }
 
 fn prepare(reader: &mut dyn ReadSeek, length: u64, format: MetadataFormat) -> Result<Prepared> {
-    let mut position = 0;
+    let mut pieces = Pieces::new(format, length);
     let mut changed = false;
     let mut mpf = None;
     let mut references = ContainerReferences::default();
 
-    while let Some(piece) = next_piece(reader, length, format, &mut position)? {
-        changed |= matches!(piece.kind, PieceKind::Drop);
+    while let Some(piece) = pieces.next(reader)? {
+        // The file must not become longer anywhere, because it can be cleaned in its own place.
+        piece.removed()?;
+        changed |= piece.substitute().is_some();
         references.observe(&piece)?;
 
         if matches!(piece.kind, PieceKind::Mpf) {
@@ -318,18 +397,8 @@ fn prepare(reader: &mut dyn ReadSeek, length: u64, format: MetadataFormat) -> Re
             let mut bytes = vec![0; usize::try_from(piece.end - piece.start)?];
 
             reader.read_exact(&mut bytes)?;
-            let (ifd, count, little) = mpf_directory(&bytes)?;
-            let has_index = (0..count).try_fold(false, |found, index| {
-                Ok::<_, anyhow::Error>(
-                    found
-                        || matches!(
-                            read_u16(&bytes, ifd + 2 + index * 12, little)?,
-                            0xb001 | 0xb002
-                        ),
-                )
-            })?;
 
-            if !has_index {
+            if !has_mpf_index(&bytes)? {
                 anyhow::ensure!(mpf.is_some(), "JPEG MP Attribute table has no MP Index");
                 validate_mpf_attributes(&bytes, references.image_count + 1)?;
                 continue;
@@ -354,7 +423,17 @@ fn prepare(reader: &mut dyn ReadSeek, length: u64, format: MetadataFormat) -> Re
         }
     }
 
-    Ok(Prepared { changed, mpf })
+    let stale_flags = if pieces.has_turn {
+        WEBP_XMP
+    } else {
+        WEBP_EXIF | WEBP_XMP
+    };
+
+    Ok(Prepared {
+        changed,
+        mpf,
+        stale_flags,
+    })
 }
 
 #[derive(Default)]
@@ -369,18 +448,29 @@ struct ContainerReferences {
 
 impl ContainerReferences {
     fn observe(&mut self, piece: &Piece) -> Result<()> {
-        match piece.kind {
-            PieceKind::GainMapLength(length) => {
+        // Whatever lies in front of the gain map belongs to neither of the two images.
+        let is_between = self.image_count == 1
+            && piece.start == self.secondary_start
+            && matches!(piece.kind, PieceKind::Drop);
+
+        if is_between {
+            self.secondary_start = piece.end;
+
+            return Ok(());
+        }
+
+        // What follows the second image is about neither of them.
+        self.secondary_changed |= self.image_count == 1 && piece.substitute().is_some();
+
+        match &piece.kind {
+            PieceKind::HdrXmp { lengths, .. } => {
                 anyhow::ensure!(
-                    self.gainmap_length.is_none(),
+                    self.gainmap_length.is_none() || lengths.gain_map.is_none(),
                     "multiple HDR XMP image-length references cannot be safely rewritten"
                 );
-                self.gainmap_length = Some(length);
+                self.gainmap_length = self.gainmap_length.or(lengths.gain_map);
+                self.unsupported |= lengths.is_unknown;
             }
-
-            PieceKind::UnsupportedReferences => self.unsupported = true,
-
-            PieceKind::Drop if self.image_count > 0 => self.secondary_changed = true,
 
             PieceKind::JpegEnd => {
                 if self.image_count == 0 {
@@ -421,77 +511,457 @@ impl ContainerReferences {
     }
 }
 
-fn next_piece(
-    reader: &mut dyn ReadSeek,
-    length: u64,
+/// Goes through an image file, one piece after the other.
+struct Pieces {
     format: MetadataFormat,
-    position: &mut u64,
-) -> Result<Option<Piece>> {
-    if *position == length {
-        return Ok(None);
+    position: u64,
+    /// Where the picture is over, as far as that is known.
+    ///
+    /// Phones put films and notes about the photo behind it, and programs fill the last sector.
+    end: u64,
+    length: u64,
+    /// Whether a WebP file keeps EXIF data that say how the picture is turned.
+    has_turn: bool,
+    /// What the first image of a JPEG file has said about its gain map.
+    announced: Announced,
+    /// Where the gain map of a JPEG file begins. It is zero as long as there is none.
+    gain_map: u64,
+    /// Whether another image was in front of the gain map. It is one of those that go.
+    has_gap: bool,
+}
+
+impl Pieces {
+    fn new(format: MetadataFormat, length: u64) -> Self {
+        Self {
+            format,
+            position: 0,
+            end: length,
+            length,
+            has_turn: false,
+            announced: Announced::default(),
+            gain_map: 0,
+            has_gap: false,
+        }
     }
 
-    anyhow::ensure!(*position < length, "image container length overflow");
-    reader.seek(SeekFrom::Start(*position))?;
-    let start = *position;
-    let (end, kind) = if start == 0 {
-        let header_length = match format {
+    fn next(&mut self, reader: &mut dyn ReadSeek) -> Result<Option<Piece>> {
+        if self.position == self.length {
+            return Ok(None);
+        }
+
+        anyhow::ensure!(
+            self.position < self.length,
+            "image container length overflow"
+        );
+        reader.seek(SeekFrom::Start(self.position))?;
+        let start = self.position;
+        let (end, kind) = if start == 0 {
+            (self.header(reader)?, PieceKind::Keep)
+        } else if start == self.end {
+            (self.length, PieceKind::Drop)
+        } else if start < self.gain_map {
+            (self.gain_map, PieceKind::Drop)
+        } else {
+            match self.format {
+                MetadataFormat::Jpeg => self.jpeg_piece(reader, start)?,
+                MetadataFormat::Gif => self.gif_piece(reader, start)?,
+                MetadataFormat::Png => self.png_piece(reader, start)?,
+                MetadataFormat::Webp => self.webp_piece(reader, start)?,
+            }
+        };
+
+        self.position = end;
+        Ok(Some(Piece { start, end, kind }))
+    }
+
+    /// The length of what comes before the first piece.
+    fn header(&mut self, reader: &mut dyn ReadSeek) -> Result<u64> {
+        let header_length = match self.format {
             MetadataFormat::Jpeg => 2,
             MetadataFormat::Png => 8,
             MetadataFormat::Webp => 12,
+            MetadataFormat::Gif => gif_header(reader)?,
         };
 
-        anyhow::ensure!(length >= header_length, "image has a truncated header");
+        anyhow::ensure!(self.length >= header_length, "image has a truncated header");
 
-        if format == MetadataFormat::Webp {
+        if self.format == MetadataFormat::Webp {
             let header = read_exact::<12>(reader)?;
 
+            self.end = u64::from(u32::from_le_bytes(header[4..8].try_into()?)) + 8;
             anyhow::ensure!(
-                u64::from(u32::from_le_bytes(header[4..8].try_into()?)) + 8 == length,
+                (header_length..=self.length).contains(&self.end),
                 "WebP container length is inconsistent"
             );
         }
 
-        (header_length, PieceKind::Keep)
-    } else {
-        match format {
-            MetadataFormat::Jpeg => jpeg_piece(reader, length, start)?,
+        Ok(header_length)
+    }
 
-            MetadataFormat::Png => {
-                let chunk = read_exact::<8>(reader)?;
-                let size = u64::from(u32::from_be_bytes(chunk[..4].try_into()?));
-                let end = checked_end(start, 12, size, length)?;
-                let kind = if matches!(&chunk[4..], b"eXIf" | b"tEXt" | b"zTXt" | b"iTXt") {
-                    PieceKind::Drop
-                } else {
-                    PieceKind::Keep
-                };
+    fn png_piece(&mut self, reader: &mut dyn ReadSeek, start: u64) -> Result<(u64, PieceKind)> {
+        let chunk = read_exact::<8>(reader)?;
+        let size = u64::from(u32::from_be_bytes(chunk[..4].try_into()?));
+        let end = checked_end(start, 12, size, self.length)?;
+        let kind = match &chunk[4..] {
+            b"eXIf" => turn_kind(reader, size, |turn| {
+                let chunk = [b"eXIf", turn].concat();
 
-                (end, kind)
+                Ok([
+                    &u32::try_from(turn.len())?.to_be_bytes()[..],
+                    &chunk,
+                    &png_checksum(&chunk).to_be_bytes(),
+                ]
+                .concat())
+            })?,
+
+            b"IEND" => {
+                self.end = end;
+                PieceKind::Keep
             }
 
-            MetadataFormat::Webp => {
-                let chunk = read_exact::<8>(reader)?;
-                let size = u64::from(u32::from_le_bytes(chunk[4..].try_into()?));
-                let end = checked_end(start, 8, size + size % 2, length)?;
-                let kind = match &chunk[..4] {
-                    b"EXIF" | b"XMP " => PieceKind::Drop,
+            name if name[0].is_ascii_uppercase() || is_needed_in_png(name) => PieceKind::Keep,
 
-                    b"VP8X" => {
-                        anyhow::ensure!(size >= 10, "WebP VP8X chunk is truncated");
-                        PieceKind::WebpFlags
-                    }
+            _ => PieceKind::Drop,
+        };
 
-                    _ => PieceKind::Keep,
+        Ok((end, kind))
+    }
+
+    fn webp_piece(&mut self, reader: &mut dyn ReadSeek, start: u64) -> Result<(u64, PieceKind)> {
+        let chunk = read_exact::<8>(reader)?;
+        let size = u64::from(u32::from_le_bytes(chunk[4..].try_into()?));
+        let end = checked_end(start, 8, size + size % 2, self.end)?;
+        let kind = match &chunk[..4] {
+            b"EXIF" => {
+                // Some programs put the same words before it as in a JPEG file.
+                let has_header = size >= 6 && read_exact::<6>(reader)? == *exif::HEADER;
+                let skipped = if has_header { 6 } else { 0 };
+
+                reader.seek(SeekFrom::Start(start + 8 + skipped))?;
+                let kind = turn_kind(reader, size - skipped, |turn| {
+                    Ok([b"EXIF", &u32::try_from(turn.len())?.to_le_bytes()[..], turn].concat())
+                })?;
+
+                self.has_turn |= !matches!(kind, PieceKind::Drop);
+                kind
+            }
+
+            b"VP8X" => {
+                anyhow::ensure!(size >= 10, "WebP VP8X chunk is truncated");
+                PieceKind::WebpFlags
+            }
+
+            // Colors, images with what they let through, and animations.
+            b"ICCP" | b"ANIM" | b"ANMF" | b"ALPH" | b"VP8 " | b"VP8L" => PieceKind::Keep,
+
+            _ => PieceKind::Drop,
+        };
+
+        Ok((end, kind))
+    }
+
+    /// One image or extension of a GIF.
+    fn gif_piece(&mut self, reader: &mut dyn ReadSeek, start: u64) -> Result<(u64, PieceKind)> {
+        let (data, is_needed) = match read_exact::<1>(reader)?[0] {
+            0x21 => {
+                let is_needed = match read_exact::<1>(reader)?[0] {
+                    // How long an image stays, what it lets through, and texts in it.
+                    0xf9 | 0x01 => true,
+
+                    // Loops and colors. Everything else is about the file.
+                    0xff => matches!(
+                        &read_exact::<12>(reader)?[1..],
+                        b"NETSCAPE2.0" | b"ANIMEXTS1.0" | b"ICCRGBG1012"
+                    ),
+
+                    _ => false,
                 };
 
-                (end, kind)
+                (2, is_needed)
+            }
+
+            0x2c => {
+                let image = read_exact::<9>(reader)?;
+
+                (11 + gif_colors(image[8]), true)
+            }
+
+            0x3b => {
+                self.end = start + 1;
+
+                return Ok((self.end, PieceKind::Keep));
+            }
+
+            _ => bail!("GIF has an unknown block"),
+        };
+        let mut end = checked_end(start, data, 0, self.length)?;
+
+        loop {
+            reader.seek(SeekFrom::Start(end))?;
+            let count = u64::from(read_exact::<1>(reader)?[0]);
+
+            end = checked_end(end, 1, count, self.length)?;
+
+            if count == 0 {
+                let kind = if is_needed {
+                    PieceKind::Keep
+                } else {
+                    PieceKind::Drop
+                };
+
+                return Ok((end, kind));
             }
         }
-    };
+    }
 
-    *position = end;
-    Ok(Some(Piece { start, end, kind }))
+    fn jpeg_piece(&mut self, reader: &mut dyn ReadSeek, start: u64) -> Result<(u64, PieceKind)> {
+        let (marker, after_marker) = jpeg_marker(reader, start)?;
+
+        if marker == JPEG_END {
+            // A viewer needs the gain map. Any other image is a second one that nobody sees:
+            // cameras put a preview there, which can show what was cut away from the picture.
+            let gain_map = if self.gain_map == 0 {
+                self.announced.gain_map(reader, after_marker, self.length)?
+            } else {
+                // Another one belongs to another photo.
+                None
+            };
+
+            if let Some(gain_map) = gain_map {
+                self.gain_map = gain_map;
+                self.has_gap = gain_map > after_marker;
+            } else {
+                self.end = after_marker;
+            }
+
+            return Ok((after_marker, PieceKind::JpegEnd));
+        }
+
+        let Some(size) = segment_size(reader, marker)? else {
+            return Ok((after_marker, PieceKind::Keep));
+        };
+        let end = checked_end(after_marker, 2, size, self.length)?;
+        let kind = match marker {
+            JPEG_SCAN => return Ok((scan_end(reader, end, self.length)?, PieceKind::Keep)),
+
+            0xe0..=0xef | 0xfe => {
+                let data = read_segment(reader, size)?;
+                let kind = note_kind(marker, &data)?;
+
+                if self.gain_map == 0 {
+                    self.announced.note(start, marker, &data, &kind)?;
+                }
+
+                match kind {
+                    // It counts the images, also the one that is gone.
+                    PieceKind::Mpf if self.has_gap => PieceKind::Drop,
+                    kind => kind,
+                }
+            }
+
+            _ => PieceKind::Keep,
+        };
+
+        anyhow::ensure!(
+            !matches!(kind, PieceKind::Mpf) || after_marker == start + 2,
+            "padded MPF marker cannot be safely rewritten"
+        );
+
+        Ok((end, kind))
+    }
+}
+
+/// What the first image of a JPEG file says about its gain map.
+#[derive(Default)]
+struct Announced {
+    /// Whether it says that it has one.
+    is_hdr: bool,
+    /// How long the gain map is.
+    length: Option<u64>,
+    /// Where the images begin that belong to it.
+    places: Vec<u64>,
+}
+
+impl Announced {
+    /// Remember what a segment of the first image says.
+    fn note(&mut self, start: u64, marker: u8, data: &[u8], kind: &PieceKind) -> Result<()> {
+        match kind {
+            PieceKind::HdrXmp { lengths, .. } => {
+                self.is_hdr = true;
+                self.length = self.length.or(lengths.gain_map);
+            }
+
+            PieceKind::Mpf => {
+                let bytes = segment(marker, data)?;
+
+                // A broken table leads to nothing. It is an error as soon as it has to change.
+                self.places = Mpf { start, bytes }.places().unwrap_or_default();
+            }
+
+            _ => self.is_hdr |= marker == 0xe2 && data.starts_with(ISO_GAIN_MAP),
+        }
+
+        Ok(())
+    }
+
+    /// Where the gain map of the first image begins, if it has one.
+    ///
+    /// Other images can lie before it, for example a preview or how far away everything is.
+    /// So can a whole HDR photo, and its gain map shows what is on that photo.
+    /// So the first image has to say that it has one. Without that no viewer looks for it.
+    /// It can also have lost its own, so the search ends where another HDR photo begins.
+    /// Its first image can be as long as the lost gain map was, so the length does not matter.
+    fn gain_map(
+        &self,
+        reader: &mut dyn ReadSeek,
+        mut start: u64,
+        length: u64,
+    ) -> Result<Option<u64>> {
+        while let Some(image) = Image::at(reader, start, length)? {
+            if image.is_first {
+                break;
+            }
+
+            // Some programs tell of the gain map only in the picture before it.
+            let is_announced = self.length == Some(image.end - start);
+            let is_expected = self.is_hdr || self.places.contains(&start);
+
+            if is_announced || (is_expected && image.is_gain_map) {
+                return Ok(Some(start));
+            }
+
+            start = image.end;
+        }
+
+        Ok(None)
+    }
+}
+
+/// Read the next marker of a JPEG file, and tell where it ends. Any number of `0xff` may lead it.
+fn jpeg_marker(reader: &mut dyn ReadSeek, start: u64) -> Result<(u8, u64)> {
+    anyhow::ensure!(
+        read_exact::<1>(reader)?[0] == 0xff,
+        "JPEG has unexpected data outside an image scan"
+    );
+    let mut marker = read_exact::<1>(reader)?[0];
+    let mut end = start + 2;
+
+    while marker == 0xff {
+        marker = read_exact::<1>(reader)?[0];
+        end += 1;
+    }
+
+    Ok((marker, end))
+}
+
+/// How many bytes belong to a marker, behind the two that say it. Some stand alone.
+fn segment_size(reader: &mut dyn ReadSeek, marker: u8) -> Result<Option<u64>> {
+    if marker == 0x01 || (0xd0..=0xd8).contains(&marker) {
+        return Ok(None);
+    }
+
+    anyhow::ensure!(marker != 0, "JPEG has an escaped marker outside a scan");
+    let length = u64::from(u16::from_be_bytes(read_exact::<2>(reader)?));
+
+    length
+        .checked_sub(2)
+        .context("JPEG has an invalid segment length")
+        .map(Some)
+}
+
+fn is_jpeg(reader: &mut dyn ReadSeek, start: u64, length: u64) -> Result<bool> {
+    if start.checked_add(2).is_none_or(|end| end > length) {
+        return Ok(false);
+    }
+
+    reader.seek(SeekFrom::Start(start))?;
+    Ok(read_exact(reader)? == [0xff, 0xd8])
+}
+
+/// What decides whether an image in a JPEG file stays.
+struct Image {
+    end: u64,
+    /// Whether it says about itself that it is a gain map.
+    is_gain_map: bool,
+    /// Whether it says that it is the first image of a photo.
+    is_first: bool,
+}
+
+impl Image {
+    /// Read the image that begins here, if there is one.
+    fn at(reader: &mut dyn ReadSeek, start: u64, length: u64) -> Result<Option<Self>> {
+        if !is_jpeg(reader, start, length)? {
+            return Ok(None);
+        }
+
+        let mut position = start + 2;
+        let mut is_gain_map = false;
+        let mut has_gain_map = false;
+        let mut has_table = false;
+
+        loop {
+            reader.seek(SeekFrom::Start(position))?;
+            let (marker, after_marker) = jpeg_marker(reader, position)?;
+
+            position = after_marker;
+
+            if marker == JPEG_END {
+                return Ok(Some(Self {
+                    end: position,
+                    is_gain_map,
+                    // A gain map can tell the version of its description once more.
+                    is_first: has_table || (has_gain_map && !is_gain_map),
+                }));
+            }
+
+            let Some(size) = segment_size(reader, marker)? else {
+                continue;
+            };
+
+            position = checked_end(after_marker, 2, size, length)?;
+
+            if marker == JPEG_SCAN {
+                position = scan_end(reader, position, length)?;
+            } else if matches!(marker, 0xe0..=0xef | 0xfe) {
+                let data = read_segment(reader, size)?;
+
+                match role(marker, &data)? {
+                    Some(Role::GainMap) => is_gain_map = true,
+                    Some(Role::Picture) => has_gain_map = true,
+                    None => {}
+                }
+
+                // A broken table counts, because nobody can tell what it leads to.
+                has_table |= marker == 0xe2
+                    && data.starts_with(b"MPF\0")
+                    && has_mpf_index(&segment(marker, &data)?).unwrap_or(true);
+            }
+        }
+    }
+}
+
+/// Which image of an HDR photo has such a segment. Most segments are in any other image as well.
+fn role(marker: u8, data: &[u8]) -> Result<Option<Role>> {
+    Ok(match marker {
+        0xe1 => match data.strip_prefix(xmp::HEADER) {
+            Some(packet) => xmp::role(packet)?,
+            None => None,
+        },
+
+        0xe2 => data.strip_prefix(ISO_GAIN_MAP).map(|numbers| {
+            if numbers.len() > ISO_VERSION_BYTES {
+                Role::GainMap
+            } else {
+                Role::Picture
+            }
+        }),
+
+        0xea if data.starts_with(APPLE_CURVE) => Some(Role::GainMap),
+
+        0xfe if is_gain_map_comment(data) => Some(Role::GainMap),
+
+        _ => None,
+    })
 }
 
 fn checked_end(start: u64, overhead: u64, data: u64, length: u64) -> Result<u64> {
@@ -504,85 +974,185 @@ fn checked_end(start: u64, overhead: u64, data: u64, length: u64) -> Result<u64>
     Ok(end)
 }
 
-fn jpeg_piece(reader: &mut dyn ReadSeek, length: u64, start: u64) -> Result<(u64, PieceKind)> {
+/// The length of the header of a GIF, with the colors for all its images.
+fn gif_header(reader: &mut dyn ReadSeek) -> Result<u64> {
+    let header = read_exact::<13>(reader)?;
+
+    Ok(13 + gif_colors(header[10]))
+}
+
+const fn gif_colors(flags: u8) -> u64 {
+    if flags & 0x80 == 0 {
+        0
+    } else {
+        3 << ((flags & 7) + 1)
+    }
+}
+
+fn read_segment(reader: &mut dyn ReadSeek, size: u64) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+
+    reader.take(size).read_to_end(&mut data)?;
     anyhow::ensure!(
-        read_exact::<1>(reader)?[0] == 0xff,
-        "JPEG has unexpected data outside an image scan"
+        u64::try_from(data.len())? == size,
+        "image has truncated metadata or container data"
     );
-    let mut marker = read_exact::<1>(reader)?[0];
-    let mut marker_position = start + 1;
 
-    while marker == 0xff {
-        marker = read_exact::<1>(reader)?[0];
-        marker_position += 1;
+    Ok(data)
+}
+
+/// Keep only how a photo is turned, in the frame of its format.
+///
+/// The reader stands at the beginning of the EXIF data.
+fn turn_kind(
+    reader: &mut dyn ReadSeek,
+    size: u64,
+    frame: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<PieceKind> {
+    let start = reader.stream_position()?;
+    let Some(clean) = exif::turned(reader, size)? else {
+        return Ok(PieceKind::Drop);
+    };
+
+    reader.seek(SeekFrom::Start(start))?;
+
+    if size == u64::try_from(clean.len())? && read_exact(reader)? == clean {
+        return Ok(PieceKind::Keep);
     }
 
-    let after_marker = marker_position + 1;
+    Ok(PieceKind::Replace(frame(&clean)?))
+}
 
-    if marker == 0xd9 {
-        return Ok((after_marker, PieceKind::JpegEnd));
-    }
+/// Keep only the `clean` part of a segment.
+fn clean_kind(marker: u8, data: &[u8], clean: &[u8]) -> Result<PieceKind> {
+    Ok(if clean == data {
+        PieceKind::Keep
+    } else {
+        PieceKind::Replace(segment(marker, clean)?)
+    })
+}
 
-    if marker == 0x01 || (0xd0..=0xd8).contains(&marker) {
-        return Ok((after_marker, PieceKind::Keep));
-    }
+/// Whether viewers need a chunk of a PNG file that they may ignore.
+///
+/// Such names begin with a small letter. All others are parts of the picture itself.
+fn is_needed_in_png(name: &[u8]) -> bool {
+    matches!(
+        name,
+        // What shines through, and the size of a pixel.
+        b"tRNS" | b"bKGD" | b"pHYs"
+            // Colors, with the names that two of them had in a draft.
+            | b"sBIT" | b"cHRM" | b"gAMA" | b"sRGB" | b"iCCP" | b"cICP"
+            | b"mDCV" | b"mDCv" | b"cLLI" | b"cLLi"
+            // Animations.
+            | b"acTL" | b"fcTL" | b"fdAT"
+            // The gain map of Android.
+            | b"gmAP" | b"gdAT"
+    )
+}
 
-    anyhow::ensure!(marker != 0, "JPEG has an escaped marker outside a scan");
-    let segment_length = u64::from(u16::from_be_bytes(read_exact::<2>(reader)?));
+/// The checksum behind every chunk of a PNG file, for a few bytes.
+fn png_checksum(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(u32::MAX, |checksum, byte| {
+        (0..8).fold(checksum ^ u32::from(*byte), |checksum, _| {
+            (checksum >> 1) ^ (0xedb8_8320 & 0_u32.wrapping_sub(checksum & 1))
+        })
+    })
+}
 
-    anyhow::ensure!(segment_length >= 2, "JPEG has an invalid segment length");
-    let end = checked_end(after_marker, 0, segment_length, length)?;
+/// What stays of a segment that a decoder can do without.
+///
+/// Any program may write its own. Only those stay that viewers are known to need.
+fn note_kind(marker: u8, data: &[u8]) -> Result<PieceKind> {
+    let is_needed = match marker {
+        0xe0 if data.starts_with(b"JFIF\0") && data.len() >= JFIF_BYTES => {
+            // Apple writes with these letters that there are more images behind this one.
+            // Anything else is a small picture, which can show what was cut away from the large one.
+            let has_more = data[JFIF_BYTES..].starts_with(b"AMPF");
+            let more: &[u8] = if has_more { b"AMPF" } else { b"" };
+            let clean = [&data[..JFIF_BYTES - 2], &[0, 0], more].concat();
 
-    if marker == 0xda {
-        return Ok((scan_end(reader, end, length)?, PieceKind::Keep));
-    }
-
-    if marker == 0xfe || marker == 0xed {
-        return Ok((end, PieceKind::Drop));
-    }
-
-    if marker == 0xe1 || marker == 0xe2 {
-        let mut prefix = [0; 35];
-        let count = usize::try_from((segment_length - 2).min(u64::try_from(prefix.len())?))?;
-
-        reader.read_exact(&mut prefix[..count])?;
-
-        if marker == 0xe2 && prefix[..count].starts_with(b"MPF\0") {
-            anyhow::ensure!(
-                after_marker == start + 2,
-                "padded MPF marker cannot be safely rewritten"
-            );
-
-            return Ok((end, PieceKind::Mpf));
+            return clean_kind(marker, data, &clean);
         }
 
-        if marker == 0xe1 {
-            if prefix[..count].starts_with(b"Exif\0\0")
-                || prefix[..count].starts_with(b"http://ns.adobe.com/xmp/extension/\0")
-            {
-                return Ok((end, PieceKind::Drop));
-            }
-
-            if prefix[..count].starts_with(XMP_HEADER) {
-                let size = usize::try_from(segment_length - 2)?;
-
-                anyhow::ensure!(
-                    size <= MAX_XMP_BYTES,
-                    "XMP packet is too large to inspect safely"
-                );
-                reader.seek(SeekFrom::Start(
-                    after_marker + 2 + u64::try_from(XMP_HEADER.len())?,
-                ))?;
-                let mut xml = vec![0; size - XMP_HEADER.len()];
-
-                reader.read_exact(&mut xml)?;
-
-                return Ok((end, xmp_kind(&xml)?));
-            }
+        // How the colors are stored.
+        0xee if data.starts_with(b"Adobe") && data.len() >= ADOBE_BYTES => {
+            return clean_kind(marker, data, &data[..ADOBE_BYTES]);
         }
+
+        0xe1 => return photo_kind(data),
+
+        0xe2 if data.starts_with(b"MPF\0") => return Ok(PieceKind::Mpf),
+
+        // Colors, and how ISO 21496-1 describes a gain map.
+        0xe2 => data.starts_with(b"ICC_PROFILE\0") || data.starts_with(ISO_GAIN_MAP),
+
+        0xea => data.starts_with(APPLE_CURVE),
+
+        0xfe => is_gain_map_comment(data),
+
+        _ => false,
+    };
+
+    Ok(if is_needed {
+        PieceKind::Keep
+    } else {
+        PieceKind::Drop
+    })
+}
+
+/// What stays of EXIF and XMP. A segment has less than 64 KiB.
+fn photo_kind(data: &[u8]) -> Result<PieceKind> {
+    if let Some(tiff) = data.strip_prefix(exif::HEADER) {
+        return turn_kind(&mut Cursor::new(tiff), u64::try_from(tiff.len())?, |turn| {
+            segment(0xe1, &[exif::HEADER, turn].concat())
+        });
     }
 
-    Ok((end, PieceKind::Keep))
+    let Some(packet) = data.strip_prefix(xmp::HEADER) else {
+        return Ok(PieceKind::Drop);
+    };
+
+    Ok(match xmp::rest(packet)? {
+        Rest::Nothing => PieceKind::Drop,
+
+        Rest::All(lengths) => PieceKind::HdrXmp {
+            lengths,
+            clean: None,
+        },
+
+        Rest::Part(xml, lengths) => PieceKind::HdrXmp {
+            lengths,
+            clean: Some(segment(0xe1, &[xmp::HEADER, xml.as_bytes()].concat())?),
+        },
+    })
+}
+
+fn segment(marker: u8, data: &[u8]) -> Result<Vec<u8>> {
+    let length = u16::try_from(data.len() + 2).context("a JPEG segment is too long")?;
+
+    Ok([&[0xff, marker], &length.to_be_bytes()[..], data].concat())
+}
+
+/// Whether a comment is the one that libultrahdr puts into every gain map.
+///
+/// Another part of the file tells the length of the gain map, so it has to stay in there.
+/// It says nothing about the user, and a comment with anything else in it is not the one.
+fn is_gain_map_comment(comment: &[u8]) -> bool {
+    if comment.len() > MAX_ENCODER_COMMENT_BYTES {
+        return false;
+    }
+
+    let is_version = |text: &str| {
+        text.bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    };
+
+    std::str::from_utf8(comment)
+        .ok()
+        .and_then(|text| text.strip_prefix("Source: google libuhdr v"))
+        .and_then(|text| text.strip_suffix(", Attrib: GainMap Image"))
+        .and_then(|text| text.split_once(", Coder: libjpeg v"))
+        .is_some_and(|(library, coder)| is_version(library) && is_version(coder))
 }
 
 fn scan_end(reader: &mut dyn ReadSeek, start: u64, length: u64) -> Result<u64> {
@@ -614,249 +1184,47 @@ fn scan_end(reader: &mut dyn ReadSeek, start: u64, length: u64) -> Result<u64> {
     bail!("JPEG image scan has no end marker")
 }
 
-const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-const META: &str = "adobe:ns:meta/";
-const ADOBE_HDR: &str = "http://ns.adobe.com/hdr-gain-map/1.0/";
-const APPLE_HDR: &str = "http://ns.apple.com/HDRGainMap/1.0/";
-const APPLE_PIXEL: &str = "http://ns.apple.com/pixeldatainfo/1.0/";
-const CONTAINER: &str = "http://ns.google.com/photos/1.0/container/";
-const ITEM: &str = "http://ns.google.com/photos/1.0/container/item/";
-
-fn hdr_namespace(namespace: Option<&str>) -> bool {
-    matches!(
-        namespace,
-        Some(ADOBE_HDR | APPLE_HDR | APPLE_PIXEL | CONTAINER | ITEM)
-    )
-}
-
-/// Keep complete HDR packets only when every field is recognized and constrained.
-/// Mixed packets fail closed to preserve rendering and avoid retaining location data.
-fn xmp_kind(xml: &[u8]) -> Result<PieceKind> {
-    let text = std::str::from_utf8(xml)
-        .context("XMP is not UTF-8; cannot safely preserve image rendering metadata")?;
-    let options = roxmltree::ParsingOptions {
-        nodes_limit: 4096,
-        ..Default::default()
-    };
-    let document = roxmltree::Document::parse_with_options(text, options)
-        .context("XMP cannot be safely inspected")?;
-    let has_hdr = document.descendants().any(|node| {
-        hdr_namespace(node.tag_name().namespace())
-            || node
-                .attributes()
-                .any(|attribute| hdr_namespace(attribute.namespace()))
-    });
-
-    if !has_hdr {
-        return Ok(PieceKind::Drop);
-    }
-
-    let mut references = PacketReferences::default();
-
-    for node in document.descendants() {
-        anyhow::ensure!(
-            !node.is_comment() && !node.is_pi(),
-            "HDR XMP contains comments or processing instructions; identifying metadata cannot be safely removed"
-        );
-
-        if node.is_element() {
-            validate_hdr_element(node)?;
-            references.observe(node)?;
-        } else if node.is_text() {
-            validate_hdr_text(node)?;
-        }
-    }
-
-    Ok(references.kind())
-}
-
-#[derive(Default)]
-struct PacketReferences {
-    gainmap_length: Option<u64>,
-    unsupported: bool,
-}
-
-impl PacketReferences {
-    fn observe(&mut self, node: roxmltree::Node<'_, '_>) -> Result<()> {
-        let name = node.tag_name();
-
-        self.unsupported |=
-            name.namespace() == Some(ITEM) && matches!(name.name(), "Length" | "Padding");
-
-        for attribute in node.attributes().filter(|attribute| {
-            attribute.namespace() == Some(ITEM) && matches!(attribute.name(), "Length" | "Padding")
-        }) {
-            let supported = attribute.name() == "Length"
-                && name.namespace() == Some(CONTAINER)
-                && name.name() == "Item"
-                && node.attribute((ITEM, "Semantic")) == Some("GainMap")
-                && node.attribute((ITEM, "Mime")) == Some("image/jpeg")
-                && self.gainmap_length.is_none();
-
-            if supported {
-                self.gainmap_length = Some(attribute.value().parse::<u64>()?);
-            } else {
-                self.unsupported = true;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn kind(self) -> PieceKind {
-        if self.unsupported {
-            PieceKind::UnsupportedReferences
-        } else if let Some(length) = self.gainmap_length {
-            PieceKind::GainMapLength(length)
-        } else {
-            PieceKind::Keep
-        }
-    }
-}
-
-fn validate_hdr_element(node: roxmltree::Node<'_, '_>) -> Result<()> {
-    for namespace in node.namespaces() {
-        let known = matches!(
-            (namespace.name(), namespace.uri()),
-            (Some("x"), META)
-                | (Some("rdf"), RDF)
-                | (Some("hdrgm"), ADOBE_HDR)
-                | (Some("HDRGainMap"), APPLE_HDR)
-                | (Some("apdi"), APPLE_PIXEL)
-                | (Some("Container"), CONTAINER)
-                | (Some("Item"), ITEM)
-        );
-
-        anyhow::ensure!(
-            known,
-            "HDR XMP contains unsupported namespace declarations; identifying metadata cannot be safely removed"
-        );
-    }
-
-    let name = node.tag_name();
-    let wrapper = matches!(
-        (name.namespace(), name.name()),
-        (Some(META), "xmpmeta")
-            | (Some(RDF), "RDF" | "Description" | "Seq" | "Bag" | "li")
-            | (Some(CONTAINER), "Directory" | "Item")
-            | (Some(ITEM), "Item")
-    );
-
-    anyhow::ensure!(
-        wrapper || safe_hdr_value(name.namespace(), name.name(), node.text().unwrap_or("")),
-        "HDR XMP contains unsupported fields; identifying metadata cannot be safely removed without changing HDR rendering"
-    );
-
-    for attribute in node.attributes() {
-        let safe = matches!(
-            (attribute.namespace(), attribute.name(), attribute.value()),
-            (Some(RDF), "about", "")
-                | (Some(RDF), "parseType", "Resource")
-                | (
-                    Some(META),
-                    "xmptk",
-                    "XMP Core 6.0.0" | "Adobe XMP Core 5.1.2"
-                )
-        ) || safe_hdr_value(attribute.namespace(), attribute.name(), attribute.value());
-
-        anyhow::ensure!(
-            safe,
-            "HDR XMP contains unsupported attributes; identifying metadata cannot be safely removed without changing HDR rendering"
-        );
-    }
-
-    Ok(())
-}
-
-fn validate_hdr_text(node: roxmltree::Node<'_, '_>) -> Result<()> {
-    let text = node.text().unwrap_or("");
-
-    if !text.trim().is_empty() {
-        let parent = node
-            .parent_element()
-            .context("HDR XMP has unexpected text")?;
-        let name = parent.tag_name();
-
-        anyhow::ensure!(
-            safe_hdr_value(name.namespace(), name.name(), text)
-                || (name.namespace() == Some(RDF) && name.name() == "li" && numeric(text)),
-            "HDR XMP contains unsupported text; identifying metadata cannot be safely removed"
-        );
-    }
-
-    Ok(())
-}
-
-fn numeric(value: &str) -> bool {
-    value.trim().parse::<f64>().is_ok_and(f64::is_finite)
-}
-
-fn safe_hdr_value(namespace: Option<&str>, name: &str, value: &str) -> bool {
-    match (namespace, name) {
-        (Some(APPLE_PIXEL), "AuxiliaryImageType") => {
-            value == "urn:com:apple:photo:2020:aux:hdrgainmap"
-        }
-
-        (Some(APPLE_PIXEL), "NativeFormat" | "StoredFormat")
-        | (Some(APPLE_HDR), "HDRGainMapVersion" | "HDRGainMapHeadroom") => numeric(value),
-
-        (Some(ADOBE_HDR), "BaseRenditionIsHDR") => matches!(value, "True" | "False"),
-
-        (
-            Some(ADOBE_HDR),
-            "Version" | "GainMapMin" | "GainMapMax" | "Gamma" | "OffsetSDR" | "OffsetHDR"
-            | "HDRCapacityMin" | "HDRCapacityMax",
-        ) => value.trim().is_empty() || numeric(value),
-
-        (Some(ITEM), "Mime") => value == "image/jpeg",
-
-        (Some(ITEM), "Semantic") => matches!(value, "Primary" | "GainMap"),
-
-        (Some(ITEM), "Length" | "Padding") => value.parse::<u64>().is_ok(),
-
-        _ => false,
-    }
-}
-
 fn removed_before(reader: &mut dyn ReadSeek, length: u64, cutoff: u64) -> Result<u64> {
-    let mut position = 0;
+    let mut pieces = Pieces::new(MetadataFormat::Jpeg, length);
     let mut removed = 0;
 
-    while let Some(piece) = next_piece(reader, length, MetadataFormat::Jpeg, &mut position)? {
+    while let Some(piece) = pieces.next(reader)? {
         if piece.start >= cutoff {
             break;
         }
 
-        if matches!(piece.kind, PieceKind::Drop) {
+        if piece.substitute().is_some() {
             anyhow::ensure!(piece.end <= cutoff, "MPF reference points inside metadata");
-            removed += piece.end - piece.start;
+            removed += piece.removed()?;
         }
     }
 
     Ok(removed)
 }
 
-fn jpeg_end(reader: &mut dyn ReadSeek, length: u64, start: u64) -> Result<u64> {
-    reader.seek(SeekFrom::Start(start))?;
-    anyhow::ensure!(
-        read_exact::<2>(reader)? == [0xff, 0xd8],
-        "MPF image reference does not point to a JPEG image"
-    );
-    let mut position = start + 2;
+/// Whether what begins here is in a part of the file that goes.
+fn is_dropped(reader: &mut dyn ReadSeek, length: u64, start: u64) -> Result<bool> {
+    let mut pieces = Pieces::new(MetadataFormat::Jpeg, length);
 
-    while let Some(piece) = next_piece(reader, length, MetadataFormat::Jpeg, &mut position)? {
-        if matches!(piece.kind, PieceKind::JpegEnd) {
-            return Ok(piece.end);
+    while let Some(piece) = pieces.next(reader)? {
+        if piece.end > start {
+            return Ok(matches!(piece.kind, PieceKind::Drop));
         }
     }
 
-    bail!("MPF image has no end marker")
+    Ok(true)
 }
 
-fn repair_mpf(reader: &mut dyn ReadSeek, length: u64, mpf: &mut Mpf) -> Result<()> {
-    // MPF offsets are relative to the TIFF header, whereas the first image offset is zero.
-    let tiff = 8_usize;
-    let (ifd, count, little) = mpf_directory(&mpf.bytes)?;
+fn jpeg_end(reader: &mut dyn ReadSeek, length: u64, start: u64) -> Result<u64> {
+    let image = Image::at(reader, start, length)?
+        .context("MPF image reference does not point to a JPEG image")?;
+
+    Ok(image.end)
+}
+
+/// Where the entries of an MPF table stand, and how many there are.
+fn mpf_entries(bytes: &[u8]) -> Result<(usize, usize, bool)> {
+    let (ifd, count, little) = mpf_directory(bytes)?;
     let mut entries = None;
 
     for index in 0..count {
@@ -864,52 +1232,78 @@ fn repair_mpf(reader: &mut dyn ReadSeek, length: u64, mpf: &mut Mpf) -> Result<(
             .checked_add(2 + index * 12)
             .context("MPF directory overflow")?;
 
-        if read_u16(&mpf.bytes, tag, little)? == 0xb002 {
+        if read_u16(bytes, tag, little)? == 0xb002 {
             anyhow::ensure!(
-                read_u16(&mpf.bytes, tag + 2, little)? == 7,
+                read_u16(bytes, tag + 2, little)? == 7,
                 "MPF entry table has an invalid type"
             );
-            let size = usize::try_from(read_u32(&mpf.bytes, tag + 4, little)?)?;
+            let size = usize::try_from(read_u32(bytes, tag + 4, little)?)?;
 
             anyhow::ensure!(
                 size % 16 == 0 && size / 16 <= MAX_MPF_IMAGES,
                 "MPF image count exceeds the supported safe limit"
             );
-            let offset = tiff + usize::try_from(read_u32(&mpf.bytes, tag + 8, little)?)?;
+            let offset = MPF_TIFF + usize::try_from(read_u32(bytes, tag + 8, little)?)?;
 
             anyhow::ensure!(
                 offset
                     .checked_add(size)
-                    .is_some_and(|end| end <= mpf.bytes.len()),
+                    .is_some_and(|end| end <= bytes.len()),
                 "MPF entry table is truncated"
             );
-            entries = Some((offset, size / 16));
+            entries = Some((offset, size / 16, little));
         }
     }
 
-    let (offset, count) = entries.context("MPF entry table is missing")?;
-    let tiff_position = mpf.start + u64::try_from(tiff)?;
+    entries.context("MPF entry table is missing")
+}
+
+impl Mpf {
+    /// Where the image of an entry begins in the file. The first one has no offset.
+    fn image_start(&self, entry: usize, little: bool) -> Result<u64> {
+        let offset = read_u32(&self.bytes, entry + 8, little)?;
+
+        Ok(if offset == 0 {
+            0
+        } else {
+            self.start + u64::try_from(MPF_TIFF)? + u64::from(offset)
+        })
+    }
+
+    /// Where all the images begin that the table leads to.
+    fn places(&self) -> Result<Vec<u64>> {
+        let (offset, count, little) = mpf_entries(&self.bytes)?;
+
+        (0..count)
+            .map(|index| self.image_start(offset + index * 16, little))
+            .collect()
+    }
+}
+
+/// Write the new places and lengths of the images that stay into the table.
+fn repair_mpf(reader: &mut dyn ReadSeek, length: u64, mpf: &mut Mpf) -> Result<()> {
+    let (offset, count, little) = mpf_entries(&mpf.bytes)?;
+    let tiff_position = mpf.start + u64::try_from(MPF_TIFF)?;
     let new_tiff = tiff_position - removed_before(reader, length, tiff_position)?;
+    let mut kept = 0;
 
     for index in 0..count {
         let entry = offset + index * 16;
-        let old_offset = read_u32(&mpf.bytes, entry + 8, little)?;
-        let start = if old_offset == 0 {
-            0
-        } else {
-            tiff_position + u64::from(old_offset)
-        };
+        let start = mpf.image_start(entry, little)?;
+
+        if is_dropped(reader, length, start)? {
+            anyhow::ensure!(
+                Image::at(reader, start, length)?.is_none_or(|image| !image.is_gain_map),
+                "the gain map does not follow the picture"
+            );
+
+            continue;
+        }
+
         let end = jpeg_end(reader, length, start)?;
         let new_start = start - removed_before(reader, length, start)?;
         let new_end = end - removed_before(reader, length, end)?;
-
-        write_u32(
-            &mut mpf.bytes,
-            entry + 4,
-            u32::try_from(new_end - new_start)?,
-            little,
-        );
-        let new_offset = if old_offset == 0 {
+        let new_offset = if start == 0 {
             0
         } else {
             u32::try_from(
@@ -918,23 +1312,81 @@ fn repair_mpf(reader: &mut dyn ReadSeek, length: u64, mpf: &mut Mpf) -> Result<(
                     .context("MPF image precedes its table")?,
             )?
         };
+        let new_entry = offset + kept * 16;
 
-        write_u32(&mut mpf.bytes, entry + 8, new_offset, little);
+        mpf.bytes.copy_within(entry..entry + 16, new_entry);
+        write_u32(
+            &mut mpf.bytes,
+            new_entry + 4,
+            u32::try_from(new_end - new_start)?,
+            little,
+        );
+        write_u32(&mut mpf.bytes, new_entry + 8, new_offset, little);
+        kept += 1;
+    }
+
+    if kept < 2 {
+        // It leads to nothing but the picture itself.
+        mpf.bytes.clear();
+    } else if kept < count {
+        shorten_mpf(&mut mpf.bytes, kept)?;
     }
 
     Ok(())
 }
 
-fn mpf_directory(bytes: &[u8]) -> Result<(usize, usize, bool)> {
-    let tiff = 8_usize;
+/// Leave only the first entries of an MPF table.
+fn shorten_mpf(bytes: &mut [u8], images: usize) -> Result<()> {
+    let (offset, count, little) = mpf_entries(bytes)?;
+    let (ifd, tags, _) = mpf_directory(bytes)?;
 
-    anyhow::ensure!(bytes.len() >= tiff + 8, "MPF TIFF header is truncated");
-    let little = match &bytes[tiff..tiff + 4] {
+    bytes[offset + images * 16..offset + count * 16].fill(0);
+
+    for entry in 0..images {
+        // Here an entry names others by their number, which can be another one now.
+        bytes[offset + entry * 16 + 12..][..4].fill(0);
+    }
+
+    for tag in (0..tags).map(|index| ifd + 2 + index * 12) {
+        match read_u16(bytes, tag, little)? {
+            0xb001 => {
+                anyhow::ensure!(
+                    read_u16(bytes, tag + 2, little)? == 4,
+                    "MPF image count has an invalid type"
+                );
+                write_u32(bytes, tag + 8, u32::try_from(images)?, little);
+            }
+
+            0xb002 => write_u32(bytes, tag + 4, u32::try_from(images * 16)?, little),
+
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+/// Whether an MPF segment has the table of all images.
+///
+/// Only that of the first image has it. The others only tell their number.
+fn has_mpf_index(bytes: &[u8]) -> Result<bool> {
+    let (ifd, count, little) = mpf_directory(bytes)?;
+
+    (0..count).try_fold(false, |found, index| {
+        let tag = read_u16(bytes, ifd + 2 + index * 12, little)?;
+
+        Ok(found || matches!(tag, 0xb001 | 0xb002))
+    })
+}
+
+fn mpf_directory(bytes: &[u8]) -> Result<(usize, usize, bool)> {
+    anyhow::ensure!(bytes.len() >= MPF_TIFF + 8, "MPF TIFF header is truncated");
+    let little = match &bytes[MPF_TIFF..MPF_TIFF + 4] {
         b"II*\0" => true,
         b"MM\0*" => false,
         _ => bail!("MPF TIFF header is invalid"),
     };
-    let ifd = tiff + usize::try_from(read_u32(bytes, tiff + 4, little)?)?;
+    let ifd = MPF_TIFF + usize::try_from(read_u32(bytes, MPF_TIFF + 4, little)?)?;
     let count = usize::from(read_u16(bytes, ifd, little)?);
 
     anyhow::ensure!(

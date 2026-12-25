@@ -3,7 +3,7 @@ use reqwest::{Url, multipart};
 
 use super::{Provider, ResponseMetadata};
 use crate::upload::{
-    UploadReceipt, UploadTarget, parse_uploader_url, plain_receipt, validate_response_url,
+    UploadReceipt, UploadTarget, parse_uploader_url, plain_receipt, transfer::Rejected, web_link,
 };
 
 const UPLOAD_URL: &str = "https://litterbox.catbox.moe/resources/internals/api.php";
@@ -28,18 +28,14 @@ impl Provider for Litterbox {
 
     fn parse(
         body: &[u8],
-        target: &UploadTarget,
-        metadata: ResponseMetadata<'_>,
+        _target: &UploadTarget,
+        metadata: ResponseMetadata,
     ) -> Result<UploadReceipt> {
-        let mut receipt =
-            plain_receipt(body, metadata.filename, metadata.size_bytes, String::new())?;
+        let receipt = plain_receipt(body, metadata.filename, metadata.size_bytes)?;
 
-        validate_response_url(&receipt.link, "Litterbox public link")
-            .context("Litterbox did not return an upload link")?;
-        target
-            .litterbox_retention
-            .description()
-            .clone_into(&mut receipt.expires_at);
+        web_link(&receipt.link)
+            // Both services tell their errors in words, with a status that means success.
+            .context(Rejected("Litterbox did not return an upload link"))?;
         Ok(receipt)
     }
 }
@@ -84,25 +80,20 @@ mod tests {
     }
 
     #[test]
-    fn plaintext_receipt_labels_requested_retention_without_an_invented_timestamp() {
-        let target = UploadTarget {
-            litterbox_retention: LitterboxRetention::TwelveHours,
-            ..UploadTarget::default()
-        };
+    fn plaintext_receipt_has_no_invented_timestamp() {
         let receipt = Litterbox::parse(
             b"https://litter.catbox.moe/example.png\n",
-            &target,
+            &UploadTarget::default(),
             ResponseMetadata {
                 filename: "capture.png".to_owned(),
                 size_bytes: 42,
-                delete_header: "",
             },
         )
         .unwrap();
 
         assert_eq!(receipt.link, "https://litter.catbox.moe/example.png");
-        assert_eq!(receipt.expires_at, "12 hours (requested)");
-        assert!(receipt.delete_url.is_empty());
+        assert_eq!(receipt.expires_at, "");
+        assert_eq!(receipt.delete_url, "");
     }
 
     #[test]
@@ -114,7 +105,6 @@ mod tests {
                 ResponseMetadata {
                     filename: "capture.png".to_owned(),
                     size_bytes: 42,
-                    delete_header: "",
                 },
             )
             .is_err()

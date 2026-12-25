@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use reqwest::{Url, header::HeaderMap, multipart};
 use serde::{Deserialize, Serialize};
 
-use super::{UploadReceipt, UploadTarget};
+use super::{UploadReceipt, UploadTarget, address_without_secrets};
 
 mod catbox;
 mod custom;
@@ -14,28 +14,18 @@ mod imgur;
 mod litterbox;
 mod pixeldrain;
 mod sul;
-mod transfer_sh;
 mod uguu;
-mod vgy;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum CredentialRequirement {
-    None,
-    Optional,
-    Required,
-}
-
-pub(super) struct ResponseMetadata<'a> {
+pub(super) struct ResponseMetadata {
     pub filename: String,
     pub size_bytes: u64,
-    pub delete_header: &'a str,
 }
 
 /// Behavior required from an upload provider.
 pub(super) trait Provider {
     const NAME: &'static str;
     const FIELD: &'static str;
-    const CREDENTIAL: CredentialRequirement = CredentialRequirement::None;
+    const NEEDS_CREDENTIAL: bool = false;
     const IMAGES_ONLY: bool = false;
     const SUPPORTS_LIFETIME: bool = false;
 
@@ -52,7 +42,7 @@ pub(super) trait Provider {
     fn parse(
         body: &[u8],
         target: &UploadTarget,
-        metadata: ResponseMetadata<'_>,
+        metadata: ResponseMetadata,
     ) -> Result<UploadReceipt>;
 }
 
@@ -84,23 +74,6 @@ impl UploaderKind {
         Self::Sul,
     ];
 
-    /// Convert the settings selector index into an uploader kind.
-    #[must_use]
-    pub const fn from_index(index: i32) -> Option<Self> {
-        match index {
-            0 => Some(Self::Custom),
-            1 => Some(Self::Uguu),
-            2 => Some(Self::Catbox),
-            3 => Some(Self::Litterbox),
-            4 => Some(Self::Imgur),
-            5 => Some(Self::Pixeldrain),
-            6 => Some(Self::Sul),
-            7 => Some(Self::Vgy),
-            8 => Some(Self::TransferSh),
-            _ => None,
-        }
-    }
-
     /// Return whether the provider is available for new uploads.
     #[must_use]
     pub const fn is_available(self) -> bool {
@@ -112,60 +85,16 @@ impl UploaderKind {
     pub const fn retirement_message(self) -> Option<&'static str> {
         match self {
             Self::Vgy => Some(
-                "vgy.me is no longer offered because its upload API could not be verified. Choose another provider in Settings.",
+                "vgy.me is no longer offered because its upload API could not be verified. Choose \
+                 another host in Settings.",
             ),
 
             Self::TransferSh => Some(
-                "The public transfer.sh service is unavailable. Choose another provider in Settings, or configure your own server.",
+                "The public transfer.sh service is unavailable. Choose another host in Settings, \
+                 or configure your own server.",
             ),
 
             _ => None,
-        }
-    }
-
-    /// Public service limits shown wherever users choose an upload destination.
-    #[must_use]
-    pub const fn limits_description(self) -> &'static str {
-        match self {
-            Self::Custom => "Your server sets size and retention limits.",
-
-            Self::Uguu => "128 MiB per file · 3 hours",
-
-            Self::Catbox => "200 MB; GIF 20 MB · 2 years without access",
-
-            Self::Litterbox => "1 GB per file · 1, 12, 24 or 72 hours",
-
-            Self::Imgur => {
-                "Client ID required · JPEG, PNG, GIF, APNG, TIFF · May compress images; unavailable in the UK"
-            }
-
-            Self::Pixeldrain => "API key required · Free: 10 GB per file, 60 days without access",
-
-            Self::Sul => "Account key required · Limits not publicly documented",
-
-            Self::Vgy => {
-                "No longer offered: upload API could not be verified. Choose another provider."
-            }
-
-            Self::TransferSh => {
-                "Public service unavailable. Choose another provider or your own server."
-            }
-        }
-    }
-
-    /// Convert this uploader into its settings selector index.
-    #[must_use]
-    pub const fn index(self) -> i32 {
-        match self {
-            Self::Custom => 0,
-            Self::Uguu => 1,
-            Self::Catbox => 2,
-            Self::Litterbox => 3,
-            Self::Imgur => 4,
-            Self::Pixeldrain => 5,
-            Self::Sul => 6,
-            Self::Vgy => 7,
-            Self::TransferSh => 8,
         }
     }
 
@@ -178,26 +107,26 @@ impl UploaderKind {
             Self::Litterbox => litterbox::Litterbox::NAME,
             Self::Pixeldrain => pixeldrain::Pixeldrain::NAME,
             Self::Imgur => imgur::Imgur::NAME,
-            Self::Vgy => vgy::Vgy::NAME,
+            Self::Vgy => "vgy.me",
             Self::Uguu => uguu::Uguu::NAME,
-            Self::TransferSh => transfer_sh::TransferSh::NAME,
+            Self::TransferSh => "transfer.sh",
             Self::Sul => sul::Sul::NAME,
         }
-    }
-
-    /// Return whether the provider accepts a credential value.
-    #[must_use]
-    pub const fn accepts_credential(self) -> bool {
-        !matches!(self.credential_requirement(), CredentialRequirement::None)
     }
 
     /// Return whether the provider requires a credential value.
     #[must_use]
     pub const fn requires_credential(self) -> bool {
-        matches!(
-            self.credential_requirement(),
-            CredentialRequirement::Required
-        )
+        match self {
+            Self::Custom => custom::Custom::NEEDS_CREDENTIAL,
+            Self::Catbox => catbox::Catbox::NEEDS_CREDENTIAL,
+            Self::Litterbox => litterbox::Litterbox::NEEDS_CREDENTIAL,
+            Self::Pixeldrain => pixeldrain::Pixeldrain::NEEDS_CREDENTIAL,
+            Self::Imgur => imgur::Imgur::NEEDS_CREDENTIAL,
+            Self::Uguu => uguu::Uguu::NEEDS_CREDENTIAL,
+            Self::Vgy | Self::TransferSh => false,
+            Self::Sul => sul::Sul::NEEDS_CREDENTIAL,
+        }
     }
 
     /// Return whether the provider implements `ShareR`'s lifetime query.
@@ -209,9 +138,8 @@ impl UploaderKind {
             Self::Litterbox => litterbox::Litterbox::SUPPORTS_LIFETIME,
             Self::Pixeldrain => pixeldrain::Pixeldrain::SUPPORTS_LIFETIME,
             Self::Imgur => imgur::Imgur::SUPPORTS_LIFETIME,
-            Self::Vgy => vgy::Vgy::SUPPORTS_LIFETIME,
             Self::Uguu => uguu::Uguu::SUPPORTS_LIFETIME,
-            Self::TransferSh => transfer_sh::TransferSh::SUPPORTS_LIFETIME,
+            Self::Vgy | Self::TransferSh => false,
             Self::Sul => sul::Sul::SUPPORTS_LIFETIME,
         }
     }
@@ -223,9 +151,8 @@ impl UploaderKind {
             Self::Litterbox => litterbox::Litterbox::IMAGES_ONLY,
             Self::Pixeldrain => pixeldrain::Pixeldrain::IMAGES_ONLY,
             Self::Imgur => imgur::Imgur::IMAGES_ONLY,
-            Self::Vgy => vgy::Vgy::IMAGES_ONLY,
             Self::Uguu => uguu::Uguu::IMAGES_ONLY,
-            Self::TransferSh => transfer_sh::TransferSh::IMAGES_ONLY,
+            Self::Vgy | Self::TransferSh => false,
             Self::Sul => sul::Sul::IMAGES_ONLY,
         }
     }
@@ -248,7 +175,8 @@ impl UploaderKind {
                         | "image/apng"
                         | "image/tiff"
                 ),
-                "Imgur accepts JPEG, PNG, GIF, APNG and TIFF images; choose another provider for this file format"
+                "Imgur accepts JPEG, PNG, GIF, APNG, and TIFF images; choose another host for \
+                 this file format"
             );
         }
 
@@ -271,9 +199,8 @@ impl UploaderKind {
             Self::Litterbox => litterbox::Litterbox::endpoint(target, lifetime_seconds),
             Self::Pixeldrain => pixeldrain::Pixeldrain::endpoint(target, lifetime_seconds),
             Self::Imgur => imgur::Imgur::endpoint(target, lifetime_seconds),
-            Self::Vgy => vgy::Vgy::endpoint(target, lifetime_seconds),
             Self::Uguu => uguu::Uguu::endpoint(target, lifetime_seconds),
-            Self::TransferSh => transfer_sh::TransferSh::endpoint(target, lifetime_seconds),
+            Self::Vgy | Self::TransferSh => bail!("{} takes no more uploads", self.name()),
             Self::Sul => sul::Sul::endpoint(target, lifetime_seconds),
         }
     }
@@ -285,9 +212,8 @@ impl UploaderKind {
             Self::Litterbox => litterbox::Litterbox::headers(target),
             Self::Pixeldrain => pixeldrain::Pixeldrain::headers(target),
             Self::Imgur => imgur::Imgur::headers(target),
-            Self::Vgy => vgy::Vgy::headers(target),
             Self::Uguu => uguu::Uguu::headers(target),
-            Self::TransferSh => transfer_sh::TransferSh::headers(target),
+            Self::Vgy | Self::TransferSh => Ok(HeaderMap::new()),
             Self::Sul => sul::Sul::headers(target),
         }
     }
@@ -299,9 +225,8 @@ impl UploaderKind {
             Self::Litterbox => litterbox::Litterbox::form(part, target),
             Self::Pixeldrain => pixeldrain::Pixeldrain::form(part, target),
             Self::Imgur => imgur::Imgur::form(part, target),
-            Self::Vgy => vgy::Vgy::form(part, target),
             Self::Uguu => uguu::Uguu::form(part, target),
-            Self::TransferSh => transfer_sh::TransferSh::form(part, target),
+            Self::Vgy | Self::TransferSh => multipart::Form::new().part("file", part),
             Self::Sul => sul::Sul::form(part, target),
         }
     }
@@ -310,7 +235,7 @@ impl UploaderKind {
         self,
         body: &[u8],
         target: &UploadTarget,
-        metadata: ResponseMetadata<'_>,
+        metadata: ResponseMetadata,
     ) -> Result<UploadReceipt> {
         match self {
             Self::Custom => custom::Custom::parse(body, target, metadata),
@@ -318,24 +243,9 @@ impl UploaderKind {
             Self::Litterbox => litterbox::Litterbox::parse(body, target, metadata),
             Self::Pixeldrain => pixeldrain::Pixeldrain::parse(body, target, metadata),
             Self::Imgur => imgur::Imgur::parse(body, target, metadata),
-            Self::Vgy => vgy::Vgy::parse(body, target, metadata),
             Self::Uguu => uguu::Uguu::parse(body, target, metadata),
-            Self::TransferSh => transfer_sh::TransferSh::parse(body, target, metadata),
+            Self::Vgy | Self::TransferSh => bail!("{} takes no more uploads", self.name()),
             Self::Sul => sul::Sul::parse(body, target, metadata),
-        }
-    }
-
-    const fn credential_requirement(self) -> CredentialRequirement {
-        match self {
-            Self::Custom => custom::Custom::CREDENTIAL,
-            Self::Catbox => catbox::Catbox::CREDENTIAL,
-            Self::Litterbox => litterbox::Litterbox::CREDENTIAL,
-            Self::Pixeldrain => pixeldrain::Pixeldrain::CREDENTIAL,
-            Self::Imgur => imgur::Imgur::CREDENTIAL,
-            Self::Vgy => vgy::Vgy::CREDENTIAL,
-            Self::Uguu => uguu::Uguu::CREDENTIAL,
-            Self::TransferSh => transfer_sh::TransferSh::CREDENTIAL,
-            Self::Sul => sul::Sul::CREDENTIAL,
         }
     }
 }
@@ -356,7 +266,8 @@ impl FromStr for UploaderKind {
             "uguu" => Ok(Self::Uguu),
             "transfer" | "transfer.sh" | "transfer-sh" => Ok(Self::TransferSh),
             "s-ul" | "sul" | "s-ul.eu" => Ok(Self::Sul),
-            _ => bail!("unknown uploader '{value}'"),
+            // It can be an address that lacks its beginning.
+            _ => bail!("unknown uploader '{}'", address_without_secrets(value)),
         }
     }
 }
@@ -388,24 +299,17 @@ mod tests {
     }
 
     #[test]
-    fn active_catalog_indices_are_contiguous_and_legacy_ids_stay_distinct() {
-        for (index, kind) in UploaderKind::AVAILABLE.into_iter().enumerate() {
-            let index = i32::try_from(index).unwrap();
-
-            assert_eq!(kind.index(), index);
-            assert_eq!(UploaderKind::from_index(index), Some(kind));
-            assert!(kind.is_available());
-            assert!(!kind.limits_description().is_empty());
-        }
+    fn retired_hosts_are_not_offered_for_new_uploads() {
+        assert!(
+            UploaderKind::AVAILABLE
+                .into_iter()
+                .all(UploaderKind::is_available)
+        );
 
         for kind in [UploaderKind::Vgy, UploaderKind::TransferSh] {
             assert!(!kind.is_available());
             assert!(!UploaderKind::AVAILABLE.contains(&kind));
-            assert_eq!(UploaderKind::from_index(kind.index()), Some(kind));
         }
-
-        assert_eq!(UploaderKind::from_index(-1), None);
-        assert_eq!(UploaderKind::from_index(9), None);
     }
 
     #[test]

@@ -1,12 +1,12 @@
 //! Non-blocking GitHub release checks derived from package repository metadata.
 
-use std::{io::Read as _, sync::mpsc, time::Duration};
+use std::{io::Read as _, time::Duration};
 
 use anyhow::{Context as _, Result};
 use reqwest::{StatusCode, blocking::Client, header};
 use semver::Version;
 use serde::Deserialize;
-use sharer::upload::ensure_tls_provider;
+use sharer::{proxy::TorProxy, upload::ensure_tls_provider};
 use url::Url;
 
 const MAX_RELEASE_RESPONSE_BYTES: usize = 64 * 1024;
@@ -15,6 +15,8 @@ const MAX_RELEASE_RESPONSE_BYTES: usize = 64 * 1024;
 pub(super) enum UpdateCheck {
     Available(UpdateInfo),
     Current,
+    /// A proxy is required, and none responds. Nobody was asked.
+    NoProxy,
     Failed(String),
 }
 
@@ -29,38 +31,37 @@ struct LatestRelease {
     tag_name: String,
 }
 
+/// Ask for the latest release in the background and hand the answer to `report`.
 pub(super) fn spawn_check(
-    proxy_url: Option<String>,
     require_proxy: bool,
-) -> Result<mpsc::Receiver<UpdateCheck>> {
-    let (sender, receiver) = mpsc::channel();
-
-    if require_proxy && proxy_url.is_none() {
-        let _ = sender.send(UpdateCheck::Failed(
-            "Skipped because a proxy is required but unavailable".to_owned(),
-        ));
-
-        return Ok(receiver);
-    }
-
+    report: impl FnOnce(UpdateCheck) + Send + 'static,
+) -> Result<()> {
     std::thread::Builder::new()
         .name("sharer-update-check".to_owned())
         .spawn(move || {
-            let result = check(proxy_url.as_deref());
-            let event = match result {
-                Ok(Some(info)) => UpdateCheck::Available(info),
-                Ok(None) => UpdateCheck::Current,
-                Err(error) => UpdateCheck::Failed(format!("{error:#}")),
-            };
+            // Looking for a local proxy can take a moment as well.
+            let proxy = TorProxy::detect();
 
-            let _ = sender.send(event);
+            report(check(proxy.as_ref().map(TorProxy::url), require_proxy));
         })
         .context("failed to start update checker")?;
 
-    Ok(receiver)
+    Ok(())
 }
 
-fn check(proxy_url: Option<&str>) -> Result<Option<UpdateInfo>> {
+fn check(proxy_url: Option<&str>, require_proxy: bool) -> UpdateCheck {
+    if require_proxy && proxy_url.is_none() {
+        return UpdateCheck::NoProxy;
+    }
+
+    match newer_release(proxy_url) {
+        Ok(Some(info)) => UpdateCheck::Available(info),
+        Ok(None) => UpdateCheck::Current,
+        Err(error) => UpdateCheck::Failed(format!("{error:#}")),
+    }
+}
+
+fn newer_release(proxy_url: Option<&str>) -> Result<Option<UpdateInfo>> {
     let (endpoint, release_url) = release_urls(env!("CARGO_PKG_REPOSITORY"))?;
 
     ensure_tls_provider();
@@ -161,19 +162,13 @@ fn release_update(body: &[u8], current: &Version, release_url: &Url) -> Result<O
 
 #[cfg(test)]
 mod tests {
-    use super::{release_update, release_urls};
     use semver::Version;
 
-    use super::{UpdateCheck, spawn_check};
+    use super::{UpdateCheck, check, release_update, release_urls};
 
     #[test]
     fn required_proxy_without_an_endpoint_skips_the_network_check() {
-        let receiver = spawn_check(None, true).unwrap();
-        let event = receiver.try_recv().unwrap();
-
-        assert!(
-            matches!(event, UpdateCheck::Failed(message) if message.contains("a proxy is required"))
-        );
+        assert!(matches!(check(None, true), UpdateCheck::NoProxy));
     }
 
     #[test]

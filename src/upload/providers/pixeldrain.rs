@@ -6,8 +6,8 @@ use reqwest::{
 };
 use serde::Deserialize;
 
-use super::{CredentialRequirement, Provider, ResponseMetadata};
-use crate::upload::{UploadReceipt, UploadTarget, parse_uploader_url};
+use super::{Provider, ResponseMetadata};
+use crate::upload::{UploadReceipt, UploadTarget, parse_uploader_url, transfer::Rejected};
 
 const UPLOAD_URL: &str = "https://pixeldrain.com/api/file";
 const SHARE_URL: &str = "https://pixeldrain.com/u/";
@@ -18,7 +18,7 @@ pub(super) struct Pixeldrain;
 impl Provider for Pixeldrain {
     const NAME: &'static str = "Pixeldrain";
     const FIELD: &'static str = "file";
-    const CREDENTIAL: CredentialRequirement = CredentialRequirement::Required;
+    const NEEDS_CREDENTIAL: bool = true;
 
     fn endpoint(_target: &UploadTarget, _lifetime_seconds: u32) -> Result<Url> {
         parse_uploader_url(UPLOAD_URL)
@@ -40,12 +40,12 @@ impl Provider for Pixeldrain {
     fn parse(
         body: &[u8],
         _target: &UploadTarget,
-        metadata: ResponseMetadata<'_>,
+        metadata: ResponseMetadata,
     ) -> Result<UploadReceipt> {
         let response: PixeldrainResponse =
             serde_json::from_slice(body).context("Pixeldrain returned invalid JSON")?;
 
-        anyhow::ensure!(response.success, "Pixeldrain rejected the upload");
+        anyhow::ensure!(response.success, Rejected("Pixeldrain rejected the upload"));
         anyhow::ensure!(
             !response.id.is_empty() && response.id.bytes().all(|byte| byte.is_ascii_alphanumeric()),
             "Pixeldrain returned an invalid file ID"
@@ -99,7 +99,7 @@ mod tests {
         let receipt = parse(br#"{"success":true,"id":"AbCd1234"}"#).unwrap();
 
         assert_eq!(receipt.link, "https://pixeldrain.com/u/AbCd1234");
-        assert!(receipt.delete_url.is_empty());
+        assert_eq!(receipt.delete_url, "");
     }
 
     #[test]
@@ -121,7 +121,6 @@ mod tests {
             ResponseMetadata {
                 filename: "capture.png".to_owned(),
                 size_bytes: 42,
-                delete_header: "",
             },
         )
     }

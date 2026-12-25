@@ -20,13 +20,9 @@ impl Provider for Uguu {
     fn parse(
         body: &[u8],
         _target: &UploadTarget,
-        metadata: ResponseMetadata<'_>,
+        metadata: ResponseMetadata,
     ) -> Result<UploadReceipt> {
-        let mut receipt =
-            plain_receipt(body, metadata.filename, metadata.size_bytes, String::new())?;
-
-        "3 hours (host policy)".clone_into(&mut receipt.expires_at);
-        Ok(receipt)
+        plain_receipt(body, metadata.filename, metadata.size_bytes)
     }
 }
 
@@ -35,20 +31,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn receipt_distinguishes_host_policy_from_a_confirmed_expiry() {
+    fn receipt_has_the_link_and_no_invented_end() {
         let receipt = Uguu::parse(
             b"https://files.example.test/capture.png",
             &UploadTarget::default(),
             ResponseMetadata {
                 filename: "capture.png".to_owned(),
                 size_bytes: 42,
-                delete_header: "",
             },
         )
         .unwrap();
 
-        assert_eq!(receipt.expires_at, "3 hours (host policy)");
-        assert!(receipt.delete_url.is_empty());
+        assert_eq!(receipt.link, "https://files.example.test/capture.png");
+        assert_eq!(receipt.expires_at, "");
+        assert_eq!(receipt.delete_url, "");
     }
 
     #[test]

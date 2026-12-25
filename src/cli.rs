@@ -20,9 +20,25 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub background: bool,
 
-    /// Desktop renderer: automatic, GPU accelerated, or software fallback.
+    /// Which graphics driver draws the desktop app.
     #[arg(long, value_enum, default_value_t)]
     pub renderer: RendererPreference,
+
+    /// Do in the desktop app what one of its shortcuts does.
+    ///
+    /// Give this command to a key in the settings of your desktop if `ShareR` cannot hear it.
+    /// The settings of the app decide how it uploads, so options for one upload are refused.
+    #[cfg(feature = "desktop")]
+    #[arg(
+        long,
+        value_enum,
+        value_name = "ACTION",
+        conflicts_with_all = [
+            "file", "clipboard", "screenshot", "history", "init", "uploader", "uploader_url",
+            "credential", "header", "json", "history_limit", "history_offset", "time", "no_copy",
+        ]
+    )]
+    pub start: Option<Task>,
 
     /// File to upload. With no file or action, launch the desktop app.
     #[arg(
@@ -35,7 +51,7 @@ pub struct Cli {
     #[arg(long, conflicts_with_all = ["screenshot", "history", "init"])]
     pub clipboard: bool,
 
-    /// Capture and upload the primary display without opening the GUI.
+    /// Capture and upload the display with the mouse pointer without opening the GUI.
     #[arg(long, conflicts_with_all = ["history", "init"])]
     pub screenshot: bool,
 
@@ -121,7 +137,8 @@ impl Cli {
     #[must_use]
     pub const fn desktop_options(&self) -> DesktopOptions {
         DesktopOptions {
-            show_on_start: !self.background,
+            show_on_start: !self.background && self.start.is_none(),
+            task: self.start,
             renderer: self.renderer,
             require_tor: self.require_tor,
         }
@@ -132,14 +149,33 @@ impl Cli {
 #[cfg(feature = "desktop")]
 pub struct DesktopOptions {
     pub show_on_start: bool,
+    pub task: Option<Task>,
     pub renderer: RendererPreference,
     pub require_tor: bool,
 }
 
+/// What the desktop app can be asked to do, the same as with its shortcuts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[cfg(feature = "desktop")]
+pub enum Task {
+    /// Capture a region.
+    Region,
+    /// Capture the full screen.
+    Screen,
+    /// Record a region, or stop the recording that runs.
+    Recording,
+    /// Upload what is on the clipboard.
+    Clipboard,
+}
+
 impl fmt::Debug for Cli {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Cli")
+        let mut fields = formatter.debug_struct("Cli");
+
+        #[cfg(feature = "desktop")]
+        fields.field("start", &self.start);
+
+        fields
             .field("background", &self.background)
             .field("renderer", &self.renderer)
             .field("file", &self.file)
@@ -163,12 +199,12 @@ impl fmt::Debug for Cli {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub enum RendererPreference {
-    /// Use `ShareR`'s preferred renderer and honor Slint environment overrides.
+    /// Use the best driver that is available.
     #[default]
     Auto,
-    /// Require the platform's preferred GPU renderer.
+    /// Like auto, but report when only a software renderer is available.
     Gpu,
-    /// Use Slint's CPU-only software renderer.
+    /// Draw on the CPU with Mesa's software driver (Linux only).
     Software,
 }
 
@@ -260,6 +296,9 @@ enum CliHistoryLimitError {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "desktop")]
+    use clap::{CommandFactory as _, error::ErrorKind};
+
     use super::*;
 
     #[test]
@@ -369,6 +408,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Nothing would come of an option that never reaches the desktop app.
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn an_action_for_the_desktop_app_refuses_what_it_cannot_take_along() {
+        for refused in [
+            ["--time", "60"].as_slice(),
+            &["--no-copy"],
+            &["--json"],
+            &["--history-limit", "5"],
+        ] {
+            let arguments = ["ShareR", "--start", "clipboard"].iter().chain(refused);
+            let error = Cli::try_parse_from(arguments).unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{refused:?}");
+        }
+
+        // The same is true for every option that comes later.
+        let command = Cli::command();
+        let find = |id| {
+            command
+                .get_arguments()
+                .find(|argument| argument.get_id() == id)
+        };
+        let refused = command.get_arg_conflicts_with(find("start").unwrap());
+        let taken = command
+            .get_arguments()
+            .filter(|argument| !refused.contains(argument))
+            .map(|argument| argument.get_id().as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(taken, ["background", "renderer", "start", "require_tor"]);
+    }
+
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn an_action_for_the_desktop_app_opens_no_window() {
+        for (name, task) in [
+            ("region", Task::Region),
+            ("screen", Task::Screen),
+            ("recording", Task::Recording),
+            ("clipboard", Task::Clipboard),
+        ] {
+            let cli = Cli::try_parse_from(["ShareR", "--start", name]).unwrap();
+            let desktop = cli.desktop_options();
+
+            assert!(!cli.is_headless());
+            assert_eq!(desktop.task, Some(task));
+            assert!(!desktop.show_on_start);
+        }
+
+        for headless in [["--screenshot"], ["capture.png"], ["--history"]] {
+            let arguments = ["ShareR", "--start", "region"].into_iter().chain(headless);
+
+            assert!(Cli::try_parse_from(arguments).is_err(), "{headless:?}");
+        }
+    }
+
+    /// The file is installed by hand, and nothing else would notice a wrong command in it.
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn the_menu_of_a_linux_desktop_offers_every_action() {
+        const ENTRY: &str = include_str!("../assets/linux/sharer.desktop");
+
+        let tasks = ENTRY
+            .lines()
+            .filter_map(|line| line.strip_prefix("Exec="))
+            .map(|command| {
+                Cli::try_parse_from(command.split(' '))
+                    .unwrap()
+                    .desktop_options()
+                    .task
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            tasks,
+            [
+                None,
+                Some(Task::Region),
+                Some(Task::Screen),
+                Some(Task::Recording),
+                Some(Task::Clipboard),
+            ]
+        );
     }
 
     #[test]

@@ -32,7 +32,7 @@ impl Provider for Custom {
     fn parse(
         body: &[u8],
         _target: &UploadTarget,
-        _metadata: ResponseMetadata<'_>,
+        _metadata: ResponseMetadata,
     ) -> Result<UploadReceipt> {
         Ok(serde_json::from_slice::<UploadEnvelope>(body)
             .context("uploader returned invalid JSON")?

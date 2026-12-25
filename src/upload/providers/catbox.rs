@@ -3,7 +3,7 @@ use reqwest::{Url, multipart};
 
 use super::{Provider, ResponseMetadata};
 use crate::upload::{
-    UploadReceipt, UploadTarget, parse_uploader_url, plain_receipt, validate_response_url,
+    UploadReceipt, UploadTarget, parse_uploader_url, plain_receipt, transfer::Rejected, web_link,
 };
 
 const UPLOAD_URL: &str = "https://catbox.moe/user/api.php";
@@ -28,14 +28,13 @@ impl Provider for Catbox {
     fn parse(
         body: &[u8],
         _target: &UploadTarget,
-        metadata: ResponseMetadata<'_>,
+        metadata: ResponseMetadata,
     ) -> Result<UploadReceipt> {
-        let mut receipt =
-            plain_receipt(body, metadata.filename, metadata.size_bytes, String::new())?;
+        let receipt = plain_receipt(body, metadata.filename, metadata.size_bytes)?;
 
-        validate_response_url(&receipt.link, "Catbox public link")
-            .context("Catbox did not return an upload link")?;
-        "2 years without access".clone_into(&mut receipt.expires_at);
+        web_link(&receipt.link)
+            // Both services tell their errors in words, with a status that means success.
+            .context(Rejected("Catbox did not return an upload link"))?;
         Ok(receipt)
     }
 }
@@ -69,15 +68,13 @@ mod tests {
                 ResponseMetadata {
                     filename: "capture.png".to_owned(),
                     size_bytes: 42,
-                    delete_header: "",
                 },
             )
         };
         let receipt = parse(b"https://files.catbox.moe/example.png\n").unwrap();
 
         assert_eq!(receipt.link, "https://files.catbox.moe/example.png");
-        assert_eq!(receipt.expires_at, "2 years without access");
-        assert!(receipt.delete_url.is_empty());
+        assert_eq!(receipt.delete_url, "");
         assert!(parse(b"File is too large").is_err());
         assert!(parse(b"javascript:alert(1)").is_err());
     }

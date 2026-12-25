@@ -2,10 +2,10 @@
 
 use std::{
     fmt,
-    io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write as _},
+    io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail};
@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use cap_std::fs::OpenOptionsExt as _;
 use cap_std::{
     ambient_authority,
-    fs::{Dir, OpenOptions},
+    fs::{Dir, File, OpenOptions},
 };
 use futures_util::{StreamExt as _, future};
 use reqwest::{
@@ -26,95 +26,45 @@ use serde::Deserialize;
 use crate::validate_lifetime;
 
 mod metadata;
+mod problem;
 mod providers;
 mod retention;
+mod secrets;
+mod stays;
+mod transfer;
 
-use metadata::{sniff, sniff_reader, strip_in_place, strip_to_file};
+use metadata::{MetadataFormat, read_header, sniff, strip_in_place, strip_to_file, tells_nothing};
+use problem::Details;
+use secrets::{deletions_in, is_same_link, keys_in, without_all};
+use transfer::{Rejected, Transfer, Unanswered, UploadCancelled, interrupted};
 
+pub use metadata::RECORDING_COVER_ID;
+pub use problem::{Explanation, is_key_refused, is_upload_timeout};
 pub use providers::UploaderKind;
-pub use retention::LitterboxRetention;
+pub use retention::{LitterboxRetention, Retention};
+pub use secrets::address_without_secrets;
+pub use stays::MetadataStays;
+pub use transfer::{UploadCancellation, is_upload_cancelled, is_upload_unanswered};
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
-const TOTAL_TIMEOUT: Duration = Duration::from_mins(15);
-const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long nothing may be sent or received.
+///
+/// What the system still has in its buffers counts as silence, and a slow line needs time for it.
+const SILENCE_TIMEOUT: Duration = Duration::from_mins(1);
 
 #[derive(Clone, Copy, Debug)]
 struct UploadTimeouts {
     connect: Duration,
-    read: Duration,
-    total: Duration,
+    /// How long nothing may be sent or received.
+    silence: Duration,
 }
 
 const DEFAULT_UPLOAD_TIMEOUTS: UploadTimeouts = UploadTimeouts {
     connect: CONNECT_TIMEOUT,
-    read: READ_TIMEOUT,
-    total: TOTAL_TIMEOUT,
+    silence: SILENCE_TIMEOUT,
 };
-
-/// Cooperative cancellation handle for an in-flight upload.
-#[derive(Debug, Default)]
-pub struct UploadCancellation {
-    cancelled: AtomicBool,
-}
-
-impl UploadCancellation {
-    /// Create an idle cancellation handle.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            cancelled: AtomicBool::new(false),
-        }
-    }
-
-    /// Request cancellation of the current upload.
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-    }
-
-    /// Prepare the handle for a new upload.
-    pub fn reset(&self) {
-        self.cancelled.store(false, Ordering::Release);
-    }
-
-    /// Return whether cancellation has been requested.
-    #[must_use]
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("upload cancelled")]
-struct UploadCancelled;
-
-/// Return whether an upload error was caused by explicit cancellation.
-#[must_use]
-pub fn is_upload_cancelled(error: &(dyn std::error::Error + 'static)) -> bool {
-    error_chain(error).any(is_cancelled_cause)
-}
-
-fn is_cancelled_cause(cause: &(dyn std::error::Error + 'static)) -> bool {
-    cause.is::<UploadCancelled>()
-}
-
-/// Return whether an upload error was caused by a request or response timeout.
-#[must_use]
-pub fn is_upload_timeout(error: &(dyn std::error::Error + 'static)) -> bool {
-    error_chain(error).any(|cause| {
-        cause
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(reqwest::Error::is_timeout)
-    })
-}
-
-fn error_chain<'a>(
-    error: &'a (dyn std::error::Error + 'static),
-) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
-    std::iter::successors(Some(error), |cause| cause.source())
-}
 
 /// Owned provider configuration passed to the upload worker.
 #[derive(Clone, Default, Eq, PartialEq)]
@@ -130,6 +80,19 @@ pub struct UploadTarget {
 }
 
 impl UploadTarget {
+    /// Whether both lead to the same host. Another key or another lifetime changes nothing there.
+    ///
+    /// The settings store an address as it was typed, and `ShareR --init` as the parser spells it.
+    #[must_use]
+    pub fn is_same_host(&self, other: &Self) -> bool {
+        let [own, others] = [self, other].map(|target| {
+            canonical_uploader_endpoint(&target.custom_url)
+                .unwrap_or_else(|_| target.custom_url.clone())
+        });
+
+        self.kind == other.kind && (self.kind != UploaderKind::Custom || own == others)
+    }
+
     /// Change the custom endpoint, dropping a header authorized for another endpoint.
     ///
     /// # Errors
@@ -231,14 +194,57 @@ pub struct UploadPayload {
 
 enum PayloadBody {
     Bytes(Vec<u8>),
-    File {
-        file: cap_std::fs::File,
-        length: u64,
-    },
-    Reader {
-        reader: Box<dyn ReadSeek>,
-        length: u64,
-    },
+    File { file: File, length: u64 },
+    Reader { reader: SharedReader, length: u64 },
+}
+
+/// A reader that a second attempt can read again, once the first one is over.
+#[derive(Clone)]
+struct SharedReader(Arc<Mutex<Source<dyn ReadSeek>>>);
+
+struct Source<R>
+where
+    R: ?Sized,
+{
+    /// Where a recording is until a folder of captures has it. Another start finds it there.
+    recording: Option<Place>,
+    reader: R,
+}
+
+/// A folder, and the name of a file in it.
+struct Place(Dir, PathBuf);
+
+impl SharedReader {
+    fn new<R>(reader: R) -> Self
+    where
+        R: ReadSeek + 'static,
+    {
+        Self::with_recording(reader, None)
+    }
+
+    fn with_recording<R>(reader: R, recording: Option<Place>) -> Self
+    where
+        R: ReadSeek + 'static,
+    {
+        Self(Arc::new(Mutex::new(Source { recording, reader })))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Source<dyn ReadSeek + 'static>> {
+        // A read that has panicked leaves nothing but a position behind.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Read for SharedReader {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.lock().reader.read(buffer)
+    }
+}
+
+impl Seek for SharedReader {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        self.lock().reader.seek(position)
+    }
 }
 
 trait ReadSeek: Read + Seek + Send {}
@@ -266,6 +272,27 @@ impl fmt::Debug for PayloadBody {
     }
 }
 
+/// The folder of a file, and the name that it has there.
+///
+/// Nothing that is opened by this name lies outside of the folder.
+fn locate(path: &Path) -> Result<Place> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().context("it has no name")?;
+    let folder = Dir::open_ambient_dir(parent, ambient_authority())?;
+
+    Ok(Place(folder, name.into()))
+}
+
+/// Open a file for reading. `path` leads to it without a link.
+fn open(path: &Path) -> Result<File> {
+    let Place(folder, name) = locate(path)?;
+
+    Ok(folder.open(name)?)
+}
+
 impl UploadPayload {
     /// Create an in-memory payload for generated or clipboard content.
     #[must_use]
@@ -285,12 +312,42 @@ impl UploadPayload {
     {
         Self {
             body: PayloadBody::Reader {
-                reader: Box::new(reader),
+                reader: SharedReader::new(reader),
                 length,
             },
             filename,
             mime,
         }
+    }
+
+    /// Take up a finished recording that no folder has yet.
+    ///
+    /// Its file at `path` stays there until the payload is saved or discarded, also if `ShareR`
+    /// ends before that.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be read.
+    pub fn from_recording(path: &Path, filename: String) -> Result<Self> {
+        let place = locate(path)?;
+        let Self { body, mime, .. } = Self::from_path(path)?;
+        let PayloadBody::File { file, length } = body else {
+            unreachable!("from_path always creates a file-backed payload");
+        };
+
+        Ok(Self {
+            body: PayloadBody::Reader {
+                reader: SharedReader::with_recording(file, Some(place)),
+                length,
+            },
+            filename,
+            mime,
+        })
+    }
+
+    /// Give the content up. Nobody needs the file of a recording any more.
+    pub fn discard(self) {
+        self.discard_recording();
     }
 
     /// Return the number of bytes in the payload body.
@@ -302,10 +359,81 @@ impl UploadPayload {
         }
     }
 
+    /// When the opened file was changed last.
+    ///
+    /// Generated content has no such time, and not every drive knows it.
+    #[must_use]
+    pub fn modified(&self) -> Option<SystemTime> {
+        match &self.body {
+            PayloadBody::File { file, .. } => {
+                let modified = file.metadata().ok()?.modified().ok()?;
+
+                Some(modified.into_std())
+            }
+
+            PayloadBody::Bytes(_) | PayloadBody::Reader { .. } => None,
+        }
+    }
+
     /// Return whether the payload body is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// The content of a PNG or JPEG image that is in memory.
+    #[must_use]
+    pub fn image(&self) -> Option<&[u8]> {
+        match &self.body {
+            PayloadBody::Bytes(bytes)
+                if matches!(self.mime.as_str(), "image/png" | "image/jpeg") =>
+            {
+                Some(bytes)
+            }
+
+            _ => None,
+        }
+    }
+
+    /// The content of a plain text that is in memory.
+    #[must_use]
+    pub fn text(&self) -> Option<&str> {
+        match &self.body {
+            PayloadBody::Bytes(bytes) if self.mime.starts_with("text/plain") => {
+                std::str::from_utf8(bytes).ok()
+            }
+
+            _ => None,
+        }
+    }
+
+    /// The same generated content once more, without copying it.
+    ///
+    /// It can be read again as soon as nobody reads the first one any more.
+    /// Returns `None` for a file, which is on the disk anyway.
+    #[must_use]
+    pub fn share(&mut self) -> Option<Self> {
+        let length = self.len();
+
+        if let PayloadBody::Bytes(bytes) = &mut self.body {
+            self.body = PayloadBody::Reader {
+                reader: SharedReader::new(Cursor::new(std::mem::take(bytes))),
+                length,
+            };
+        }
+
+        let PayloadBody::Reader { reader, .. } = &self.body else {
+            return None;
+        };
+
+        Some(Self {
+            body: PayloadBody::Reader {
+                reader: reader.clone(),
+                length,
+            },
+            filename: self.filename.clone(),
+            mime: self.mime.clone(),
+        })
     }
 
     /// Open a file for streaming without transcoding it, retaining HDR and other metadata.
@@ -314,38 +442,65 @@ impl UploadPayload {
     ///
     /// Returns an error when the path cannot be read.
     pub fn from_path(path: &Path) -> Result<Self> {
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let filename_os = path
-            .file_name()
-            .context("selected upload path has no filename")?;
-        let directory = Dir::open_ambient_dir(parent, ambient_authority())
-            .with_context(|| format!("failed to open {}", parent.display()))?;
-        let file = directory
-            .open(filename_os)
-            .with_context(|| format!("failed to open {}", path.display()))?;
-        let metadata = file
-            .metadata()
-            .with_context(|| format!("failed to inspect {}", path.display()))?;
+        // This comes before opening it: a pipe would keep everybody waiting, and Windows
+        // opens no folder.
+        let found = path.metadata().map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                anyhow::anyhow!("There is no file at {}", path.display())
+            } else {
+                anyhow::Error::new(error).context(format!("Could not look at {}", path.display()))
+            }
+        })?;
 
-        anyhow::ensure!(metadata.is_file(), "upload path is not a regular file");
+        anyhow::ensure!(
+            !found.is_dir(),
+            "Folders cannot be uploaded. Choose a single file instead."
+        );
+        anyhow::ensure!(
+            found.is_file(),
+            "{} is a device and not a file",
+            path.display()
+        );
+        // A link can lead into another folder. Some drives of Windows tell no real path.
+        let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
 
-        let filename = filename_os.to_string_lossy().into_owned();
-        let mime = mime_guess::from_path(path)
-            .first_or_octet_stream()
-            .essence_str()
-            .to_owned();
+        Self::from_opened(path, open(&target))
+    }
 
-        Ok(Self {
-            body: PayloadBody::File {
-                file,
-                length: metadata.len(),
-            },
-            filename,
-            mime,
-        })
+    /// The same for a file that `ShareR` has saved itself.
+    ///
+    /// Another program can have put a link in its place.
+    /// One that leads out of the folder is refused, because nobody has chosen what is there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be read, or is such a link.
+    pub fn from_capture(path: &Path) -> Result<Self> {
+        let Place(folder, name) =
+            locate(path).with_context(|| format!("Could not look at {}", path.display()))?;
+        let found = folder.metadata(&name).map_err(|error| {
+            let is_link = || {
+                folder
+                    .symlink_metadata(&name)
+                    .is_ok_and(|found| found.is_symlink())
+            };
+
+            if error.kind() == ErrorKind::NotFound {
+                anyhow::anyhow!("There is no file at {}", path.display())
+            } else if is_link() {
+                anyhow::anyhow!("{} is a link that leads out of its folder", path.display())
+            } else {
+                anyhow::Error::new(error).context(format!("Could not look at {}", path.display()))
+            }
+        })?;
+
+        anyhow::ensure!(
+            found.is_file(),
+            "{} is a device and not a file",
+            path.display()
+        );
+
+        Self::from_opened(path, folder.open(name).map_err(Into::into))
     }
 
     /// Load a generated capture from a temporary file into memory.
@@ -372,44 +527,44 @@ impl UploadPayload {
 
     /// Remove identifying EXIF, XMP, IPTC, comments, and PNG text without recompressing pixels.
     ///
-    /// JPEG, PNG, and WebP are detected from their bytes, including renamed images.
-    /// Color profiles and recognized HDR rendering metadata are retained.
-    /// Mixed HDR XMP and cleaning that would invalidate structural references are rejected.
+    /// JPEG, PNG, WebP, and GIF are detected from their bytes, including renamed images.
+    /// Color profiles, the gain map of an HDR picture, and how a photo has to be turned stay.
+    /// What lies behind the picture goes, for example the film of a motion photo.
     /// File and reader payloads stay streamed.
     ///
     /// # Errors
     ///
-    /// Returns an error when a supported image is malformed or cannot be safely cleaned.
+    /// Photos and videos of other formats lead to [`MetadataStays`].
+    /// A video that holds nothing but its pictures does not, like a recording of `ShareR`.
+    /// So do images that are damaged, or that could look different without their metadata.
+    /// Any other error is about reading the file. The payload is the same as before in both cases.
     pub fn remove_exif(&mut self) -> Result<()> {
-        let claimed_image = matches!(
-            self.mime.as_str(),
-            "image/jpeg" | "image/png" | "image/webp"
-        );
-        let format = match &mut self.body {
-            PayloadBody::Bytes(bytes) => sniff(bytes),
-            PayloadBody::File { file, length } => sniff_reader(file, *length)?,
-            PayloadBody::Reader { reader, length } => sniff_reader(reader.as_mut(), *length)?,
-        };
-        let Some(format) = format else {
-            anyhow::ensure!(
-                !claimed_image,
-                "image signature does not match a supported image container"
-            );
+        let header = self.inspect(read_header)?;
+        let Some(format) = sniff(&header) else {
+            if let Some(name) = stays::format(&header) {
+                if name == "MP4" && self.inspect(tells_nothing)? {
+                    return Ok(());
+                }
 
-            return Ok(());
+                return Err(MetadataStays::Format(name).into());
+            }
+
+            return match MetadataFormat::claimed(&self.mime) {
+                Some(claimed) => Err(MetadataStays::File {
+                    format: claimed.name(),
+                    reason: "its content is something else".into(),
+                }
+                .into()),
+
+                None => Ok(()),
+            };
         };
         let stripped_body = match &mut self.body {
-            PayloadBody::Bytes(bytes) => {
-                strip_in_place(bytes, format)?;
-                None
-            }
-
-            PayloadBody::File { file, length } => strip_to_file(file, *length, format)?,
-
-            PayloadBody::Reader { reader, length } => {
-                strip_to_file(reader.as_mut(), *length, format)?
-            }
-        };
+            PayloadBody::Bytes(bytes) => strip_in_place(bytes, format).map(|_| None),
+            PayloadBody::File { file, length } => strip_to_file(file, *length, format),
+            PayloadBody::Reader { reader, length } => strip_to_file(reader, *length, format),
+        }
+        .map_err(|error| stays::explain(format.name(), error))?;
 
         if self.mime != format.mime() {
             format.mime().clone_into(&mut self.mime);
@@ -417,7 +572,7 @@ impl UploadPayload {
 
         if let Some((reader, length)) = stripped_body {
             self.body = PayloadBody::Reader {
-                reader: Box::new(reader),
+                reader: SharedReader::new(reader),
                 length,
             };
         }
@@ -428,76 +583,32 @@ impl UploadPayload {
     /// Save an in-memory generated capture without replacing an existing file.
     ///
     /// A numeric suffix is added when the requested filename already exists.
+    /// Nothing has that name before it is complete, because `ShareR` can end at any time.
+    /// Whatever another program does to that file, this payload stays as it is.
     ///
     /// # Errors
     ///
     /// Returns an error for non-generated payloads, unsafe filenames, or filesystem failures.
     pub fn save_generated_copy(&mut self, directory: &Path) -> Result<PathBuf> {
-        if matches!(self.body, PayloadBody::File { .. }) {
-            bail!("only generated in-memory captures can be stored locally");
-        }
+        self.save_generated(directory, false)
+    }
 
-        let filename = Path::new(&self.filename);
+    /// The same for a capture that nobody uploads any more.
+    ///
+    /// The file of a recording is moved if that is possible. A copy takes time and space.
+    /// This payload then reads the file that every other program can change.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for non-generated payloads, unsafe filenames, or filesystem failures.
+    pub fn move_generated(&mut self, directory: &Path) -> Result<PathBuf> {
+        self.save_generated(directory, true)
+    }
 
-        anyhow::ensure!(
-            filename.file_name() == Some(filename.as_os_str()),
-            "generated capture filename is not a plain filename"
-        );
-
-        Dir::create_ambient_dir_all(directory, ambient_authority())
-            .with_context(|| format!("failed to create {}", directory.display()))?;
-        let output = Dir::open_ambient_dir(directory, ambient_authority())
-            .with_context(|| format!("failed to open {}", directory.display()))?;
-
-        for index in 0..10_000 {
-            let candidate = available_filename(filename, index);
-            let mut options = OpenOptions::new();
-
-            options.write(true).create_new(true);
-
-            #[cfg(unix)]
-            options.mode(0o600);
-
-            let mut file = match output.open_with(&candidate, &options) {
-                Ok(file) => file,
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error).context("failed to create local capture"),
-            };
-
-            let write_result = match &mut self.body {
-                PayloadBody::Bytes(bytes) => file
-                    .write_all(bytes)
-                    .context("failed to write local capture"),
-
-                PayloadBody::Reader { reader, .. } => {
-                    let copy_result = std::io::copy(&mut **reader, &mut file)
-                        .map(|_written| ())
-                        .context("failed to stream local capture");
-                    let rewind_result = reader
-                        .seek(SeekFrom::Start(0))
-                        .map(|_position| ())
-                        .context("failed to rewind local capture");
-
-                    copy_result.and(rewind_result)
-                }
-
-                PayloadBody::File { .. } => Err(anyhow::anyhow!(
-                    "only generated in-memory captures can be stored locally"
-                )),
-            };
-
-            drop(file);
-
-            if let Err(error) = write_result {
-                let _ = output.remove_file(&candidate);
-
-                return Err(error);
-            }
-
-            return Ok(directory.join(candidate));
-        }
-
-        bail!("too many local captures share the same filename")
+    /// Whether this is a recording that another start of `ShareR` finds in its file.
+    #[must_use]
+    pub fn outlives_program(&self) -> bool {
+        matches!(&self.body, PayloadBody::Reader { reader, .. } if reader.lock().recording.is_some())
     }
 
     #[cfg(test)]
@@ -508,7 +619,144 @@ impl UploadPayload {
         }
     }
 
-    fn into_part_with_progress<F>(self, progress: F) -> Result<multipart::Part>
+    /// Give a generated capture a file with its name. Only a recording can be moved.
+    fn save_generated(&mut self, directory: &Path, may_move: bool) -> Result<PathBuf> {
+        if matches!(self.body, PayloadBody::File { .. }) {
+            bail!("only generated in-memory captures can be stored locally");
+        }
+
+        let filename = PathBuf::from(&self.filename);
+
+        anyhow::ensure!(
+            filename.file_name() == Some(filename.as_os_str()),
+            "generated capture filename is not a plain filename"
+        );
+
+        Dir::create_ambient_dir_all(directory, ambient_authority())
+            .with_context(|| format!("failed to create {}", directory.display()))?;
+        let output = Dir::open_ambient_dir(directory, ambient_authority())
+            .with_context(|| format!("failed to open {}", directory.display()))?;
+        let mut part = format!(".{}.part", self.filename);
+
+        if let PayloadBody::Reader { reader, .. } = &self.body {
+            let mut source = reader.lock();
+
+            if let Some(Place(folder, recording)) = &source.recording {
+                // The last session may have ended while it was copied, and left a part behind.
+                // Its own name tells that from a part which another program is just writing.
+                part = format!(".{}.part", recording.display());
+                let _ = output.remove_file(&part);
+
+                // On another drive it has to be copied.
+                if may_move
+                    && let Ok(name) = publish(&output, &filename, |name| {
+                        folder.rename(recording, &output, name)
+                    })
+                {
+                    source.recording = None;
+
+                    return Ok(directory.join(name));
+                }
+            }
+        }
+
+        let (part, file) = create_new(&output, Path::new(&part))?;
+        let saved = self.write_to(file).and_then(|()| {
+            publish(&output, &filename, |name| {
+                output.rename(&part, &output, name)
+            })
+        });
+
+        match saved {
+            Ok(name) => {
+                self.discard_recording();
+
+                Ok(directory.join(name))
+            }
+
+            Err(error) => {
+                let _ = output.remove_file(&part);
+
+                Err(error)
+            }
+        }
+    }
+
+    /// Write everything into a new file, and close it.
+    fn write_to<W>(&mut self, mut file: W) -> Result<()>
+    where
+        W: Write,
+    {
+        match &mut self.body {
+            PayloadBody::Bytes(bytes) => file
+                .write_all(bytes)
+                .context("failed to write local capture"),
+
+            PayloadBody::Reader { reader, .. } => {
+                let copied = reader
+                    .rewind()
+                    .and_then(|()| std::io::copy(reader, &mut file))
+                    .context("failed to stream local capture");
+                let rewound = reader.rewind().context("failed to rewind local capture");
+
+                copied.and(rewound)
+            }
+
+            PayloadBody::File { .. } => Err(anyhow::anyhow!(
+                "only generated in-memory captures can be stored locally"
+            )),
+        }
+    }
+
+    /// Remove the file of a recording, unless a folder of captures has got it.
+    fn discard_recording(&self) {
+        if let PayloadBody::Reader { reader, .. } = &self.body
+            && let Some(Place(folder, name)) = reader.lock().recording.take()
+        {
+            let _ = folder.remove_file(name);
+        }
+    }
+
+    /// A payload with the name of `path`, whose file is open already.
+    fn from_opened(path: &Path, file: Result<File>) -> Result<Self> {
+        let filename = path
+            .file_name()
+            .context("selected upload path has no filename")?
+            .to_string_lossy()
+            .into_owned();
+        let file = file.with_context(|| format!("Could not open {}", path.display()))?;
+        let length = file
+            .metadata()
+            .with_context(|| format!("Could not look at {}", path.display()))?
+            .len();
+        let mime = mime_guess::from_path(path)
+            .first_or_octet_stream()
+            .essence_str()
+            .to_owned();
+
+        Ok(Self {
+            body: PayloadBody::File { file, length },
+            filename,
+            mime,
+        })
+    }
+
+    /// Look into the content, wherever it is.
+    fn inspect<T>(&mut self, look: fn(&mut dyn ReadSeek, u64) -> Result<T>) -> Result<T> {
+        let length = self.len();
+
+        match &mut self.body {
+            PayloadBody::Bytes(bytes) => look(&mut Cursor::new(bytes.as_slice()), length),
+            PayloadBody::File { file, .. } => look(file, length),
+            PayloadBody::Reader { reader, .. } => look(reader, length),
+        }
+    }
+
+    fn into_part_with_progress<F>(
+        self,
+        transfer: Arc<Transfer>,
+        progress: F,
+    ) -> Result<multipart::Part>
     where
         F: Fn(u64, u64) + Send + 'static,
     {
@@ -521,22 +769,39 @@ impl UploadPayload {
 
             PayloadBody::File { file, length } => (PayloadReader::File(file), length),
 
-            PayloadBody::Reader { reader, length } => (PayloadReader::Reader(reader), length),
+            PayloadBody::Reader { mut reader, length } => {
+                reader
+                    .rewind()
+                    .context("failed to rewind the upload payload")?;
+
+                (PayloadReader::Reader(reader), length)
+            }
         };
         let reader = ProgressReader::new(reader, length, progress);
-        let stream = futures_util::stream::unfold(Some(reader), |state| async move {
-            let mut reader = state?;
-            let mut buffer = vec![0_u8; UPLOAD_CHUNK_BYTES];
+        let stream = futures_util::stream::unfold(Some(reader), move |state| {
+            let transfer = Arc::clone(&transfer);
 
-            match reader.read(&mut buffer) {
-                Ok(0) => None,
+            async move {
+                let mut reader = state?;
+                let mut buffer = vec![0_u8; UPLOAD_CHUNK_BYTES];
+                let read = reader.read(&mut buffer);
 
-                Ok(read) => {
-                    buffer.truncate(read);
-                    Some((Ok::<_, std::io::Error>(buffer), Some(reader)))
+                transfer.step();
+
+                if reader.is_at_end() {
+                    transfer.sent();
                 }
 
-                Err(error) => Some((Err(error), None)),
+                match read {
+                    Ok(0) => None,
+
+                    Ok(read) => {
+                        buffer.truncate(read);
+                        Some((Ok::<_, std::io::Error>(buffer), Some(reader)))
+                    }
+
+                    Err(error) => Some((Err(error), None)),
+                }
             }
         });
         let body = reqwest::Body::wrap_stream(stream);
@@ -550,8 +815,8 @@ impl UploadPayload {
 
 enum PayloadReader {
     Bytes(Cursor<Vec<u8>>),
-    File(cap_std::fs::File),
-    Reader(Box<dyn ReadSeek>),
+    File(File),
+    Reader(SharedReader),
 }
 
 impl Read for PayloadReader {
@@ -582,6 +847,10 @@ impl<R, F> ProgressReader<R, F> {
             progress,
         }
     }
+
+    const fn is_at_end(&self) -> bool {
+        self.transferred >= self.total
+    }
 }
 
 impl<R, F> Read for ProgressReader<R, F>
@@ -611,6 +880,50 @@ where
     }
 }
 
+/// Create an empty file under the first name that is free.
+fn create_new(folder: &Dir, filename: &Path) -> Result<(PathBuf, File)> {
+    let mut options = OpenOptions::new();
+
+    options.write(true).create_new(true);
+
+    #[cfg(unix)]
+    options.mode(0o600);
+
+    for index in 0..10_000 {
+        let candidate = available_filename(filename, index);
+
+        match folder.open_with(&candidate, &options) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("failed to create local capture"),
+        }
+    }
+
+    bail!("too many local captures share the same filename")
+}
+
+/// Let `rename` give a complete file the first name that is free.
+///
+/// Some drives cannot rename a file without replacing another one.
+/// An empty file takes the name first, so that this is the only one to be replaced.
+fn publish(
+    folder: &Dir,
+    filename: &Path,
+    rename: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<PathBuf> {
+    let (name, placeholder) = create_new(folder, filename)?;
+
+    drop(placeholder);
+
+    if let Err(error) = rename(&name) {
+        let _ = folder.remove_file(&name);
+
+        return Err(error).context("failed to name the local capture");
+    }
+
+    Ok(name)
+}
+
 fn available_filename(filename: &Path, index: u32) -> PathBuf {
     if index == 0 {
         return filename.to_owned();
@@ -634,34 +947,11 @@ fn available_filename(filename: &Path, index: u32) -> PathBuf {
 pub struct UploadClient {
     client: Client,
     runtime: tokio::runtime::Runtime,
+    silence: Duration,
     target: UploadTarget,
 }
 
 impl UploadClient {
-    /// Build an uploader for a specific endpoint.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the URL is invalid or the HTTP client cannot be built.
-    pub fn new(
-        endpoint: &str,
-        route: &UploadRoute,
-        custom_header: Option<(&str, &str)>,
-    ) -> Result<Self> {
-        let mut target = UploadTarget {
-            kind: UploaderKind::Custom,
-            custom_url: endpoint.to_owned(),
-            credential: String::new(),
-            ..UploadTarget::default()
-        };
-
-        if let Some((name, value)) = custom_header {
-            target.authorize_custom_header(name, value)?;
-        }
-
-        Self::for_target(&target, route)
-    }
-
     /// Build an uploader for a validated built-in or custom target.
     ///
     /// # Errors
@@ -677,7 +967,7 @@ impl UploadClient {
     ///
     /// Returns an error for invalid lifetimes, HTTP failures, or malformed responses.
     pub fn upload(&self, payload: UploadPayload, lifetime_seconds: u32) -> Result<UploadReceipt> {
-        let cancellation = UploadCancellation::default();
+        let cancellation = UploadCancellation::new();
 
         self.upload_with_progress_and_cancellation(
             payload,
@@ -687,35 +977,12 @@ impl UploadClient {
         )
     }
 
-    /// Upload a payload and report body bytes as the HTTP client consumes them.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for invalid lifetimes, HTTP failures, or malformed responses.
-    pub fn upload_with_progress<F>(
-        &self,
-        payload: UploadPayload,
-        lifetime_seconds: u32,
-        progress: F,
-    ) -> Result<UploadReceipt>
-    where
-        F: Fn(u64, u64) + Send + 'static,
-    {
-        let cancellation = UploadCancellation::default();
-
-        self.upload_with_progress_and_cancellation(
-            payload,
-            lifetime_seconds,
-            &cancellation,
-            progress,
-        )
-    }
-
     /// Upload a payload with progress reporting and cooperative cancellation.
     ///
     /// # Errors
     ///
     /// Returns an error for cancellation, timeouts, invalid input, HTTP failures, or malformed responses.
+    /// [`is_upload_unanswered`] tells whether the host may have the file all the same.
     pub fn upload_with_progress_and_cancellation<F>(
         &self,
         payload: UploadPayload,
@@ -738,7 +1005,8 @@ impl UploadClient {
         let filename = payload.filename.clone();
         let size_bytes = payload.len();
         let url = self.target.kind.endpoint(&self.target, lifetime_seconds)?;
-        let part = payload.into_part_with_progress(progress)?;
+        let transfer = Arc::new(Transfer::default());
+        let part = payload.into_part_with_progress(Arc::clone(&transfer), progress)?;
         let form = self.target.kind.form(part, &self.target);
         let upload = async {
             let response = self
@@ -747,20 +1015,17 @@ impl UploadClient {
                 .multipart(form)
                 .send()
                 .await
-                .context("upload request failed")?;
+                .map_err(interrupted)?;
             let status = response.status();
-            let delete_header = response
-                .headers()
-                .get("x-url-delete")
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_owned();
+
+            transfer.step();
             let mut chunks = response.bytes_stream();
             let mut body = Vec::with_capacity(4_096);
 
             while let Some(chunk) = chunks.next().await {
-                let chunk = chunk.context("failed to read upload response")?;
+                let chunk = chunk.map_err(interrupted)?;
 
+                transfer.step();
                 anyhow::ensure!(
                     body.len().saturating_add(chunk.len()) <= MAX_RESPONSE_BYTES,
                     "uploader response exceeded {MAX_RESPONSE_BYTES} bytes"
@@ -769,52 +1034,72 @@ impl UploadClient {
                 tokio::task::yield_now().await;
             }
 
-            Ok::<_, anyhow::Error>((status, delete_header, body))
+            Ok::<_, anyhow::Error>((status, body))
         };
-        let wait_for_cancellation = async {
-            while !cancellation.is_cancelled() {
-                tokio::time::sleep(CANCELLATION_POLL_INTERVAL).await;
-            }
-        };
-        let (status, delete_header, body) = self.runtime.block_on(async {
+        let given_up = transfer.given_up(cancellation, self.silence);
+        let answer = self.runtime.block_on(async {
             futures_util::pin_mut!(upload);
-            futures_util::pin_mut!(wait_for_cancellation);
+            futures_util::pin_mut!(given_up);
 
-            match future::select(upload, wait_for_cancellation).await {
+            match future::select(upload, given_up).await {
                 future::Either::Left((result, _)) => result,
-                future::Either::Right(((), _)) => Err(UploadCancelled.into()),
+                future::Either::Right((reason, _)) => Err(reason),
             }
-        })?;
+        });
+        let (status, body) = answer.map_err(|error| transfer.explained(error))?;
 
         if !status.is_success() {
-            let body = String::from_utf8_lossy(&body);
-            let body = body.trim();
-            let detail = body
-                .char_indices()
-                .nth(300)
-                .map_or(body, |(boundary, _character)| &body[..boundary]);
-
-            bail!("upload failed with HTTP {status}: {detail}");
+            return Err(self.target.refused(status, &body));
         }
 
-        let mut receipt = self.target.kind.parse(
+        self.receipt(
             &body,
-            &self.target,
             providers::ResponseMetadata {
                 filename,
                 size_bytes,
-                delete_header: &delete_header,
             },
-        )?;
+        )
+        .map_err(|error| transfer.explained(self.without_echo(error, &body)))
+    }
 
-        validate_response_url(&receipt.link, "public link")?;
+    /// Hide what the host has sent back in an answer that could not be read.
+    fn without_echo(&self, error: anyhow::Error, body: &[u8]) -> anyhow::Error {
+        // These are our own words.
+        if error.is::<Rejected>() || error.is::<Unanswered>() {
+            return error;
+        }
+
+        let told = if let Some(deletions) = deletions_in(&String::from_utf8_lossy(body)) {
+            let told = self.target.without_secrets(&format!("{error:#}"));
+
+            without_all(&told, &deletions)
+        } else {
+            // Only the causes of an error quote the answer.
+            error.to_string()
+        };
+
+        Details(told).into()
+    }
+
+    /// Read the links that the host has answered with.
+    fn receipt(&self, body: &[u8], metadata: providers::ResponseMetadata) -> Result<UploadReceipt> {
+        let mut receipt = self.target.kind.parse(body, &self.target, metadata)?;
+
+        receipt.link = response_link(&receipt.link, "public link")?;
 
         if !receipt.delete_url.is_empty() {
-            validate_response_url(&receipt.delete_url, "deletion URL")?;
+            receipt.delete_url = response_link(&receipt.delete_url, "deletion URL")?;
+            // Everybody who gets this link could delete the file.
+            anyhow::ensure!(
+                !is_same_link(&receipt.link, &receipt.delete_url),
+                Unanswered::OnlyDeletionLink
+            );
+            // This text of the host is shown in the history.
+            receipt.expires_at = without_all(&receipt.expires_at, &keys_in(&receipt.delete_url));
         }
 
         if receipt.expires_at.is_empty() {
-            receipt.expires_at = format!("managed by {}", self.target.kind.name());
+            receipt.expires_at = retention::description(&self.target);
         }
 
         Ok(receipt)
@@ -831,8 +1116,6 @@ impl UploadClient {
         ensure_tls_provider();
         let builder = Client::builder()
             .connect_timeout(timeouts.connect)
-            .read_timeout(timeouts.read)
-            .timeout(timeouts.total)
             .redirect(reqwest::redirect::Policy::none())
             .referer(false)
             .default_headers(default_headers)
@@ -853,6 +1136,7 @@ impl UploadClient {
         Ok(Self {
             client,
             runtime,
+            silence: timeouts.silence,
             target: target.clone(),
         })
     }
@@ -862,7 +1146,6 @@ pub(super) fn plain_receipt(
     body: &[u8],
     filename: String,
     size_bytes: u64,
-    delete_url: String,
 ) -> Result<UploadReceipt> {
     let link = std::str::from_utf8(body)
         .context("uploader returned non-UTF-8 text")?
@@ -873,26 +1156,9 @@ pub(super) fn plain_receipt(
         original_name: filename,
         size_bytes,
         link,
-        delete_url,
+        delete_url: String::new(),
         expires_at: String::new(),
     })
-}
-
-#[cfg(test)]
-fn read_response_body(reader: impl Read) -> Result<Vec<u8>> {
-    let limit = u64::try_from(MAX_RESPONSE_BYTES).unwrap_or(u64::MAX);
-    let mut body = Vec::with_capacity(4096);
-
-    reader
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut body)
-        .context("failed to read upload response")?;
-    anyhow::ensure!(
-        body.len() <= MAX_RESPONSE_BYTES,
-        "uploader response exceeded {MAX_RESPONSE_BYTES} bytes"
-    );
-
-    Ok(body)
 }
 
 /// Validate a configured uploader endpoint.
@@ -1001,16 +1267,28 @@ pub fn canonical_uploader_endpoint(endpoint: &str) -> Result<String> {
     Ok(url.into())
 }
 
-fn validate_response_url(value: &str, description: &str) -> Result<()> {
-    let url =
-        Url::parse(value).with_context(|| format!("uploader returned an invalid {description}"))?;
+fn response_link(value: &str, description: &str) -> Result<String> {
+    web_link(value).with_context(|| format!("uploader returned an invalid {description}"))
+}
+
+/// Bring a link into the spelling that is safe to store, copy, and open.
+///
+/// A host decides what stands in its answer.
+/// After a line break in a link, a terminal would run the rest of it.
+/// A control character can hide where the link leads.
+/// The spelling of the parser has neither: it is ASCII without white space.
+///
+/// # Errors
+///
+/// Returns an error unless `value` is an absolute HTTP or HTTPS address.
+pub fn web_link(value: &str) -> Result<String> {
+    let url = Url::parse(value).context("the address is invalid")?;
 
     anyhow::ensure!(
         matches!(url.scheme(), "http" | "https") && url.host().is_some(),
-        "uploader returned a non-HTTP {description}"
+        "it is no HTTP or HTTPS address"
     );
-
-    Ok(())
+    Ok(url.into())
 }
 
 fn endpoint_with_lifetime(endpoint: &Url, lifetime_seconds: u32) -> Url {
@@ -1039,7 +1317,7 @@ fn endpoint_with_lifetime(endpoint: &Url, lifetime_seconds: u32) -> Url {
 }
 
 /// Successful upload response.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadReceipt {
     pub original_name: String,
@@ -1050,6 +1328,19 @@ pub struct UploadReceipt {
     pub delete_url: String,
     #[serde(default)]
     pub expires_at: String,
+}
+
+/// Leaves out the deletion link: anybody who reads it can delete the upload.
+impl std::fmt::Debug for UploadReceipt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("UploadReceipt")
+            .field("original_name", &self.original_name)
+            .field("size_bytes", &self.size_bytes)
+            .field("link", &self.link)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]
