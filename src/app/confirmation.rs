@@ -1,0 +1,140 @@
+//! One-shot questions shown above the page they belong to.
+
+use sharer::{history::HistoryEntry, presentation::safe_text, upload::UploadPayload};
+
+use super::{
+    desktop::{Desktop, Effect},
+    job::JobSource,
+    state::{Confirmation, ConfirmedAction, WindowPresence},
+};
+
+impl Desktop {
+    /// Ask before `confirmation.action` runs.
+    ///
+    /// A second question never replaces the one the user is reading.
+    pub(super) fn ask(&mut self, mut confirmation: Confirmation) {
+        if self.state.confirmation.is_some() || self.state.encoder.is_some() {
+            return;
+        }
+
+        confirmation.target = safe_text(&confirmation.target).into_owned();
+        self.state.confirmation = Some(confirmation);
+    }
+
+    /// Ask whether a photo or a video may go out with everything it tells.
+    ///
+    /// `capture` is what `ShareR` knows about its place, if a capture was there.
+    pub(super) fn ask_about_metadata(
+        &mut self,
+        reason: &str,
+        file: Box<UploadPayload>,
+        capture: Option<Box<HistoryEntry>>,
+    ) {
+        let Some(options) = self.current_upload_options() else {
+            return;
+        };
+
+        self.ask(Confirmation {
+            title: "Upload with metadata?",
+            description: format!(
+                "{reason}. This file may reveal where, when, and with which device it was made."
+            )
+            .into(),
+            target: file.filename.clone(),
+            action_label: "Upload anyway",
+            action: ConfirmedAction::UploadAsItIs {
+                file,
+                capture,
+                options: Box::new(options),
+            },
+        });
+    }
+
+    /// Show the copied text before anybody else can read it.
+    pub(super) fn ask_about_text(&mut self, text: Box<UploadPayload>) {
+        let Some(options) = self.current_upload_options() else {
+            return;
+        };
+
+        self.ask(Confirmation {
+            title: "Upload this text?",
+            description: "Anyone with the link can read it.".into(),
+            target: text.filename.clone(),
+            action_label: "Upload",
+            action: ConfirmedAction::UploadText {
+                text,
+                options: Box::new(options),
+            },
+        });
+
+        // The shortcut works without a window, but the question does not.
+        if self.state.window != WindowPresence::Shown {
+            self.request(Effect::ShowWindow);
+        }
+    }
+
+    /// Answer the open question. Either answer consumes its action.
+    pub(crate) fn answer_confirmation(&mut self, accepted: bool) {
+        let Some(confirmation) = self.state.confirmation.take() else {
+            return;
+        };
+
+        if !accepted {
+            // They have waited for the answer.
+            return self.turn_to_left_behind();
+        }
+
+        match confirmation.action {
+            ConfirmedAction::DiscardDraftAndQuit => self.quit_after_discarding(),
+
+            ConfirmedAction::QuitDuringUpload => self.quit_anyway(),
+
+            ConfirmedAction::StopRecordingAndQuit => self.stop_recording_and_quit(),
+
+            ConfirmedAction::DiscardCapture => self.let_go(),
+
+            ConfirmedAction::DiscardCaptureAndQuit => self.let_go_and_quit(),
+
+            ConfirmedAction::UploadAsItIs {
+                file,
+                capture,
+                options,
+            } => {
+                let is_capture = capture.is_some();
+                let source = JobSource::AsItIs {
+                    payload: *file,
+                    capture,
+                };
+
+                self.upload_agreed(source, &options);
+                self.state.latest.is_source = is_capture && self.state.work.is_uploading();
+            }
+
+            ConfirmedAction::UploadText { text, options } => {
+                let source = JobSource::AsItIs {
+                    payload: *text,
+                    capture: None,
+                };
+
+                self.upload_agreed(source, &options);
+            }
+
+            ConfirmedAction::OpenLatestDeletionPage { name, receipt } => {
+                self.open_latest_deletion_page(&name, &receipt);
+            }
+
+            ConfirmedAction::OpenHistoryDeletionPage(selection) => {
+                self.open_history_deletion_page(&selection);
+            }
+
+            ConfirmedAction::RemoveHistoryEntry(selection) => {
+                self.remove_history_entry(&selection);
+            }
+
+            ConfirmedAction::DeleteLocalFile(selection) => self.delete_local_file(&selection),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

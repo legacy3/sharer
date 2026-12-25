@@ -20,15 +20,32 @@ impl Provider for Uguu {
     fn parse(
         body: &[u8],
         _target: &UploadTarget,
-        metadata: ResponseMetadata<'_>,
+        metadata: ResponseMetadata,
     ) -> Result<UploadReceipt> {
-        plain_receipt(body, metadata.filename, metadata.size_bytes, String::new())
+        plain_receipt(body, metadata.filename, metadata.size_bytes)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receipt_has_the_link_and_no_invented_end() {
+        let receipt = Uguu::parse(
+            b"https://files.example.test/capture.png",
+            &UploadTarget::default(),
+            ResponseMetadata {
+                filename: "capture.png".to_owned(),
+                size_bytes: 42,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(receipt.link, "https://files.example.test/capture.png");
+        assert_eq!(receipt.expires_at, "");
+        assert_eq!(receipt.delete_url, "");
+    }
 
     #[test]
     fn endpoint_uses_the_current_upload_route() {

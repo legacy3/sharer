@@ -95,7 +95,7 @@ pub fn validate_recording_gib(gib: u32) -> Result<u32, RecordingSizeError> {
 
 /// An invalid recording size bound.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("recording size limit must be between 1 and {MAX_RECORDING_GIB} GiB, got {0}")]
+#[error("recording size limit must be between 1 and {MAX_RECORDING_GIB} GB, got {0}")]
 pub struct RecordingSizeError(u32);
 
 /// An invalid requested region recording frame rate.

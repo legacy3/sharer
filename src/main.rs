@@ -11,6 +11,7 @@ mod cli;
 mod hotkeys;
 #[cfg(feature = "desktop")]
 mod icon;
+mod keep;
 #[cfg(feature = "desktop")]
 mod naming;
 #[cfg(feature = "desktop")]
@@ -22,40 +23,43 @@ mod sound;
 #[cfg(feature = "desktop")]
 mod tray;
 #[cfg(feature = "desktop")]
+mod ui;
+#[cfg(feature = "desktop")]
 mod update;
-#[cfg(feature = "desktop")]
-mod views;
 
-#[expect(
-    trivial_numeric_casts,
-    missing_debug_implementations,
-    unreachable_pub,
-    unused_qualifications,
-    clippy::clone_on_ref_ptr,
-    clippy::semicolon_outside_block,
-    reason = "Slint-generated Rust contains redundant casts and private generated types"
-)]
-#[cfg(feature = "desktop")]
-mod slint_generated {
-    slint::include_modules!();
-}
-
-use std::process::ExitCode;
+use std::{path::PathBuf, process::ExitCode};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser as _;
 use cli::Cli;
+use keep::{Kept, keep, refuges};
 use sharer::{
     clipboard,
     config::AppConfig,
     history::HistoryEntry,
     presentation::safe_text,
     proxy::preferred_upload_route,
-    storage::{PlatformStorage, default_capture_directory, monthly_capture_directory},
-    upload::{UploadClient, UploadPayload, UploadTarget, UploaderKind, validate_uploader_url},
+    storage::{PlatformStorage, config_directory},
+    upload::{
+        UploadClient, UploadPayload, UploadTarget, UploaderKind, is_upload_unanswered,
+        validate_uploader_url,
+    },
 };
-#[cfg(feature = "desktop")]
-use slint_generated::{AppWindow, HistoryRow, RegionWindow};
+
+/// Give the memory of large pictures back to the system at once.
+///
+/// Otherwise, glibc keeps up to two freed screens for every thread.
+#[cfg(all(feature = "desktop", target_os = "linux", target_env = "gnu"))]
+#[expect(
+    unsafe_code,
+    reason = "the allocator of the C library has no safe interface"
+)]
+fn return_large_buffers() {
+    const LARGE: libc::c_int = 256 * 1024;
+
+    // SAFETY: Called before any other thread exists, with a documented parameter.
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, LARGE) };
+}
 
 fn main() -> ExitCode {
     let cli = Cli::try_parse().unwrap_or_else(|error| {
@@ -63,7 +67,10 @@ fn main() -> ExitCode {
         error.exit()
     });
 
+    #[cfg(all(feature = "desktop", target_os = "linux", target_env = "gnu"))]
+    return_large_buffers();
     prepare_windows_console(cli.is_headless());
+    let _clipboard_session = clipboard::ClipboardSession::new();
     let mut output = std::io::stdout().lock();
     let result = if cli.is_headless() {
         run_headless(&cli, &mut output)
@@ -151,14 +158,24 @@ fn run_headless(cli: &Cli, output: &mut impl std::io::Write) -> Result<()> {
         return write_history(cli, &storage, output);
     }
 
-    let mut config = AppConfig::load(&storage)?;
-
     if let Some(initializer) = &cli.init {
-        let target = initialized_upload_target(initializer, cli, &config)?;
+        let config = AppConfig::update(&storage, |config| {
+            let target = initialized_upload_target(initializer, cli, config)?;
 
-        apply_upload_target(&mut config, target);
-        config.behavior.onboarding_complete = true;
-        config.save(&storage)?;
+            apply_upload_target(config, target);
+
+            // This takes the place of the first setup, which nobody has answered yet.
+            // Only its answers may upload every capture that the desktop app takes.
+            if !config.behavior.onboarding_complete {
+                config.behavior.onboarding_complete = true;
+                config.behavior.auto_upload_captures = false;
+                config.behavior.save_captures = true;
+            }
+
+            Ok(())
+        })
+        .context("failed to configure the uploader")?;
+
         writeln!(
             output,
             "Uploader configured: {}",
@@ -169,6 +186,7 @@ fn run_headless(cli: &Cli, output: &mut impl std::io::Write) -> Result<()> {
         return Ok(());
     }
 
+    let config = AppConfig::load(&storage)?;
     let target = upload_target_for_command(cli, &config)
         .context("configure an uploader with `ShareR --init PROVIDER_OR_URL` or use Settings")?;
 
@@ -188,55 +206,57 @@ fn run_headless(cli: &Cli, output: &mut impl std::io::Write) -> Result<()> {
         bail!("no headless upload source was selected");
     };
 
-    let local_screenshot = if cli.screenshot && config.behavior.save_captures {
-        let directory = if config.capture_directory.trim().is_empty() {
-            default_capture_directory()?
-        } else {
-            config.capture_directory.as_str().into()
-        };
-
-        Some(
-            payload
-                .save_generated_copy(&monthly_capture_directory(&directory))
-                .context("failed to retain local screenshot")?,
-        )
+    let refuges = refuges(&config_directory()?);
+    let mut saved = if cli.screenshot && config.behavior.save_captures {
+        save_screenshot(&mut payload, &config.capture_directory, &refuges)
     } else {
         None
     };
 
     if config.privacy.remove_exif && !cli.screenshot {
-        payload
-            .remove_exif()
-            .context("failed to remove image EXIF metadata")?;
+        payload.remove_exif().context(
+            "nothing was uploaded, because \"Remove image metadata\" is on in the privacy settings",
+        )?;
     }
 
-    let captured_filename = payload.filename.clone();
-    let captured_size = payload.len();
+    let mut filename = payload.filename.clone();
+    let size_bytes = payload.len();
+    // Nothing on this computer has it, so it has to outlive an upload that fails.
+    let only_copy = (cli.screenshot && saved.is_none())
+        .then(|| payload.share())
+        .flatten();
+
+    // Everybody with the link can read the name that the host gets.
+    #[cfg(feature = "desktop")]
+    if cli.screenshot {
+        payload.filename = naming::name_for_host(&payload.filename, &config.capture_naming);
+    }
+
     let receipt = (|| -> Result<_> {
         let route = preferred_upload_route(cli.require_tor || config.privacy.require_tor)?;
 
         UploadClient::for_target(&target, &route)?.upload(payload, lifetime)
     })();
+    let record = |entry: &HistoryEntry| storage.insert_history(entry).map(|_id| ());
     let entry = match receipt {
-        Ok(receipt) => HistoryEntry::from_receipt(receipt, local_screenshot.as_deref()),
+        Ok(receipt) => HistoryEntry {
+            filename,
+            ..HistoryEntry::from_receipt(receipt, saved.as_deref())
+        },
 
-        Err(upload_error) => {
-            let Some(path) = local_screenshot.as_deref() else {
-                return Err(upload_error).context("upload failed");
-            };
+        Err(error) => {
+            if let Some(mut screenshot) = only_copy {
+                saved = keep(&mut screenshot, &refuges, UploadPayload::move_generated).path;
+                filename = screenshot.filename;
+            }
 
-            return retain_local_screenshot_after_upload_failure(
-                path,
-                captured_filename,
-                captured_size,
-                |entry| storage.insert_history(entry).map(|_id| ()),
-            );
+            let entry = saved.map(|path| HistoryEntry::local(filename, size_bytes, &path));
+
+            return Err(failed_upload(error, entry, record));
         }
     };
 
-    persist_and_write_upload_result(output, &entry, |entry| {
-        storage.insert_history(entry).map(|_id| ())
-    })?;
+    persist_and_write_upload_result(output, &entry, record)?;
 
     if !cli.no_copy {
         let _ = clipboard::copy_link(&entry.link);
@@ -279,25 +299,68 @@ fn write_public_link(output: &mut impl std::io::Write, link: &str) -> Result<()>
     writeln!(output, "{link}").context("failed to write uploaded public link")
 }
 
-fn retain_local_screenshot_after_upload_failure(
-    path: &std::path::Path,
-    filename: String,
-    size_bytes: u64,
-    persist: impl FnOnce(&HistoryEntry) -> Result<()>,
-) -> Result<()> {
-    let entry = HistoryEntry::local(filename, size_bytes, path);
+/// Keep a screenshot in the chosen folder, or in another one.
+///
+/// The upload goes on either way, and scripts read only the link.
+fn save_screenshot(
+    screenshot: &mut UploadPayload,
+    chosen: &str,
+    refuges: &[PathBuf],
+) -> Option<PathBuf> {
+    let chosen = (!chosen.trim().is_empty()).then(|| PathBuf::from(chosen));
+    let Kept { path, refusal } = keep(
+        screenshot,
+        chosen.iter().chain(refuges),
+        UploadPayload::save_generated_copy,
+    );
 
-    if persist(&entry).is_ok() {
-        bail!(
-            "upload failed; screenshot saved locally at {} and recorded in upload history",
-            path.display()
-        );
+    if let Some(error) = refusal {
+        let place = path
+            .as_ref()
+            .map_or_default(|path| format!(". It is at {} instead", path.display()));
+
+        remark(&format!(
+            "The screenshot could not be saved: {error:#}{place}"
+        ));
     }
 
-    bail!(
-        "upload failed; screenshot saved locally at {}, but its local history record could not be saved",
-        path.display()
-    )
+    path
+}
+
+/// Tell something that changes nothing about the result.
+fn remark(text: &str) {
+    use std::io::Write as _;
+
+    let _ = writeln!(std::io::stderr().lock(), "ShareR: {}", safe_text(text));
+}
+
+/// Say why an upload has failed, and what became of the screenshot.
+fn failed_upload(
+    error: anyhow::Error,
+    screenshot: Option<HistoryEntry>,
+    record: impl FnOnce(&HistoryEntry) -> Result<()>,
+) -> anyhow::Error {
+    let Some(mut entry) = screenshot else {
+        return error.context("upload failed");
+    };
+
+    if is_upload_unanswered(error.as_ref()) {
+        entry.mark_unanswered();
+    }
+
+    let place = &entry.local_path;
+
+    error.context(if record(&entry).is_ok() {
+        format!(
+            "the screenshot is saved at {place} and recorded in the upload history, but the \
+             upload failed"
+        )
+    } else {
+        format!(
+            "the screenshot is saved at {place}, but it could not be recorded in the upload \
+             history, and the upload failed"
+        )
+    })
 }
 
 fn initialized_upload_target(
@@ -355,6 +418,7 @@ fn apply_cli_upload_overrides(target: &mut UploadTarget, cli: &Cli) -> Result<()
 
 fn apply_upload_target(config: &mut AppConfig, target: UploadTarget) {
     config.uploader_kind = target.kind;
+    config.litterbox_retention = target.litterbox_retention;
     config.uploader_url = target.custom_url;
     config
         .uploader_credentials
@@ -410,15 +474,22 @@ fn capture_headless(config: &AppConfig) -> Result<UploadPayload> {
     } else {
         sharer::capture::CaptureColorMode::Automatic
     };
-    let mut payload = sharer::capture::primary_monitor(
-        color_mode,
-        config.behavior.capture_resolution,
-        config.behavior.resize_quality,
-    )
-    .context("screenshot capture requires a graphical session")?;
-    let filename_stem = naming::screenshot_stem(&config.capture_naming)?;
+    let screen = sharer::capture::ScreenInUse::find();
+    let (mut payload, text) = screen
+        .capture(
+            color_mode,
+            config.behavior.capture_resolution,
+            config.behavior.resize_quality,
+        )
+        .context("screenshot capture requires a graphical session")?;
+    let filename_stem = naming::display_stem(&config.capture_naming, screen)?;
 
     payload.filename = sharer::capture::named_capture_filename(&filename_stem, &payload.filename);
+
+    if let Some(text) = text {
+        remark(&text);
+    }
+
     Ok(payload)
 }
 
@@ -469,11 +540,11 @@ mod tests {
                 .credential,
             "imgur-secret"
         );
-        assert!(
+        assert_eq!(
             upload_target_for_command(&uguu, &config)
                 .unwrap()
-                .credential
-                .is_empty()
+                .credential,
+            ""
         );
     }
 
@@ -547,48 +618,65 @@ mod tests {
     }
 
     #[test]
-    fn failed_screenshot_upload_retains_local_history() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("capture.png");
+    fn a_failed_upload_says_why_and_where_the_screenshot_is() {
+        let screenshot =
+            || HistoryEntry::local("capture.png".to_owned(), 7, "/x/capture.png".as_ref());
+        let refused = || anyhow::anyhow!("the host does not answer");
+        let mut recorded = None;
+        let error = failed_upload(refused(), Some(screenshot()), |entry| {
+            recorded = Some(entry.clone());
 
-        std::fs::write(&path, b"capture").unwrap();
-        let mut persisted = None;
+            Ok(())
+        });
+        let entry = recorded.unwrap();
 
-        let error = retain_local_screenshot_after_upload_failure(
-            &path,
-            "capture.png".to_owned(),
-            7,
-            |entry| {
-                persisted = Some(entry.clone());
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        let entry = persisted.unwrap();
-        let message = error.to_string();
+        assert_eq!(entry.link, "");
+        assert_eq!(
+            format!("{error:#}"),
+            "the screenshot is saved at /x/capture.png and recorded in the upload history, but \
+             the upload failed: the host does not answer"
+        );
 
-        assert_eq!(entry.local_path, path.to_string_lossy());
-        assert!(entry.link.is_empty());
-        assert!(message.contains(path.to_string_lossy().as_ref()));
-        assert!(message.contains("recorded in upload history"));
+        let error = failed_upload(refused(), Some(screenshot()), |_| anyhow::bail!("secret"));
+
+        assert_eq!(
+            format!("{error:#}"),
+            "the screenshot is saved at /x/capture.png, but it could not be recorded in the \
+             upload history, and the upload failed: the host does not answer"
+        );
+
+        let error = failed_upload(refused(), None, |_| panic!("there is nothing to record"));
+
+        assert_eq!(
+            format!("{error:#}"),
+            "upload failed: the host does not answer"
+        );
     }
 
     #[test]
-    fn failed_screenshot_upload_reports_local_history_failure() {
+    fn a_screenshot_goes_into_another_folder_if_the_chosen_one_takes_none() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("capture.png");
+        let file = directory.path().join("file");
+        let refuge = directory.path().join("refuge");
+        let screenshot =
+            || UploadPayload::from_bytes(vec![1, 2, 3], "a.png".into(), "image/png".into());
 
-        let error = retain_local_screenshot_after_upload_failure(
-            &path,
-            "capture.png".to_owned(),
-            7,
-            |_entry| Err(anyhow::anyhow!("SENSITIVE-DELETION-CAPABILITY")),
+        // Nobody can create a folder in a file.
+        std::fs::write(&file, "").unwrap();
+        let chosen = file.join("captures");
+        let mut payload = screenshot();
+        let saved = save_screenshot(
+            &mut payload,
+            &chosen.to_string_lossy(),
+            std::slice::from_ref(&refuge),
         )
-        .unwrap_err();
-        let message = error.to_string();
+        .unwrap();
 
-        assert!(message.contains(path.to_string_lossy().as_ref()));
-        assert!(message.contains("history record could not be saved"));
-        assert!(!message.contains("SENSITIVE-DELETION-CAPABILITY"));
+        assert!(saved.starts_with(&refuge));
+        assert_eq!(std::fs::read(saved).unwrap(), [1, 2, 3]);
+        assert_eq!(
+            save_screenshot(&mut screenshot(), &chosen.to_string_lossy(), &[]),
+            None
+        );
     }
 }

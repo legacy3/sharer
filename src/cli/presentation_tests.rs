@@ -8,6 +8,7 @@ fn untrusted_entry() -> HistoryEntry {
     let mut entry = HistoryEntry {
         id: 42,
         created_at: 0,
+        uploaded_at: 0,
         filename: String::new(),
         expires_at: String::new(),
         link: String::new(),

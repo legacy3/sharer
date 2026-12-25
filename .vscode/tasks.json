@@ -56,7 +56,7 @@
       "label": "ShareR: test desktop",
       "type": "process",
       "command": "cargo",
-      "args": ["test", "--features", "desktop", "--lib", "--bins", "--tests"],
+      "args": ["test", "--features", "driver", "--lib", "--bins", "--tests"],
       "options": {
         "cwd": "${workspaceFolder}"
       },
@@ -78,6 +78,16 @@
       "type": "process",
       "command": "cargo",
       "args": ["clippy", "--features", "desktop", "--all-targets"],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "ShareR: clippy desktop with UI tests",
+      "type": "process",
+      "command": "cargo",
+      "args": ["clippy", "--features", "driver", "--all-targets"],
       "options": {
         "cwd": "${workspaceFolder}"
       },

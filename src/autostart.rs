@@ -4,6 +4,8 @@ use anyhow::{Context as _, Result};
 
 mod format;
 
+pub(super) use format::LoginEntry;
+
 fn executable() -> Result<String> {
     std::env::current_exe()
         .context("could not locate the ShareR executable")?
@@ -31,10 +33,7 @@ fn set_registration(enabled: bool) -> Result<()> {
         return set_windows_registration(windows_registry::CURRENT_USER, false, "");
     }
 
-    let command = format!(
-        "{} --background",
-        format::windows_executable(&executable()?)?
-    );
+    let command = format::windows_command(&executable()?)?;
 
     set_windows_registration(windows_registry::CURRENT_USER, enabled, &command)
 }
@@ -100,26 +99,26 @@ fn set_windows_registration(
 }
 
 #[cfg(windows)]
-fn windows_is_enabled(root: &windows_registry::Key, command: &str) -> Result<bool> {
+fn windows_login_entry(root: &windows_registry::Key, executable: &str) -> Result<LoginEntry> {
     let Some(run) = registry_optional(root.open(RUN_KEY))? else {
-        return Ok(false);
+        return Ok(LoginEntry::Nothing);
     };
-    let Some(registered) = registry_optional(run.get_string("ShareR"))? else {
-        return Ok(false);
+    let Some(command) = registry_optional(run.get_string("ShareR"))? else {
+        return Ok(LoginEntry::Nothing);
+    };
+    let is_approved = match registry_optional(root.open(APPROVAL_KEY))? {
+        Some(approval) => registry_optional(approval.get_value("ShareR"))?.is_none_or(|value| {
+            value.ty() == windows_registry::Type::Bytes && format::windows_startup_approved(&value)
+        }),
+
+        None => true,
     };
 
-    if registered != command {
-        return Ok(false);
+    if is_approved {
+        format::windows_entry(&command, executable)
+    } else {
+        Ok(LoginEntry::Nothing)
     }
-
-    let Some(approval) = registry_optional(root.open(APPROVAL_KEY))? else {
-        return Ok(true);
-    };
-    let Some(value) = registry_optional(approval.get_value("ShareR"))? else {
-        return Ok(true);
-    };
-
-    Ok(value.ty() == windows_registry::Type::Bytes && format::windows_startup_approved(&value))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -177,35 +176,45 @@ fn set_registration(enabled: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn is_enabled() -> Result<bool> {
-    let executable = executable()?;
+/// What starts at login. Another copy only counts as long as its program is there.
+pub(super) fn login_entry() -> Result<LoginEntry> {
+    let entry = registered(&executable()?).context("could not inspect login startup")?;
 
-    #[cfg(windows)]
-    {
-        let command = format!("{} --background", format::windows_executable(&executable)?);
+    Ok(match entry {
+        LoginEntry::OtherCopy(program) if !program.is_file() => LoginEntry::Nothing,
+        entry => entry,
+    })
+}
 
-        windows_is_enabled(windows_registry::CURRENT_USER, &command)
-            .context("could not inspect login startup")
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let data = match std::fs::read_to_string(registration_path()?) {
-            Ok(data) => data,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error).context("could not inspect login startup"),
-        };
+#[cfg(windows)]
+fn registered(executable: &str) -> Result<LoginEntry> {
+    windows_login_entry(windows_registry::CURRENT_USER, executable)
+}
 
-        #[cfg(target_os = "linux")]
-        return format::linux_is_enabled(&data, &executable);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn registered(executable: &str) -> Result<LoginEntry> {
+    let data = match std::fs::read_to_string(registration_path()?) {
+        Ok(data) => data,
 
-        #[cfg(target_os = "macos")]
-        return Ok(format::launch_agent_is_enabled(&data, &executable));
-    }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LoginEntry::Nothing);
+        }
+
+        Err(error) => return Err(error.into()),
+    };
+
+    #[cfg(target_os = "linux")]
+    return format::linux_entry(&data, executable);
+
+    #[cfg(target_os = "macos")]
+    return Ok(format::launch_agent_entry(&data, executable));
 }
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{APPROVAL_KEY, RUN_KEY, set_windows_registration, windows_is_enabled};
+    use super::{
+        APPROVAL_KEY, LoginEntry, RUN_KEY, format, set_windows_registration, windows_login_entry,
+    };
 
     struct TestKey(String);
 
@@ -223,12 +232,17 @@ mod tests {
             directory.path().file_name().unwrap().to_string_lossy()
         ));
         let root = windows_registry::CURRENT_USER.create(&test_key.0).unwrap();
-        let command = r#""C:\Program Files\ShareR\ShareR.exe" --background"#;
+        let executable = r"C:\Program Files\ShareR\ShareR.exe";
+        let command = &format::windows_command(executable).unwrap();
+        let entry = |executable| windows_login_entry(&root, executable).unwrap();
 
-        assert!(!windows_is_enabled(&root, command).unwrap());
+        assert_eq!(entry(executable), LoginEntry::Nothing);
         set_windows_registration(&root, true, command).unwrap();
-        assert!(windows_is_enabled(&root, command).unwrap());
-        assert!(!windows_is_enabled(&root, "other.exe --background").unwrap());
+        assert_eq!(entry(executable), LoginEntry::ThisCopy);
+        assert_eq!(
+            entry(r"D:\ShareR\ShareR.exe"),
+            LoginEntry::OtherCopy(executable.into())
+        );
         let approval = root.create(APPROVAL_KEY).unwrap();
 
         approval
@@ -238,15 +252,16 @@ mod tests {
                 &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             )
             .unwrap();
-        assert!(!windows_is_enabled(&root, command).unwrap());
+        assert_eq!(entry(executable), LoginEntry::Nothing);
+        assert_eq!(entry(r"D:\ShareR\ShareR.exe"), LoginEntry::Nothing);
         set_windows_registration(&root, true, command).unwrap();
-        assert!(windows_is_enabled(&root, command).unwrap());
+        assert_eq!(entry(executable), LoginEntry::ThisCopy);
         root.create(RUN_KEY)
             .unwrap()
             .set_string("OtherApp", "untouched")
             .unwrap();
         set_windows_registration(&root, false, command).unwrap();
-        assert!(!windows_is_enabled(&root, command).unwrap());
+        assert_eq!(entry(executable), LoginEntry::Nothing);
         assert_eq!(
             root.open(RUN_KEY).unwrap().get_string("OtherApp").unwrap(),
             "untouched"

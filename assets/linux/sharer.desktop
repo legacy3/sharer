@@ -1,0 +1,30 @@
+[Desktop Entry]
+Type=Application
+Version=1.1
+Name=ShareR
+GenericName=Screenshot Tool
+Comment=Capture, record, and share your screen
+Keywords=screenshot;screen;region;capture;record;upload;share;
+Exec=ShareR
+Icon=sharer
+Terminal=false
+StartupNotify=false
+StartupWMClass=sharer
+Categories=Utility;
+Actions=region;screen;recording;clipboard;
+
+[Desktop Action region]
+Name=Capture region
+Exec=ShareR --start region
+
+[Desktop Action screen]
+Name=Capture full screen
+Exec=ShareR --start screen
+
+[Desktop Action recording]
+Name=Record region
+Exec=ShareR --start recording
+
+[Desktop Action clipboard]
+Name=Upload clipboard
+Exec=ShareR --start clipboard

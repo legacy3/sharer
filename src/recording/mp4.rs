@@ -1,9 +1,10 @@
 //! Bounded frame delivery to an external H.264 encoder.
 
 use std::{
-    io::{Read, Seek as _, SeekFrom, Write as _},
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write as _},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -14,9 +15,8 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use tempfile::NamedTempFile;
 
-use super::{FrameWriter, UNEXPECTED_FRAME_SIZE};
+use super::{Added, Ending, Finished, FrameWriter, UNEXPECTED_FRAME_SIZE};
 use sharer::capture::recording_frame_bytes;
 
 const ENCODER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -25,13 +25,48 @@ const MAX_DIAGNOSTIC_BYTES: usize = 8192;
 // oversized result as well, so it can never enter the save/upload pipeline.
 const FINALIZATION_RESERVE: u64 = 1024 * 1024;
 
+/// The next frame, or nothing if the last one stays for longer.
+///
+/// `FFmpeg` gets that one again. After a pause, it could not tell how long it stayed.
+type Next = Option<Vec<u8>>;
+
+/// The way of the frames to `FFmpeg`. Nobody ever waits for it.
+struct Queue {
+    sender: SyncSender<Next>,
+    /// The latest frame, if there was no room for it.
+    ///
+    /// If nothing changes after it, it still has to be the last one that somebody sees.
+    missed: Next,
+}
+
+impl Queue {
+    /// Returns nothing if nobody takes frames any more.
+    fn offer(&mut self, image: Next) -> Option<Added> {
+        let is_new = image.is_some();
+        let missed = self.missed.take();
+
+        match self.sender.try_send(image.or(missed)) {
+            Ok(()) => Some(Added::Kept),
+
+            Err(TrySendError::Full(frame)) => {
+                self.missed = frame;
+
+                // One that shows nothing new is not missed by anybody.
+                Some(if is_new { Added::Skipped } else { Added::Kept })
+            }
+
+            Err(TrySendError::Disconnected(_)) => None,
+        }
+    }
+}
+
 pub(super) struct Mp4Writer {
     dimensions: (u32, u32),
     child: Child,
-    input: Option<SyncSender<Vec<u8>>>,
+    input: Option<Queue>,
     writer: Option<JoinHandle<std::io::Result<()>>>,
     diagnostic: Option<JoinHandle<String>>,
-    output: Option<NamedTempFile>,
+    output: Option<File>,
     started: Instant,
     progress: Arc<AtomicU64>,
     file_limit: u64,
@@ -39,6 +74,7 @@ pub(super) struct Mp4Writer {
 
 impl Mp4Writer {
     pub(super) fn new(
+        output: File,
         dimensions: (u32, u32),
         frames_per_second: u32,
         max_bytes: u64,
@@ -48,22 +84,25 @@ impl Mp4Writer {
             .filter(|limit| *limit > 0)
             .context("MP4 recording limit must exceed the finalization reserve")?;
 
-        Self::with_limit(dimensions, frames_per_second, file_limit)
+        Self::with_limit(output, dimensions, frames_per_second, file_limit)
     }
 
-    fn with_limit(dimensions: (u32, u32), frames_per_second: u32, file_limit: u64) -> Result<Self> {
+    fn with_limit(
+        output: File,
+        dimensions: (u32, u32),
+        frames_per_second: u32,
+        file_limit: u64,
+    ) -> Result<Self> {
         recording_frame_bytes(dimensions)?;
         sharer::validate_recording_fps(frames_per_second)?;
         let executable = super::ffmpeg::find().context(
-            "FFmpeg was not found; install it or place it beside ShareR, or turn off MP4 recording",
+            "FFmpeg was not found; install it, place it beside ShareR, or choose WebP in Settings",
         )?;
-        let output = tempfile::Builder::new()
-            .prefix("sharer-recording-")
-            .suffix(".mp4")
-            .tempfile()
-            .context("failed to create a temporary MP4 file")?;
-        let child = encoder_command(&executable, dimensions, frames_per_second, file_limit, output.path()).spawn()
-            .with_context(|| format!("could not start FFmpeg at {}; install FFmpeg with libx264 or turn off MP4 recording", executable.display()))?;
+        let target = output
+            .try_clone()
+            .context("failed to share the temporary MP4 file with FFmpeg")?;
+        let child = encoder_command(&executable, dimensions, frames_per_second, file_limit, target.into()).spawn()
+            .with_context(|| format!("could not start FFmpeg at {}; install FFmpeg with libx264, or choose WebP in Settings", executable.display()))?;
         let mut encoder = Self {
             dimensions,
             child,
@@ -91,9 +130,9 @@ impl Mp4Writer {
             .stdin
             .take()
             .context("FFmpeg stdin unavailable")?;
-        // At most one queued frame, one being written, and one being captured.
+        // At most one queued frame, one being written, and one that is captured or waits.
         // A slow encoder drops new frames instead of building up a recording in RAM.
-        let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (sender, receiver) = mpsc::sync_channel::<Next>(1);
         let progress = Arc::clone(&encoder.progress);
         let started = encoder.started;
 
@@ -101,7 +140,13 @@ impl Mp4Writer {
             thread::Builder::new()
                 .name("sharer-ffmpeg-input".into())
                 .spawn(move || {
-                    while let Ok(frame) = receiver.recv() {
+                    let mut frame = Vec::new();
+
+                    while let Ok(next) = receiver.recv() {
+                        if let Some(next) = next {
+                            frame = next;
+                        }
+
                         stdin.write_all(&frame)?;
                         progress.store(started.elapsed().as_secs(), Ordering::Relaxed);
                     }
@@ -109,9 +154,121 @@ impl Mp4Writer {
                     Ok(())
                 })?,
         );
-        encoder.input = Some(sender);
+        encoder.input = Some(Queue {
+            sender,
+            missed: None,
+        });
 
         Ok(encoder)
+    }
+
+    /// Wait for `FFmpeg` to end, but not forever.
+    fn wait(&mut self) -> Result<ExitStatus> {
+        let deadline = Instant::now() + ENCODER_TIMEOUT;
+
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
+            }
+
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "FFmpeg timed out finishing the recording"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Whether `FFmpeg` ended because of the size limit. Everything else is a failure.
+    fn exited(&mut self, status: ExitStatus) -> Result<Added> {
+        anyhow::ensure!(
+            status.success() && self.output_length()? >= self.file_limit,
+            "FFmpeg stopped before the recording was finished: {}",
+            self.explanation()
+        );
+
+        Ok(Added::Full)
+    }
+
+    /// Wait until everything is written, and check that it is.
+    fn complete(&mut self) -> Result<()> {
+        let status = self.wait()?;
+        let sent = self
+            .writer
+            .take()
+            .context("FFmpeg input worker unavailable")?
+            .join()
+            .map_err(|error| {
+                anyhow::anyhow!("FFmpeg input worker stopped unexpectedly: {error:?}")
+            })?;
+
+        anyhow::ensure!(
+            status.success(),
+            "FFmpeg could not finish the recording: {}",
+            self.explanation()
+        );
+        let length = self.output_length()?;
+
+        // Reaching -fs intentionally closes the pipe before all queued input is read.
+        if length < self.file_limit {
+            sent.context("failed to send recording frames to FFmpeg")?;
+        }
+
+        anyhow::ensure!(length > 0, "FFmpeg produced an empty recording");
+        anyhow::ensure!(
+            length <= self.file_limit + FINALIZATION_RESERVE,
+            "MP4 recording exceeds the configured file limit"
+        );
+
+        Ok(())
+    }
+
+    /// The last words of `FFmpeg`, once it has ended.
+    fn explanation(&mut self) -> String {
+        let words = self
+            .diagnostic
+            .take()
+            .and_then(|worker| worker.join().ok())
+            .unwrap_or_default();
+
+        // Everything after the first line follows from it.
+        words
+            .lines()
+            .next()
+            .unwrap_or("it gave no reason, but it needs libx264")
+            .to_owned()
+    }
+
+    /// End `FFmpeg` and everything that talks to it.
+    fn stop(&mut self) {
+        // Killing first also unblocks a pipe writer on every early-error path.
+        #[cfg(windows)]
+        if matches!(self.child.try_wait(), Ok(None)) {
+            use std::os::windows::process::CommandExt as _;
+
+            // PATH can resolve to a launcher (for example, a Scoop shim).
+            // Terminate its encoder child too, before joining the pipe workers.
+            let _ = Command::new("taskkill")
+                .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
+                .creation_flags(0x0800_0000)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+
+        self.input.take();
+
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+
+        if let Some(diagnostic) = self.diagnostic.take() {
+            let _ = diagnostic.join();
+        }
     }
 
     fn output_length(&self) -> Result<u64> {
@@ -119,7 +276,6 @@ impl Mp4Writer {
             .output
             .as_ref()
             .context("MP4 output unavailable")?
-            .as_file()
             .metadata()?
             .len())
     }
@@ -130,21 +286,14 @@ fn encoder_command(
     dimensions: (u32, u32),
     fps: u32,
     file_limit: u64,
-    output: &Path,
+    output: Stdio,
 ) -> Command {
     let mut command = Command::new(executable);
 
-    command.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostats",
-        "-nostdin",
-        "-y",
-    ]);
+    command.args(["-hide_banner", "-loglevel", "error", "-nostats", "-nostdin"]);
     command.args([
         "-filter_threads",
-        "1",
+        "4",
         "-f",
         "rawvideo",
         "-pixel_format",
@@ -184,11 +333,23 @@ fn encoder_command(
         "-rc-lookahead",
         "0",
     ]);
+    // Without a tag, players guess the matrix from the size of the video, and most guesses are
+    // BT.709. FFmpeg writes BT.601 unless it is told otherwise.
     command.args([
         "-vf",
-        "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2,\
+         scale=out_color_matrix=bt709:out_range=tv,\
+         setparams=color_primaries=bt709:color_trc=iec61966-2-1",
         "-pix_fmt",
         "yuv420p",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "iec61966-2-1",
+        "-color_range",
+        "tv",
     ]);
     command.args(["-fps_mode", "vfr", "-g", &(fps * 2).to_string()]);
     // Small fragments and no global index keep muxing memory independent of
@@ -198,11 +359,10 @@ fn encoder_command(
         "+frag_keyframe+empty_moov+default_base_moof+skip_trailer",
     ]);
     command.args(["-frag_duration", "1000000", "-frag_size", "1048576"]);
-    command.args(["-fs", &file_limit.to_string(), "-f", "mp4"]);
+    command.args(["-fs", &file_limit.to_string(), "-f", "mp4", "pipe:1"]);
     command
-        .arg(output)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(output)
         .stderr(Stdio::piped());
 
     #[cfg(windows)]
@@ -216,32 +376,22 @@ fn encoder_command(
 }
 
 impl FrameWriter for Mp4Writer {
-    type Output = NamedTempFile;
+    type Output = File;
 
     fn dimensions(&self) -> (u32, u32) {
         self.dimensions
     }
 
-    fn add_rgba(&mut self, image: Vec<u8>, _timestamp: i32) -> Result<bool> {
-        anyhow::ensure!(
-            image.len() == recording_frame_bytes(self.dimensions)?,
-            UNEXPECTED_FRAME_SIZE
-        );
+    fn add_rgba(&mut self, image: Option<Vec<u8>>, _timestamp: i32) -> Result<Added> {
+        if let Some(image) = &image {
+            anyhow::ensure!(
+                image.len() == recording_frame_bytes(self.dimensions)?,
+                UNEXPECTED_FRAME_SIZE
+            );
+        }
 
         if let Some(status) = self.child.try_wait()? {
-            if status.success() && self.output_length()? >= self.file_limit {
-                return Ok(false);
-            }
-
-            let diagnostic = self
-                .diagnostic
-                .take()
-                .and_then(|worker| worker.join().ok())
-                .unwrap_or_default();
-
-            anyhow::bail!(
-                "FFmpeg stopped before recording finished (requires libx264): {diagnostic}"
-            );
+            return self.exited(status);
         }
 
         anyhow::ensure!(
@@ -253,105 +403,98 @@ impl FrameWriter for Mp4Writer {
             "FFmpeg stopped accepting recording frames"
         );
 
-        match self
+        let added = self
             .input
-            .as_ref()
+            .as_mut()
             .context("FFmpeg input unavailable")?
-            .try_send(image)
-        {
-            Ok(()) | Err(TrySendError::Full(_)) => Ok(true),
-            Err(TrySendError::Disconnected(_)) => Ok(false),
+            .offer(image);
+
+        if let Some(added) = added {
+            return Ok(added);
         }
+
+        // FFmpeg has closed the pipe, so it is about to say why.
+        let status = self.wait()?;
+
+        self.exited(status)
     }
 
-    fn finish(mut self, _timestamp: i32) -> Result<(NamedTempFile, u64)> {
+    fn finish(mut self, _timestamp: i32) -> Result<Finished<File>> {
         // Closing the channel drains the bounded queue, then closes stdin so
         // FFmpeg can finish its last fragment. Never wait indefinitely on a codec.
         self.input.take();
-        let deadline = Instant::now() + ENCODER_TIMEOUT;
-        let status = loop {
-            if let Some(status) = self.child.try_wait()? {
-                break status;
-            }
+        let completed = self.complete();
 
-            anyhow::ensure!(
-                Instant::now() < deadline,
-                "FFmpeg timed out finishing the recording"
-            );
-            thread::sleep(Duration::from_millis(20));
-        };
-        let input_result = self
-            .writer
-            .take()
-            .context("FFmpeg input worker unavailable")?
-            .join()
-            .map_err(|error| {
-                anyhow::anyhow!("FFmpeg input worker stopped unexpectedly: {error:?}")
-            })?;
-        let diagnostic = self
-            .diagnostic
-            .take()
-            .context("FFmpeg diagnostic worker unavailable")?
-            .join()
-            .map_err(|error| {
-                anyhow::anyhow!("FFmpeg diagnostic worker stopped unexpectedly: {error:?}")
-            })?;
-
-        anyhow::ensure!(
-            status.success(),
-            "FFmpeg could not encode MP4 (requires libx264): {diagnostic}"
-        );
-        let length = self.output_length()?;
-
-        // Reaching -fs intentionally closes the pipe before all queued input is read.
-        if length < self.file_limit {
-            input_result.context("failed to send recording frames to FFmpeg")?;
-        }
-
-        anyhow::ensure!(length > 0, "FFmpeg produced an empty recording");
-        anyhow::ensure!(
-            length <= self.file_limit + FINALIZATION_RESERVE,
-            "MP4 recording exceeds the configured file limit"
-        );
+        // Nobody may write any more once the length is known.
+        self.stop();
         let mut output = self.output.take().context("MP4 output unavailable")?;
+        let (length, ending) = match completed {
+            Ok(()) => (output.metadata()?.len(), Ending::Requested),
+
+            Err(problem) => {
+                let most = self.file_limit + FINALIZATION_RESERVE;
+                let length = complete_length(&mut output, most)?;
+
+                if length == 0 {
+                    return Err(problem);
+                }
+
+                (length, Ending::Failed(problem))
+            }
+        };
 
         output.seek(SeekFrom::Start(0))?;
 
-        Ok((output, length))
+        Ok(Finished {
+            output,
+            length,
+            ending,
+        })
     }
 }
 
 impl Drop for Mp4Writer {
     fn drop(&mut self) {
-        // Killing first also unblocks a pipe writer on every early-error path.
-        #[cfg(windows)]
-        if matches!(self.child.try_wait(), Ok(None)) {
-            use std::os::windows::process::CommandExt as _;
+        self.stop();
+    }
+}
 
-            // PATH can resolve to a launcher (for example, a Scoop shim).
-            // Terminate its encoder child too, before joining the pipe workers.
-            let _ = Command::new("taskkill")
-                .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
-                .creation_flags(0x0800_0000)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+/// The part of a fragmented file that can be played, however its end looks.
+///
+/// Returns zero if not even one fragment is complete.
+pub(super) fn complete_length(file: &mut (impl Read + Seek), most: u64) -> Result<u64> {
+    let end = file.seek(SeekFrom::End(0))?.min(most);
+    let mut position = 0;
+    let mut complete = 0;
+
+    while position + 8 <= end {
+        let mut header = [0; 16];
+
+        file.seek(SeekFrom::Start(position))?;
+        file.read_exact(&mut header[..8])?;
+        let mut length = u64::from(u32::from_be_bytes(header[..4].try_into()?));
+
+        if length == 1 && position + 16 <= end {
+            file.read_exact(&mut header[8..])?;
+            length = u64::from_be_bytes(header[8..].try_into()?);
         }
 
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let Some(next) = position
+            .checked_add(length)
+            .filter(|next| length >= 8 && *next <= end)
+        else {
+            break;
+        };
 
-        self.input.take();
+        position = next;
 
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
-        }
-
-        if let Some(diagnostic) = self.diagnostic.take() {
-            let _ = diagnostic.join();
+        // The pictures of a fragment follow its index.
+        if &header[4..8] == b"mdat" {
+            complete = position;
         }
     }
+
+    Ok(complete)
 }
 
 fn diagnostic_tail(mut reader: impl Read) -> String {

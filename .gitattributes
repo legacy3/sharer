@@ -1,2 +1,5 @@
 *.rs text eol=lf
 *.sh text eol=lf
+
+# Code of others, kept as it was published apart from the repairs.
+/patches/** linguist-vendored

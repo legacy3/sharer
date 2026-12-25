@@ -1,5 +1,5 @@
 use super::*;
-use crate::upload::{PayloadBody, UploadPayload};
+use crate::upload::{MetadataStays, PayloadBody, UploadPayload};
 
 const SDR: &[u8] = include_bytes!("../../tests/fixtures/images/minnie_sdr_with_exif.jpg");
 const HDR: &[u8] = include_bytes!("../../tests/fixtures/images/apple_gainmap_new.jpg");
@@ -49,7 +49,7 @@ fn jpeg_icc_payload(bytes: &[u8]) -> Vec<u8> {
         position += 2 + size;
     }
 
-    assert!(!profile.is_empty());
+    assert_ne!(profile, b"");
     profile
 }
 
@@ -62,7 +62,7 @@ fn jpeg_segment(marker: u8, data: &[u8]) -> Vec<u8> {
 }
 
 fn jpeg_with_xmp(xml: &str) -> Vec<u8> {
-    let mut data = XMP_HEADER.to_vec();
+    let mut data = xmp::HEADER.to_vec();
 
     data.extend_from_slice(xml.as_bytes());
     let mut jpeg = vec![0xff, 0xd8];
@@ -171,6 +171,38 @@ fn xmp_only_location_iptc_and_comments_are_removed() {
 }
 
 #[test]
+fn a_comment_stays_only_if_it_names_nothing_but_the_encoder() {
+    let long = [&ENCODER_COMMENT[..24], &[b'1'; 80], &ENCODER_COMMENT[29..]].concat();
+
+    for (comment, stays) in [
+        (ENCODER_COMMENT, true),
+        (b"", false),
+        (b"Source: google libuhdr", false),
+        (
+            b"Source: google libuhdr v1 of somebody, Coder: libjpeg v80, Attrib: GainMap Image",
+            false,
+        ),
+        (
+            b"Source: google libuhdr v1.4.0, Coder: libjpeg v80, Attrib: GainMap Image\0",
+            false,
+        ),
+        (
+            b"Source: google libuhdr v1.4.0, Coder: libjpeg v\xff, Attrib: GainMap Image",
+            false,
+        ),
+        (&long, false),
+    ] {
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xd9];
+
+        jpeg.splice(2..2, jpeg_segment(0xfe, comment));
+        let told = jpeg.clone();
+
+        strip_in_place(&mut jpeg, MetadataFormat::Jpeg).unwrap();
+        assert_eq!(jpeg == told, stays, "{}", comment.escape_ascii());
+    }
+}
+
+#[test]
 fn png_text_and_exif_are_removed_while_color_and_image_chunks_survive() {
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
 
@@ -192,6 +224,79 @@ fn png_text_and_exif_are_removed_while_color_and_image_chunks_survive() {
 
     strip_in_place(&mut png, MetadataFormat::Png).unwrap();
     assert_eq!(png, expected);
+}
+
+const COMMENT: &[u8] = b"\x21\xfe\x06author\0";
+/// One image of one pixel.
+const PIXEL: &[u8] = b"\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0";
+
+/// A GIF of one pixel and two colors, without its end.
+fn gif(blocks: &[&[u8]]) -> Vec<u8> {
+    let header = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff";
+
+    [&header[..], &blocks.concat()].concat()
+}
+
+#[test]
+fn gif_comments_and_xmp_are_removed_and_animations_survive() {
+    // XMP lies there as it is. The bytes behind it lead readers of blocks to its end.
+    let mut xmp = b"\x21\xff\x0bXMP DataXMP<x:xmpmeta>location</x:xmpmeta>\x01".to_vec();
+
+    xmp.extend((0..=u8::MAX).rev());
+    xmp.push(0);
+    let looping = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\0";
+    let pause = b"\x21\xf9\x04\x04\x0a\0\0\0";
+    let end = b"\x3b";
+    let clean = gif(&[looping, pause, PIXEL, pause, PIXEL, end]);
+    let told = gif(&[
+        looping, COMMENT, &xmp, pause, PIXEL, COMMENT, pause, PIXEL, end,
+    ]);
+
+    for bytes in [&clean, &told] {
+        let length = u64::try_from(bytes.len()).unwrap();
+        let mut payloads = [
+            UploadPayload::from_bytes(bytes.clone(), "loop".into(), "text/plain".into()),
+            UploadPayload::from_reader(
+                Cursor::new(bytes.clone()),
+                length,
+                "loop.gif".into(),
+                "image/gif".into(),
+            ),
+        ];
+
+        for payload in &mut payloads {
+            payload.remove_exif().unwrap();
+            assert_eq!(payload.mime, "image/gif");
+            assert_eq!(payload_bytes(payload), clean);
+        }
+    }
+}
+
+#[test]
+fn photos_and_videos_that_keep_their_metadata_are_not_passed_on_silently() {
+    let photo = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic with a location";
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("IMG_0001");
+
+    std::fs::write(&path, photo).unwrap();
+
+    for mut payload in [
+        UploadPayload::from_path(&path).unwrap(),
+        UploadPayload::from_bytes(photo.to_vec(), "photo.jpg".into(), "image/jpeg".into()),
+    ] {
+        let error = payload.remove_exif().unwrap_err();
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(MetadataStays::Format("HEIC"))
+        ));
+        assert_eq!(
+            error.to_string(),
+            "ShareR cannot remove metadata from HEIC files"
+        );
+        // Whoever uploads it all the same sends all of it.
+        assert_eq!(payload_bytes(&mut payload), photo);
+    }
 }
 
 #[test]
@@ -223,16 +328,9 @@ fn webp_xmp_and_exif_are_removed_and_flags_and_length_are_updated() {
         usize::try_from(u32::from_le_bytes(webp[4..8].try_into().unwrap())).unwrap() + 8,
         webp.len()
     );
-    let mut position = 0;
+    let mut pieces = Pieces::new(MetadataFormat::Webp, u64::try_from(webp.len()).unwrap());
 
-    while let Some(piece) = next_piece(
-        &mut Cursor::new(webp.as_slice()),
-        u64::try_from(webp.len()).unwrap(),
-        MetadataFormat::Webp,
-        &mut position,
-    )
-    .unwrap()
-    {
+    while let Some(piece) = pieces.next(&mut Cursor::new(webp.as_slice())).unwrap() {
         assert!(!matches!(piece.kind, PieceKind::Drop));
     }
 
@@ -249,18 +347,11 @@ fn hdr_gainmap_pixels_xmp_and_mpf_references_survive() {
         image::load_from_memory(&stripped).unwrap().to_rgba8(),
         image::load_from_memory(HDR).unwrap().to_rgba8()
     );
-    let mut position = 0;
+    let mut pieces = Pieces::new(MetadataFormat::Jpeg, u64::try_from(stripped.len()).unwrap());
     let mut mpf = None;
     let mut image_starts = vec![0];
 
-    while let Some(piece) = next_piece(
-        &mut Cursor::new(stripped.as_slice()),
-        u64::try_from(stripped.len()).unwrap(),
-        MetadataFormat::Jpeg,
-        &mut position,
-    )
-    .unwrap()
-    {
+    while let Some(piece) = pieces.next(&mut Cursor::new(stripped.as_slice())).unwrap() {
         assert!(!matches!(piece.kind, PieceKind::Drop));
 
         if matches!(piece.kind, PieceKind::Mpf) {
@@ -486,19 +577,46 @@ fn duplicate_mpf_indexes_and_opaque_attributes_fail_before_mutation() {
     }
 }
 
+/// A packet about the gain map of a phone, with something else in it.
+fn apple_xmp(extra: &str) -> String {
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:HDRGainMap="http://ns.apple.com/HDRGainMap/1.0/"><HDRGainMap:HDRGainMapVersion>131072</HDRGainMap:HDRGainMapVersion>{extra}</rdf:Description></rdf:RDF></x:xmpmeta>"#
+    )
+}
+
 #[test]
-fn mixed_or_spoofed_hdr_xmp_is_rejected_before_changing_the_payload() {
+fn only_the_gain_map_is_left_of_a_mixed_packet() {
     for extra in [
         r#"<evil:GPS xmlns:evil="http://ns.adobe.com/exif/1.0/">location</evil:GPS>"#,
         "<!-- location -->",
-        r#"<rdf:Description rdf:about="personal-name"/>"#,
-        r"<HDRGainMap:HDRGainMapHeadroom><![CDATA[location]]></HDRGainMap:HDRGainMapHeadroom>",
+        r#"<rdf:Description rdf:about="location"/>"#,
+        r#"<rdf:Description xmlns:location="http://ns.adobe.com/xmp/note/"/>"#,
         r"<?private location?>",
+        "location",
     ] {
-        let xml = format!(
-            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:HDRGainMap="http://ns.apple.com/HDRGainMap/1.0/"><HDRGainMap:HDRGainMapVersion>131072</HDRGainMap:HDRGainMapVersion>{extra}</rdf:Description></rdf:RDF></x:xmpmeta>"#
+        let mut jpeg = jpeg_with_xmp(&apple_xmp(extra));
+
+        jpeg.splice(2..2, jpeg_segment(0xe1, b"Exif\0\0location"));
+        strip_in_place(&mut jpeg, MetadataFormat::Jpeg).unwrap();
+        let clean = String::from_utf8_lossy(&jpeg);
+
+        assert!(!clean.contains("location"), "{clean}");
+        assert!(
+            clean.contains(">131072</HDRGainMap:HDRGainMapVersion>"),
+            "{clean}"
         );
-        let mut jpeg = jpeg_with_xmp(&xml);
+    }
+}
+
+#[test]
+fn an_unknown_word_about_the_gain_map_changes_nothing() {
+    for extra in [
+        r"<HDRGainMap:HDRGainMapHeadroom><![CDATA[location]]></HDRGainMap:HDRGainMapHeadroom>",
+        r"<HDRGainMap:HDRGainMapCurve>2</HDRGainMap:HDRGainMapCurve>",
+        r#"<rdf:Description HDRGainMap:HDRGainMapCurve="2"/>"#,
+        r#"<note xmlns="note"><HDRGainMap:HDRGainMapHeadroom>2</HDRGainMap:HDRGainMapHeadroom></note>"#,
+    ] {
+        let mut jpeg = jpeg_with_xmp(&apple_xmp(extra));
 
         jpeg.splice(2..2, jpeg_segment(0xe1, b"Exif\0\0location"));
         let original = jpeg.clone();
@@ -511,7 +629,11 @@ fn mixed_or_spoofed_hdr_xmp_is_rejected_before_changing_the_payload() {
     let mut jpeg = jpeg_with_xmp(aliased);
 
     strip_in_place(&mut jpeg, MetadataFormat::Jpeg).unwrap();
-    assert_eq!(jpeg, [0xff, 0xd8, 0xff, 0xd9]);
+    assert_eq!(
+        jpeg,
+        [0xff, 0xd8, 0xff, 0xd9],
+        "it has only the prefix of one"
+    );
 }
 
 #[test]
@@ -588,6 +710,11 @@ fn malformed_image_containers_fail_before_any_mutation() {
             b"RIFF\x0c\0\0\0WEBPEXIF\xff\xff\xff\xff".to_vec(),
             MetadataFormat::Webp,
         ),
+        (
+            [&gif(&[COMMENT]), &b"\x21\xfe\x09cut"[..]].concat(),
+            MetadataFormat::Gif,
+        ),
+        (gif(&[COMMENT, b"\x42"]), MetadataFormat::Gif),
     ] {
         let original = bytes.clone();
 
@@ -660,7 +787,7 @@ fn serve_multipart_image(listener: &std::net::TcpListener, expected: &[u8]) {
 
 #[test]
 fn small_metadata_free_file_and_reader_images_upload_completely_after_inspection() {
-    use crate::upload::{UploadClient, UploadRoute};
+    use crate::upload::{UploadClient, UploadRoute, UploadTarget, UploaderKind};
     let directory = tempfile::tempdir().unwrap();
 
     for format in [
@@ -691,7 +818,12 @@ fn small_metadata_free_file_and_reader_images_upload_completely_after_inspection
             let endpoint = format!("http://{}/upload", listener.local_addr().unwrap());
             let expected = image.clone();
             let server = std::thread::spawn(move || serve_multipart_image(&listener, &expected));
-            let client = UploadClient::new(&endpoint, &UploadRoute::Direct, None).unwrap();
+            let target = UploadTarget {
+                kind: UploaderKind::Custom,
+                custom_url: endpoint,
+                ..UploadTarget::default()
+            };
+            let client = UploadClient::for_target(&target, &UploadRoute::Direct).unwrap();
 
             client.upload(payload, 60).unwrap();
             server.join().unwrap();
@@ -703,6 +835,10 @@ fn small_metadata_free_file_and_reader_images_upload_completely_after_inspection
 // generateXmpForSecondaryImage schemas, including its fixed toolkit string.
 const GOOGLE_SECONDARY_XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Adobe XMP Core 5.1.2"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0" hdrgm:GainMapMin="0" hdrgm:GainMapMax="2" hdrgm:Gamma="1" hdrgm:OffsetSDR="0.015625" hdrgm:OffsetHDR="0.015625" hdrgm:HDRCapacityMin="0" hdrgm:HDRCapacityMax="2" hdrgm:BaseRenditionIsHDR="False"/></rdf:RDF></x:xmpmeta>"#;
 
+/// What libultrahdr writes into the gain map of every file.
+const ENCODER_COMMENT: &[u8] =
+    b"Source: google libuhdr v1.4.0, Coder: libjpeg v80, Attrib: GainMap Image";
+
 fn google_primary_xmp(length: usize) -> String {
     format!(
         r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Adobe XMP Core 5.1.2"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:Container="http://ns.google.com/photos/1.0/container/" xmlns:Item="http://ns.google.com/photos/1.0/container/item/" xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0"><Container:Directory><rdf:Seq><rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="Primary" Item:Mime="image/jpeg"/></rdf:li><rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="GainMap" Item:Mime="image/jpeg" Item:Length="{length}"/></rdf:li></rdf:Seq></Container:Directory></rdf:Description></rdf:RDF></x:xmpmeta>"#
@@ -710,20 +846,21 @@ fn google_primary_xmp(length: usize) -> String {
 }
 
 fn add_jpeg_xmp(jpeg: &mut Vec<u8>, xml: &str) {
-    let mut packet = XMP_HEADER.to_vec();
+    let mut packet = xmp::HEADER.to_vec();
 
     packet.extend_from_slice(xml.as_bytes());
     jpeg.splice(2..2, jpeg_segment(0xe1, &packet));
 }
 
-fn google_hdr_images(secondary_metadata: bool, primary_extra: &str) -> (Vec<u8>, Vec<u8>) {
+/// The two images of an HDR photo, the first one with a location.
+///
+/// `gain_map_segment` is one more segment in the second.
+fn google_hdr_images(gain_map_segment: &[u8], primary_extra: &str) -> (Vec<u8>, Vec<u8>) {
     let mut secondary = small_image(image::ImageFormat::Jpeg);
 
+    secondary.splice(2..2, jpeg_segment(0xfe, ENCODER_COMMENT));
     add_jpeg_xmp(&mut secondary, GOOGLE_SECONDARY_XMP);
-
-    if secondary_metadata {
-        secondary.splice(2..2, jpeg_segment(0xe1, b"Exif\0\0location"));
-    }
+    secondary.splice(2..2, gain_map_segment.iter().copied());
 
     let primary_xmp = google_primary_xmp(secondary.len()).replace(
         "Item:Semantic=\"Primary\"",
@@ -739,27 +876,21 @@ fn google_hdr_images(secondary_metadata: bool, primary_extra: &str) -> (Vec<u8>,
 
 #[test]
 fn libultrahdr_packets_survive_primary_cleaning_with_unchanged_gainmap_lengths() {
-    let (mut jpeg, secondary) = google_hdr_images(false, "");
+    let (mut jpeg, secondary) = google_hdr_images(&[], "");
     let before = image::load_from_memory(&jpeg).unwrap().to_rgba8();
 
     strip_in_place(&mut jpeg, MetadataFormat::Jpeg).unwrap();
     assert_eq!(image::load_from_memory(&jpeg).unwrap().to_rgba8(), before);
     assert!(jpeg.ends_with(&secondary));
-    let mut position = 0;
+    let mut pieces = Pieces::new(MetadataFormat::Jpeg, u64::try_from(jpeg.len()).unwrap());
     let mut reference = None;
 
-    while let Some(piece) = next_piece(
-        &mut Cursor::new(jpeg.as_slice()),
-        u64::try_from(jpeg.len()).unwrap(),
-        MetadataFormat::Jpeg,
-        &mut position,
-    )
-    .unwrap()
-    {
+    while let Some(piece) = pieces.next(&mut Cursor::new(jpeg.as_slice())).unwrap() {
         assert!(!matches!(piece.kind, PieceKind::Drop));
 
-        if let PieceKind::GainMapLength(length) = piece.kind {
-            reference = Some(length);
+        if let PieceKind::HdrXmp { lengths, clean } = piece.kind {
+            reference = reference.or(lengths.gain_map);
+            assert!(clean.is_none(), "there is nothing else in it");
         }
     }
 
@@ -768,16 +899,651 @@ fn libultrahdr_packets_survive_primary_cleaning_with_unchanged_gainmap_lengths()
 
 #[test]
 fn google_length_or_padding_references_are_never_left_stale_by_cleaning() {
-    for (secondary_metadata, primary_extra) in [
-        (true, ""),
-        (false, "Item:Length=\"100\""),
-        (false, "Item:Padding=\"1\""),
+    let location = jpeg_segment(0xe1, b"Exif\0\0location");
+    let told = [ENCODER_COMMENT, b" by somebody"].concat();
+    let author = jpeg_segment(0xfe, &told);
+
+    for (gain_map_segment, primary_extra) in [
+        (location.as_slice(), ""),
+        (author.as_slice(), ""),
+        (&[], "Item:Length=\"100\""),
+        (&[], "Item:Padding=\"1\""),
     ] {
-        let (mut jpeg, _) = google_hdr_images(secondary_metadata, primary_extra);
+        let (mut jpeg, _) = google_hdr_images(gain_map_segment, primary_extra);
         let original = jpeg.clone();
         let error = strip_in_place(&mut jpeg, MetadataFormat::Jpeg).unwrap_err();
 
         assert!(error.to_string().contains("HDR XMP"));
         assert_eq!(jpeg, original);
     }
+}
+
+/// What a Pixel phone writes about a photo with a gain map of this length, and with a film.
+fn pixel_xmp(gain_map: usize) -> String {
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Adobe XMP Core 5.1.0-jc003">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about=""
+        xmlns:xmpNote="http://ns.adobe.com/xmp/note/"
+        xmlns:GCamera="http://ns.google.com/photos/1.0/camera/"
+        xmlns:Container="http://ns.google.com/photos/1.0/container/"
+        xmlns:Item="http://ns.google.com/photos/1.0/container/item/"
+        xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/"
+      xmpNote:HasExtendedXMP="0123456789ABCDEF"
+      GCamera:MotionPhoto="1"
+      GCamera:MotionPhotoPresentationTimestampUs="1500000"
+      hdrgm:Version="1.0">
+      <Container:Directory>
+        <rdf:Seq>
+          <rdf:li rdf:parseType="Resource">
+            <Container:Item
+              Item:Mime="image/jpeg" Item:Semantic="Primary" Item:Length="0" Item:Padding="0"/>
+          </rdf:li>
+          <rdf:li rdf:parseType="Resource">
+            <Container:Item
+              Item:Mime="image/jpeg" Item:Semantic="GainMap" Item:Length="{gain_map}"/>
+          </rdf:li>
+          <rdf:li rdf:parseType="Resource">
+            <Container:Item
+              Item:Mime="video/mp4" Item:Semantic="MotionPhoto" Item:Length="24"/>
+          </rdf:li>
+        </rdf:Seq>
+      </Container:Directory>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>"#
+    )
+}
+
+/// The beginning of a film that a phone puts behind a photo.
+const FILM: &[u8] = b"\0\0\0\x18ftypmp42\0\0\0\0isommp42";
+
+#[test]
+fn a_photo_ends_with_its_picture() {
+    let samsung = b"\0\0\x01\x0a\x0e\0\0\0Image_UTC_Data1766476800000SEFH\x6b\0\0\0SEFT";
+
+    // Without the interface, nothing in here can write a GIF.
+    let gif =
+        b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+
+    for (picture, mime) in [
+        (small_image(image::ImageFormat::Jpeg), "image/jpeg"),
+        (small_image(image::ImageFormat::Png), "image/png"),
+        (small_image(image::ImageFormat::WebP), "image/webp"),
+        (gif.to_vec(), "image/gif"),
+    ] {
+        for behind in [&samsung[..], FILM, &[0; 32], b"\xff", b"\xff\xff\xff"] {
+            let photo = [&picture[..], behind].concat();
+            let length = u64::try_from(photo.len()).unwrap();
+            let mut payloads = [
+                UploadPayload::from_bytes(photo.clone(), "photo".into(), mime.into()),
+                UploadPayload::from_reader(Cursor::new(photo), length, "photo".into(), mime.into()),
+            ];
+
+            for payload in &mut payloads {
+                payload.remove_exif().unwrap();
+                assert_eq!(payload_bytes(payload), picture, "{mime}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_hdr_motion_photo_keeps_its_gain_map_and_loses_its_film() {
+    let mut gain_map = small_image(image::ImageFormat::Jpeg);
+    let mut photo = small_image(image::ImageFormat::Jpeg);
+
+    add_jpeg_xmp(&mut gain_map, GOOGLE_SECONDARY_XMP);
+    add_jpeg_xmp(&mut photo, &pixel_xmp(gain_map.len()));
+    photo.splice(2..2, jpeg_segment(0xe1, b"Exif\0\0location"));
+    photo.extend_from_slice(&gain_map);
+    let picture = image::load_from_memory(&photo).unwrap().to_rgba8();
+
+    photo.extend_from_slice(FILM);
+    strip_in_place(&mut photo, MetadataFormat::Jpeg).unwrap();
+    assert_eq!(image::load_from_memory(&photo).unwrap().to_rgba8(), picture);
+    assert!(photo.ends_with(&gain_map));
+
+    let mut expected = small_image(image::ImageFormat::Jpeg);
+
+    // One line, although the phone has written it on many.
+    let packet = format!(
+        concat!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/""#,
+            r#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#""#,
+            r#" xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/""#,
+            r#" xmlns:Container="http://ns.google.com/photos/1.0/container/""#,
+            r#" xmlns:Item="http://ns.google.com/photos/1.0/container/item/">"#,
+            r#"<rdf:RDF><rdf:Description rdf:about="" hdrgm:Version="1.0">"#,
+            r#"<Container:Directory><rdf:Seq><rdf:li rdf:parseType="Resource">"#,
+            r#"<Container:Item Item:Mime="image/jpeg" Item:Semantic="Primary"/></rdf:li>"#,
+            r#"<rdf:li rdf:parseType="Resource">"#,
+            r#"<Container:Item Item:Mime="image/jpeg" Item:Semantic="GainMap" Item:Length="{}"/>"#,
+            r#"</rdf:li></rdf:Seq></Container:Directory></rdf:Description></rdf:RDF></x:xmpmeta>"#
+        ),
+        gain_map.len()
+    );
+
+    add_jpeg_xmp(&mut expected, &packet);
+    expected.extend_from_slice(&gain_map);
+    assert_eq!(photo, expected);
+}
+
+/// Clean a photo as bytes and as a file, or nothing if somebody has to decide about it.
+fn cleaned(photo: &[u8]) -> Option<Vec<u8>> {
+    let length = u64::try_from(photo.len()).unwrap();
+    let [bytes, file] = [
+        UploadPayload::from_bytes(photo.to_vec(), "photo".into(), "image/jpeg".into()),
+        UploadPayload::from_reader(
+            Cursor::new(photo.to_vec()),
+            length,
+            "photo".into(),
+            "image/jpeg".into(),
+        ),
+    ]
+    .map(|mut payload| {
+        let result = payload.remove_exif();
+        let bytes = payload_bytes(&mut payload);
+
+        match result {
+            Ok(()) => Some(bytes),
+
+            Err(error) => {
+                assert!(error.is::<MetadataStays>(), "{error:#}");
+                assert_eq!(bytes, photo);
+
+                None
+            }
+        }
+    });
+
+    assert_eq!(bytes, file);
+    bytes
+}
+
+#[test]
+fn a_second_picture_stays_only_if_it_is_the_gain_map() {
+    let picture = small_image(image::ImageFormat::Jpeg);
+    let mut hdr = picture.clone();
+
+    assert_eq!(cleaned(&[SDR, SDR].concat()), cleaned(SDR));
+    assert_eq!(
+        cleaned(&[&picture[..], &picture, SDR].concat()).as_ref(),
+        Some(&picture)
+    );
+
+    // Some programs tell of the gain map only in the picture before it.
+    add_jpeg_xmp(&mut hdr, &google_primary_xmp(picture.len()));
+    hdr.extend_from_slice(&picture);
+    assert_eq!(cleaned(&hdr).as_ref(), Some(&hdr));
+    assert_eq!(cleaned(&[&hdr[..], SDR].concat()), Some(hdr));
+
+    // Others tell of it only in itself.
+    let clean = cleaned(HDR).unwrap();
+
+    assert_eq!(cleaned(&[HDR, SDR].concat()), Some(clean));
+}
+
+/// The two images of an HDR photo without its table and without metadata.
+fn hdr_images() -> (Vec<u8>, Vec<u8>) {
+    let clean = cleaned(HDR).unwrap();
+    let (tiff, _, gain_map) = mpf_image_locations(&clean);
+    let table_start = tiff - 8;
+    let table_end = tiff - 6 + usize::from(clean[tiff - 6]) * 256 + usize::from(clean[tiff - 5]);
+
+    (
+        [&clean[..table_start], &clean[table_end..gain_map]].concat(),
+        clean[gain_map..].to_vec(),
+    )
+}
+
+#[test]
+fn the_preview_of_a_camera_goes_with_the_table_that_leads_to_it() {
+    let clean = cleaned(HDR).unwrap();
+    let (picture, gain_map) = hdr_images();
+    let (tiff, table, secondary) = mpf_image_locations(&clean);
+    let photo = |between: &[u8]| {
+        let mut photo = [&clean[..secondary], between].concat();
+        let start = u32::try_from(photo.len() - tiff).unwrap();
+
+        write_u32(&mut photo, table + 24, start, false);
+        photo
+    };
+
+    for between in [&[][..], &[0; 6]] {
+        let preview = [&photo(between)[..], SDR].concat();
+
+        assert_eq!(cleaned(&preview).as_ref(), Some(&picture));
+    }
+
+    // Without the gain map the photo would look different.
+    assert_eq!(cleaned(&[photo(&[0; 6]), gain_map].concat()), None);
+}
+
+/// A photo of these images, and a table that leads to them. Its last entries can be `unused`.
+fn photo_with_mpf(images: &[&[u8]], unused: usize) -> Vec<u8> {
+    let count = u32::try_from(images.len()).unwrap();
+    let mut table = b"MPF\0MM\0*\0\0\0\x08\0\x03".to_vec();
+
+    table.extend_from_slice(b"\xb0\0\0\x07\0\0\0\x040100");
+    table.extend_from_slice(b"\xb0\x01\0\x04\0\0\0\x01");
+    table.extend_from_slice(&count.to_be_bytes());
+    table.extend_from_slice(b"\xb0\x02\0\x07");
+    table.extend_from_slice(&(count * 16).to_be_bytes());
+    table.extend_from_slice(&[0, 0, 0, 50, 0, 0, 0, 0]);
+
+    let room = 16 * (images.len() + unused);
+    // The offsets count from behind the first four letters.
+    let after_table = table.len() - 4 + room;
+    let mut offset = after_table + images[0].len() - 2;
+
+    for (index, image) in images.iter().enumerate() {
+        let size = image.len() + if index == 0 { 8 + after_table } else { 0 };
+        let start = if index == 0 { 0 } else { offset };
+
+        table.extend_from_slice(&[0, 3, 0, 0]);
+        table.extend_from_slice(&u32::try_from(size).unwrap().to_be_bytes());
+        table.extend_from_slice(&u32::try_from(start).unwrap().to_be_bytes());
+        table.extend_from_slice(&[0; 4]);
+        offset += if index == 0 { 0 } else { image.len() };
+    }
+
+    table.resize(table.len() + 16 * unused, 0);
+    let mut photo = images.concat();
+
+    photo.splice(2..2, jpeg_segment(0xe2, &table));
+    photo
+}
+
+#[test]
+fn a_preview_beside_the_gain_map_goes_and_the_gain_map_stays() {
+    let (picture, gain_map) = hdr_images();
+
+    for (images, gone) in [
+        (&[&picture[..], SDR, &gain_map][..], 1),
+        (&[&picture, &gain_map, SDR], 1),
+        (&[&picture, SDR, SDR, &gain_map, SDR], 3),
+    ] {
+        let expected = photo_with_mpf(&[&picture, &gain_map], gone);
+        let mut photo = photo_with_mpf(images, 0);
+
+        assert_eq!(cleaned(&photo).as_ref(), Some(&expected));
+
+        // The picture can name the images that belong to it by their numbers.
+        photo[2 + 4 + 4 + 50 + 12..][..4].copy_from_slice(&[0, 2, 0, 3]);
+        assert_eq!(cleaned(&photo).as_ref(), Some(&expected));
+        assert_eq!(cleaned(&expected), Some(expected));
+    }
+
+    // The gain map says that it is the third image, and it is the second one now.
+    let mut number = mpf_attributes(false);
+    let mut numbered = gain_map.clone();
+
+    *number.iter_mut().rfind(|byte| **byte == 2).unwrap() = 3;
+    numbered.splice(2..2, number);
+    assert_eq!(
+        cleaned(&photo_with_mpf(&[&picture, SDR, &numbered], 0)),
+        Some(photo_with_mpf(&[&picture, &gain_map], 1))
+    );
+
+    // Google tells of the gain map in the picture, and how long it is.
+    let (photo, gain_map) = google_hdr_images(&[], "");
+    let picture = photo.strip_suffix(&gain_map[..]).unwrap();
+
+    assert_eq!(
+        cleaned(&[picture, SDR, &gain_map].concat()),
+        cleaned(&photo)
+    );
+}
+
+/// The two images of an HDR photo that tells of its gain map only as ISO 21496-1 wants it.
+fn iso_images() -> [Vec<u8>; 2] {
+    [&[0; 4][..], &[0, 0, 0, 0, 0x40, 1, 2, 3]].map(|numbers| {
+        let mut image = small_image(image::ImageFormat::Jpeg);
+
+        image.splice(2..2, jpeg_segment(0xe2, &[ISO_GAIN_MAP, numbers].concat()));
+        image
+    })
+}
+
+/// Clean HDR photos of Google and Apple, and one after ISO 21496-1.
+fn hdr_photos() -> [Vec<u8>; 3] {
+    let [picture, gain_map] = iso_images();
+
+    [
+        google_hdr_images(&[], "").0,
+        HDR.to_vec(),
+        photo_with_mpf(&[&picture, &gain_map], 0),
+    ]
+    .map(|photo| cleaned(&photo).unwrap())
+}
+
+#[test]
+fn another_photo_goes_with_its_gain_map() {
+    let ordinary = small_image(image::ImageFormat::Jpeg);
+    let hdr = hdr_photos();
+    // A camera has a table as well, and it leads to nothing but its preview.
+    let with_preview = photo_with_mpf(&[&ordinary, SDR], 0);
+
+    for photo in &hdr {
+        assert_eq!(cleaned(photo).as_ref(), Some(photo), "both images stay");
+
+        for picture in [&ordinary, &with_preview] {
+            assert_eq!(
+                cleaned(&[&picture[..], photo].concat()).as_ref(),
+                Some(&ordinary)
+            );
+        }
+
+        for first in &hdr {
+            assert_eq!(
+                cleaned(&[&first[..], photo].concat()).as_ref(),
+                Some(first),
+                "one gain map is enough"
+            );
+        }
+
+        // Nobody can tell what has become of the gain map that the first image speaks of.
+        let mut alone = ordinary.clone();
+
+        add_jpeg_xmp(&mut alone, &google_primary_xmp(9));
+        assert_eq!(cleaned(&[&alone[..], photo].concat()), None);
+        assert_eq!(cleaned(&[&alone[..], &ordinary].concat()), None);
+    }
+}
+
+#[test]
+fn a_picture_without_its_gain_map_does_not_get_that_of_another_photo() {
+    let version = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0"/></rdf:RDF>"#;
+    let ordinary = small_image(image::ImageFormat::Jpeg);
+    let [iso, gain_map] = iso_images();
+    let mut stale = photo_with_mpf(&[&iso, &gain_map], 0);
+
+    stale.truncate(stale.len() - gain_map.len());
+
+    let [without_length, only_version] = [&google_primary_xmp(0), version].map(|xmp| {
+        let mut picture = ordinary.clone();
+
+        add_jpeg_xmp(&mut picture, xmp);
+        cleaned(&picture).unwrap()
+    });
+
+    for photo in hdr_photos() {
+        for (picture, expected) in [
+            (&iso, &iso),
+            (&without_length, &without_length),
+            (&only_version, &only_version),
+            (&stale, &iso),
+        ] {
+            assert_eq!(
+                cleaned(&[&picture[..], &photo].concat()).as_ref(),
+                Some(expected)
+            );
+        }
+
+        // Somebody has to decide if the table of the picture leads to that gain map.
+        let length = u64::try_from(photo.len()).unwrap();
+        let end = jpeg_end(&mut Cursor::new(photo.as_slice()), length, 0).unwrap();
+        let (first, other) = photo.split_at(usize::try_from(end).unwrap());
+
+        assert_eq!(
+            cleaned(&photo_with_mpf(&[&ordinary, first, other], 0)),
+            None
+        );
+    }
+
+    // Only the first image of a photo has a table, whatever else it says.
+    let mut curved = ordinary;
+
+    curved.splice(2..2, jpeg_segment(0xea, b"AROT\0\0\0\0\0\0"));
+    let mut photo = photo_with_mpf(&[&curved, &gain_map], 0);
+
+    assert_eq!(cleaned(&[&iso[..], &photo].concat()).as_ref(), Some(&iso));
+
+    // It stays the first image if nobody can read the table, here for want of its byte order.
+    photo[2 + 4 + 4] = b'X';
+    assert_eq!(cleaned(&[&iso[..], &photo].concat()).as_ref(), Some(&iso));
+
+    // A gain map can say in one place what it is, and in another one only the version.
+    let mut both = gain_map;
+
+    add_jpeg_xmp(&mut both, version);
+    let photo = [&iso[..], &both].concat();
+
+    assert_eq!(cleaned(&photo).as_ref(), Some(&photo));
+}
+
+#[test]
+fn the_first_image_of_another_photo_is_no_gain_map_even_if_the_length_is_right() {
+    let ordinary = small_image(image::ImageFormat::Jpeg);
+    let [iso, gain_map] = iso_images();
+    let mut google = ordinary.clone();
+    let with_table = photo_with_mpf(&[&ordinary, &gain_map], 0);
+
+    add_jpeg_xmp(&mut google, &google_primary_xmp(0));
+
+    for other in [
+        &iso,
+        &cleaned(&google).unwrap(),
+        with_table.strip_suffix(gain_map.as_slice()).unwrap(),
+    ] {
+        let mut picture = ordinary.clone();
+
+        add_jpeg_xmp(&mut picture, &google_primary_xmp(other.len()));
+
+        // Nobody can tell what has become of the gain map that the picture speaks of.
+        assert_eq!(cleaned(&[&picture, other, &gain_map].concat()), None);
+        assert_eq!(cleaned(&[picture.as_slice(), other].concat()), None);
+    }
+}
+
+/// Little-endian, as phones write it: the camera was held upright, and then a location.
+const TURNED: &[u8] = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0location";
+
+/// A WebP file of these chunks behind the picture, with the flags that promise them.
+fn webp(flags: u8, chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let picture = small_image(image::ImageFormat::WebP);
+    let mut webp = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+
+    webp.extend_from_slice(&[flags, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    webp.extend_from_slice(&picture[12..]);
+
+    for (kind, data) in chunks {
+        webp.extend_from_slice(*kind);
+        webp.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+        webp.extend_from_slice(data);
+        webp.resize(webp.len().next_multiple_of(2), 0);
+    }
+
+    let size = u32::try_from(webp.len() - 8).unwrap();
+
+    webp[4..8].copy_from_slice(&size.to_le_bytes());
+    webp
+}
+
+#[test]
+fn a_photo_stays_turned() {
+    let exif = [exif::HEADER, TURNED].concat();
+    let mut jpeg = small_image(image::ImageFormat::Jpeg);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+
+    jpeg.splice(2..2, jpeg_segment(0xe1, &exif));
+    png_chunk(&mut png, b"eXIf", TURNED);
+    let mut png_photo = small_image(image::ImageFormat::Png);
+
+    // Behind the size of the picture.
+    png_photo.splice(33..33, png[8..].iter().copied());
+
+    for (mut photo, format) in [
+        (jpeg, MetadataFormat::Jpeg),
+        (png_photo, MetadataFormat::Png),
+        (
+            webp(0x0c, &[(b"EXIF", TURNED), (b"XMP ", b"location")]),
+            MetadataFormat::Webp,
+        ),
+        (webp(0x08, &[(b"EXIF", &exif)]), MetadataFormat::Webp),
+    ] {
+        for is_changed in [true, false] {
+            assert_eq!(strip_in_place(&mut photo, format).unwrap(), is_changed);
+            let mut decoder = image::ImageReader::new(Cursor::new(photo.as_slice()))
+                .with_guessed_format()
+                .unwrap()
+                .into_decoder()
+                .unwrap();
+
+            assert_eq!(
+                image::ImageDecoder::orientation(&mut decoder).unwrap(),
+                image::metadata::Orientation::Rotate90,
+                "{format:?}"
+            );
+            assert!(!photo.windows(8).any(|part| part == b"location"));
+        }
+
+        if format == MetadataFormat::Webp {
+            assert_eq!(photo[20], 0x08, "there is a turn and no XMP");
+        }
+    }
+}
+
+#[test]
+fn only_known_parts_of_a_picture_stay() {
+    let credentials = b"\0\0\0\x1ajumb\0\0\0\x12jumdc2pa of somebody";
+    let picture = small_image(image::ImageFormat::Jpeg);
+    let numbers = b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0";
+    let colors = b"Adobe\0\x64\0\0\0\0\x01";
+    let kept = [
+        jpeg_segment(0xe0, &[&numbers[..], b"AMPF"].concat()),
+        jpeg_segment(0xe2, b"ICC_PROFILE\0\x01\x01profile"),
+        jpeg_segment(0xe2, b"urn:iso:std:iso:ts:21496:-1\0\0\0\0\0"),
+        jpeg_segment(0xea, b"AROT\0\0\0\0\0\0"),
+        jpeg_segment(0xee, colors),
+    ]
+    .concat();
+    let foreign: Vec<u8> = [
+        (0xe0, &b"JFXX\0\x10a small picture"[..]),
+        (0xe1, b"FLIR\0\x01\0\0heat"),
+        (0xe2, b"FPXR\0places"),
+        (0xe5, b"anything"),
+        (0xe6, b"GoPro\0places"),
+        (0xeb, &[b"JP\0\x01\0\0\0\x01", &credentials[..]].concat()),
+        (0xec, b"Ducky\0\x01\0\x04\0\0\0\x50"),
+        (0xee, b"Adobe"),
+    ]
+    .into_iter()
+    .flat_map(|(marker, data)| jpeg_segment(marker, data))
+    .collect();
+    let jpeg = |segments: &[&[u8]]| [&picture[..2], &segments.concat(), &picture[2..]].concat();
+
+    let mut told = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut clean = told.clone();
+
+    for (kind, is_kept) in [
+        (b"IHDR", true),
+        (b"tIME", false),
+        (b"caBX", false),
+        (b"prVt", false),
+        (b"pHYs", true),
+        (b"mDCV", true),
+        (b"acTL", true),
+        (b"gmAP", true),
+        (b"gdAT", true),
+        (b"IDAT", true),
+        (b"fdAT", true),
+        (b"IEND", true),
+    ] {
+        png_chunk(&mut told, kind, credentials);
+
+        if is_kept {
+            png_chunk(&mut clean, kind, credentials);
+        }
+    }
+
+    for (mut told, clean, format) in [
+        (
+            jpeg(&[&kept, &foreign]),
+            jpeg(&[&kept]),
+            MetadataFormat::Jpeg,
+        ),
+        // A small picture and a rest in segments that are needed.
+        (
+            jpeg(&[
+                &jpeg_segment(0xe0, &[&numbers[..12], &[1, 1, 9, 9, 9]].concat()),
+                &jpeg_segment(0xee, &[&colors[..], b"somebody"].concat()),
+            ]),
+            jpeg(&[&jpeg_segment(0xe0, numbers), &jpeg_segment(0xee, colors)]),
+            MetadataFormat::Jpeg,
+        ),
+        (told, clean, MetadataFormat::Png),
+        (
+            webp(0, &[(b"C2PA", credentials), (b"ABCD", b"anything")]),
+            webp(0, &[]),
+            MetadataFormat::Webp,
+        ),
+    ] {
+        let length = u64::try_from(told.len()).unwrap();
+        let (mut file, _) = strip_to_file(&mut Cursor::new(&told), length, format)
+            .unwrap()
+            .unwrap();
+        let mut streamed = Vec::new();
+
+        file.read_to_end(&mut streamed).unwrap();
+        assert_eq!(streamed, clean, "{format:?}");
+        assert!(strip_in_place(&mut told, format).unwrap());
+        assert_eq!(told, clean, "{format:?}");
+        assert!(!strip_in_place(&mut told, format).unwrap(), "{format:?}");
+    }
+}
+
+#[test]
+fn somebody_decides_about_an_image_that_cannot_be_cleaned() {
+    let xmp = apple_xmp(r"<HDRGainMap:HDRGainMapCurve>2</HDRGainMap:HDRGainMapCurve>");
+
+    for (bytes, mime, words) in [
+        (jpeg_with_xmp(&xmp), "image/jpeg", "this JPEG file"),
+        (b"\x89PNG\r\n\x1a\n\0\0".to_vec(), "", "this PNG file"),
+        (b"BM not a PNG".to_vec(), "image/png", "this PNG file"),
+    ] {
+        let mut payload = UploadPayload::from_bytes(bytes.clone(), "photo".into(), mime.into());
+        let error = payload.remove_exif().unwrap_err();
+        let explained = crate::upload::Explanation::of(error.as_ref());
+
+        assert!(error.is::<MetadataStays>());
+        assert_eq!(
+            explained.words,
+            format!("ShareR cannot remove metadata from {words}")
+        );
+        assert!(explained.details.is_some());
+        assert_eq!(payload_bytes(&mut payload), bytes);
+    }
+}
+
+#[test]
+fn a_drive_that_fails_leads_to_no_question() {
+    struct Broken(Cursor<Vec<u8>>);
+
+    impl Read for Broken {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            if self.0.position() > 16 {
+                return Err(io::Error::other("the drive is gone"));
+            }
+
+            self.0.read(bytes)
+        }
+    }
+
+    impl Seek for Broken {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.0.seek(position)
+        }
+    }
+
+    let photo = [small_image(image::ImageFormat::Jpeg), vec![0; 4096]].concat();
+    let length = u64::try_from(photo.len()).unwrap();
+    let reader = Broken(Cursor::new(photo));
+    let mut payload =
+        UploadPayload::from_reader(reader, length, "photo".into(), "image/jpeg".into());
+    let error = payload.remove_exif().unwrap_err();
+
+    assert!(!error.is::<MetadataStays>());
+    assert!(format!("{error:#}").contains("the drive is gone"));
 }

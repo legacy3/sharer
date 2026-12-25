@@ -22,6 +22,8 @@ use sharer::{
     upload::{UploadRoute, ensure_tls_provider},
 };
 
+mod resolver;
+
 const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 4096;
@@ -106,11 +108,8 @@ fn install_into(
         .prefix(".download-")
         .tempdir_in(directory)?;
     let mut archive = tempfile::tempfile_in(staging.path())?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
 
-    runtime.block_on(download(
+    run_download(download(
         source,
         require_proxy,
         cancelled,
@@ -140,6 +139,20 @@ fn install_into(
     Ok(destination)
 }
 
+fn run_download(operation: impl Future<Output = Result<()>>) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?;
+    let result = runtime.block_on(operation);
+
+    // System DNS may still be running in Tokio's blocking pool after its request
+    // is cancelled. It owns no archive/staging handles; do not wait indefinitely
+    // for it before returning control to the setup dialog.
+    runtime.shutdown_timeout(Duration::from_millis(100));
+    result
+}
+
 async fn download(
     source: &DownloadSource,
     require_proxy: bool,
@@ -149,10 +162,11 @@ async fn download(
 ) -> Result<()> {
     ensure_tls_provider();
     let builder = Client::builder()
+        .dns_resolver(resolver::InstallerResolver)
         .https_only(true)
         .connect_timeout(Duration::from_secs(10))
+        // Only silence ends a download. A slow line may take as long as it needs.
         .read_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(180))
         .user_agent(concat!("ShareR/", env!("CARGO_PKG_VERSION")));
     let builder = match preferred_upload_route(require_proxy)? {
         UploadRoute::Direct => builder,
@@ -178,12 +192,7 @@ async fn download(
         tokio::task::yield_now().await;
     }
 
-    anyhow::ensure!(
-        writer.finish()? == source.sha256,
-        "FFmpeg download checksum did not match; nothing was installed"
-    );
-
-    Ok(())
+    writer.finish(source.sha256)
 }
 
 async fn cancellable<F>(future: F, cancelled: &AtomicBool) -> Result<F::Output>
@@ -199,14 +208,14 @@ where
 
     match select(Box::pin(future), Box::pin(cancellation)).await {
         Either::Left((result, _)) => Ok(result),
-        Either::Right(_) => anyhow::bail!("FFmpeg download cancelled"),
+        Either::Right(_) => anyhow::bail!("FFmpeg download canceled"),
     }
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
     anyhow::ensure!(
         !cancelled.load(Ordering::Acquire),
-        "FFmpeg download cancelled"
+        "FFmpeg download canceled"
     );
 
     Ok(())
@@ -245,13 +254,19 @@ where
         Ok(())
     }
 
-    fn finish(self) -> Result<String> {
+    /// End the download, which is only good with exactly the expected contents.
+    fn finish(self, sha256: &str) -> Result<()> {
         anyhow::ensure!(
             self.length.is_none_or(|length| length == self.total),
             "FFmpeg download was incomplete"
         );
 
-        Ok(hex::encode(self.hash.finalize()))
+        anyhow::ensure!(
+            hex::encode(self.hash.finalize()) == sha256,
+            "FFmpeg download checksum did not match; nothing was installed"
+        );
+
+        Ok(())
     }
 }
 

@@ -1,15 +1,20 @@
 //! Native screenshot and recording capture for each desktop platform.
 
 use std::io::Cursor;
+#[cfg(not(target_os = "macos"))]
+use std::time::Instant;
 
 use anyhow::{Context, Result};
-use image::{DynamicImage, ImageFormat, RgbaImage, imageops};
+#[cfg(any(target_os = "macos", test))]
+use image::imageops;
+use image::{DynamicImage, ImageFormat, RgbaImage};
 use num_traits::ToPrimitive as _;
 
-use crate::{
-    config::{CaptureResolution, ResizeQuality},
-    upload::UploadPayload,
-};
+#[cfg(not(target_os = "macos"))]
+use crate::config::CaptureResolution;
+#[cfg(any(target_os = "macos", test))]
+use crate::config::ResizeQuality;
+use crate::upload::UploadPayload;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -17,34 +22,22 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::RegionCapturer;
 
-/// Return the title of the active capturable window, when the platform exposes one.
-#[must_use]
-pub fn active_window_title() -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        macos::active_window_title()
-    }
+mod frozen;
+mod in_use;
+mod layout;
+mod scrgb;
+mod titles;
+mod ultra_hdr;
+#[cfg(target_os = "linux")]
+mod wayland;
+#[cfg(windows)]
+mod windows;
+#[cfg(target_os = "linux")]
+mod x11;
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        xcap::Window::all()
-            .ok()?
-            .into_iter()
-            .find(|window| window.is_focused().unwrap_or(false))?
-            .title()
-            .ok()
-    }
-}
-
-#[cfg(any(windows, test))]
-const SCRGB_REFERENCE_NITS: f32 = 80.0;
-#[cfg(any(windows, test))]
-const ULTRA_HDR_LINEAR_REFERENCE_NITS: f32 = 203.0;
-
-#[cfg(any(windows, test))]
-fn scrgb_to_ultra_hdr_linear(value: f32) -> f32 {
-    value * (SCRGB_REFERENCE_NITS / ULTRA_HDR_LINEAR_REFERENCE_NITS)
-}
+pub use frozen::{FrozenLight, RegionPixels, ScreenPart};
+pub use in_use::ScreenInUse;
+pub use layout::{DesktopLayout, DisplayLayout};
 
 /// Apply a configured stem while retaining the automatically detected HDR marker.
 #[must_use]
@@ -66,35 +59,44 @@ pub enum CaptureColorMode {
     Sdr,
 }
 
-// Captured previews are cloned once into Slint. Keeping the source previews to 4 MiB therefore
-// bounds the selector's two owned RGBA copies to 8 MiB across every attached display.
-const SELECTOR_SOURCE_PREVIEW_BUDGET_BYTES: u64 = 4 * 1024 * 1024;
+// On macOS, only recordings show the picture, so it does not need every pixel of a large display.
+// 128 MiB keep an 8K display sharp. All of it is released when the selection ends.
+#[cfg(any(target_os = "macos", test))]
+const SELECTOR_SOURCE_PREVIEW_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
+#[cfg(any(target_os = "macos", test))]
 const RGBA8_BYTES_PER_PIXEL: u64 = 4;
+#[cfg(any(target_os = "macos", test))]
+const SELECTOR_PREVIEW_PIXELS: u64 = SELECTOR_SOURCE_PREVIEW_BUDGET_BYTES / RGBA8_BYTES_PER_PIXEL;
 
-/// A bounded desktop preview retained for interactive region selection.
+/// Whether a picture of the desktop has the mouse pointer in it.
+///
+/// The frozen picture of a selection never has it, because the real one moves above it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Pointer {
+    Shown,
+    Hidden,
+}
+
+/// Why nothing is recorded if the displays are others than the ones that were frozen.
+const DISPLAYS_CHANGED: &str = "the displays changed after the region was selected";
+
+/// The user answered a question of the desktop with no. Nothing went wrong.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("the capture was canceled")]
+pub struct Canceled;
+
+/// A display as it was when the selection of a region began.
 #[derive(Debug)]
 pub struct CapturedScreen {
     preview: RgbaImage,
+    /// The size of `preview`, also after somebody took it.
+    extent: (u32, u32),
+    light: Option<FrozenLight>,
     desktop_bounds: DesktopBounds,
     window_regions: Vec<WindowRegion>,
-    #[cfg(windows)]
-    color_mode: CaptureColorMode,
-    #[cfg(windows)]
-    device_name: String,
-}
-
-/// A lightweight recipe for recapturing the chosen display after selection.
-#[derive(Clone, Debug)]
-pub struct SelectedRegionCapture {
-    #[cfg(windows)]
-    desktop_bounds: DesktopBounds,
-    desktop_region: DesktopRegion,
-    #[cfg(windows)]
-    snapped_window: Option<DesktopBounds>,
-    #[cfg(windows)]
-    color_mode: CaptureColorMode,
-    #[cfg(windows)]
-    device_name: String,
+    /// What its Wayland compositor calls the display. Nothing if an X server gave the picture.
+    #[cfg(target_os = "linux")]
+    wayland: Option<WaylandIdentity>,
 }
 
 #[derive(Debug)]
@@ -105,10 +107,118 @@ pub(super) struct WindowRegion {
 }
 
 impl CapturedScreen {
-    /// Return the SDR preview shown by the region selector.
+    fn new(
+        preview: RgbaImage,
+        light: Option<FrozenLight>,
+        desktop_bounds: DesktopBounds,
+        window_regions: Vec<WindowRegion>,
+    ) -> Self {
+        Self {
+            extent: preview.dimensions(),
+            preview,
+            light,
+            desktop_bounds,
+            window_regions,
+            #[cfg(target_os = "linux")]
+            wayland: None,
+        }
+    }
+
+    /// Describe a display from its picture alone, so that a selection can be tested anywhere.
+    ///
+    /// On Linux, a Wayland compositor has given it, which does not name its displays.
+    #[doc(hidden)]
     #[must_use]
-    pub const fn preview(&self) -> &RgbaImage {
-        &self.preview
+    pub fn from_preview(preview: RgbaImage, (x, y): (i32, i32)) -> Self {
+        let (width, height) = preview.dimensions();
+        let desktop_bounds = DesktopBounds {
+            x,
+            y,
+            width,
+            height,
+        };
+
+        Self {
+            #[cfg(target_os = "linux")]
+            wayland: Some(WaylandIdentity {
+                connector: None,
+                place: desktop_bounds,
+            }),
+            ..Self::new(preview, None, desktop_bounds, Vec::new())
+        }
+    }
+
+    /// Describe an HDR display from its light, so that it can be tested anywhere.
+    ///
+    /// `light` returns red, green and blue in scRGB, where ordinary windows have `white`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_light(
+        (width, height): (u32, u32),
+        origin: (i32, i32),
+        white: f32,
+        light: impl Fn(u32, u32) -> [f32; 3],
+    ) -> Self {
+        let light = scrgb::HalfFloats::from_fn(width, height, light);
+        let (preview, light) = FrozenLight::split(light, scrgb::Range::from_white(white));
+
+        Self {
+            light,
+            ..Self::from_preview(preview, origin)
+        }
+    }
+
+    /// Put a window on a display that is described for a test, below all others.
+    ///
+    /// `bounds` are the left and upper edge, the width, and the height as shares.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_window(mut self, title: &str, bounds: [f32; 4]) -> Self {
+        let region = NormalizedRegion::new(bounds);
+
+        if let Ok(region) = normalized_desktop_bounds(self.desktop_bounds, region) {
+            self.window_regions.push(WindowRegion {
+                bounds,
+                desktop_bounds: DesktopBounds {
+                    x: region.x,
+                    y: region.y,
+                    width: region.width,
+                    height: region.height,
+                },
+                title: title.to_owned(),
+            });
+        }
+
+        self
+    }
+
+    /// Hand over the preview pixels, so that showing them does not need a second copy.
+    ///
+    /// They are all pixels of the display on Windows and Linux. On macOS they can be fewer.
+    #[must_use]
+    pub fn take_preview(&mut self) -> RgbaImage {
+        std::mem::take(&mut self.preview)
+    }
+
+    /// Hand over what an HDR display showed beyond the preview, if there was anything.
+    #[must_use]
+    pub const fn take_light(&mut self) -> Option<FrozenLight> {
+        self.light.take()
+    }
+
+    /// Find a selection in the pixels of the preview and of the light.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the selected rectangle is empty.
+    pub fn part(&self, region: NormalizedRegion) -> Result<ScreenPart> {
+        let region = self.desktop_region(region)?.bounds();
+        let (width, height) = self.extent;
+
+        Ok(ScreenPart {
+            crop: exact_window_bounds(self.desktop_bounds, region, width, height)?,
+            extent: self.extent,
+        })
     }
 
     /// Return the logical size used to present the selector on the desktop.
@@ -123,10 +233,46 @@ impl CapturedScreen {
         (self.desktop_bounds.x, self.desktop_bounds.y)
     }
 
-    /// Return the topmost visible window rectangle under a normalized point.
+    /// Return how large the display is in units of its Wayland compositor.
+    ///
+    /// Windows are placed with them. They are no pixels where the display has a scale.
+    #[cfg(target_os = "linux")]
     #[must_use]
-    pub fn window_region_at(&self, point: [f32; 2]) -> Option<[f32; 4]> {
-        window_region_at(&self.window_regions, point)
+    pub fn units(&self) -> Option<(u32, u32)> {
+        let place = self.wayland.as_ref()?.place;
+
+        Some((place.width, place.height))
+    }
+
+    /// Return left, top, width, and height of a region in [`Self::units`].
+    ///
+    /// They count from the corner of the display. The whole region is always inside.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn region_in_units(&self, region: DesktopRegion) -> Option<[u32; 4]> {
+        let (across, down) = self.units()?;
+        let bounds = self.desktop_bounds;
+        let left = region.x.checked_sub(bounds.x)?.to_u32()?;
+        let top = region.y.checked_sub(bounds.y)?.to_u32()?;
+        let (left, width) = in_units(left, region.width, bounds.width, across)?;
+        let (top, height) = in_units(top, region.height, bounds.height, down)?;
+
+        Some([left, top, width, height])
+    }
+
+    /// Return the connector of the display, such as `DP-1`, if a Wayland compositor named it.
+    ///
+    /// Positions say nothing there. The compositor may report the same one for every display.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn connector(&self) -> Option<&str> {
+        self.wayland.as_ref()?.connector.as_deref()
+    }
+
+    /// Whether a click can take a window, or only the whole display.
+    #[must_use]
+    pub const fn offers_windows(&self) -> bool {
+        !self.window_regions.is_empty()
     }
 
     /// Return the topmost visible window rectangle and title under a normalized point.
@@ -142,10 +288,11 @@ impl CapturedScreen {
         selection_region_at(&self.window_regions, point)
     }
 
-    /// Return the title of a snapped window selection.
+    /// Return the title of the window that a selection shows, if it is about one.
     #[must_use]
     pub fn window_title_for_region(&self, selected: NormalizedRegion) -> Option<&str> {
         self.snapped_window(selected)
+            .or_else(|| titles::window_filling(&self.window_regions, selected))
             .map(|window| window.title.as_str())
     }
 
@@ -169,30 +316,17 @@ impl CapturedScreen {
         })
     }
 
-    /// Prepare a small, sendable recipe for a one-shot recapture after selector windows close.
+    /// Convert a normalized selection into what a recording has to find again.
     ///
     /// # Errors
     ///
     /// Returns an error when the selected rectangle is empty.
-    pub fn selected_region_capture(
-        &self,
-        region: NormalizedRegion,
-    ) -> Result<SelectedRegionCapture> {
-        #[cfg(windows)]
-        let snapped_window = self
-            .snapped_window(region)
-            .map(|window| window.desktop_bounds);
-
-        Ok(SelectedRegionCapture {
-            #[cfg(windows)]
-            desktop_bounds: self.desktop_bounds,
-            desktop_region: self.desktop_region(region)?,
-            #[cfg(windows)]
-            snapped_window,
-            #[cfg(windows)]
-            color_mode: self.color_mode,
-            #[cfg(windows)]
-            device_name: self.device_name.clone(),
+    pub fn chosen_region(&self, region: NormalizedRegion) -> Result<ChosenRegion> {
+        Ok(ChosenRegion {
+            region: self.desktop_region(region)?,
+            display: self.desktop_bounds,
+            #[cfg(target_os = "linux")]
+            wayland: self.wayland.clone(),
         })
     }
 
@@ -210,36 +344,6 @@ impl CapturedScreen {
     }
 }
 
-#[cfg(windows)]
-impl SelectedRegionCapture {
-    fn crop_bounds(&self, image_width: u32, image_height: u32) -> Result<CropBounds> {
-        if let Some(window) = self.snapped_window {
-            return exact_window_bounds(self.desktop_bounds, window, image_width, image_height);
-        }
-
-        let relative_x = self.desktop_region.x.saturating_sub(self.desktop_bounds.x);
-        let relative_y = self.desktop_region.y.saturating_sub(self.desktop_bounds.y);
-        let logical = DesktopBounds {
-            x: relative_x,
-            y: relative_y,
-            width: self.desktop_region.width,
-            height: self.desktop_region.height,
-        };
-
-        exact_window_bounds(
-            DesktopBounds {
-                x: 0,
-                y: 0,
-                width: self.desktop_bounds.width,
-                height: self.desktop_bounds.height,
-            },
-            logical,
-            image_width,
-            image_height,
-        )
-    }
-}
-
 /// A selected rectangle in logical virtual-desktop coordinates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DesktopRegion {
@@ -247,6 +351,44 @@ pub struct DesktopRegion {
     y: i32,
     width: u32,
     height: u32,
+}
+
+/// A region to record, and the display on which somebody has chosen it.
+///
+/// The recorder asks for the displays once more. By then another one can lie at the same place.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChosenRegion {
+    region: DesktopRegion,
+    display: DesktopBounds,
+    /// The display at its Wayland compositor. Without one, an X server gave the picture.
+    ///
+    /// Only the same side may record it.
+    /// A compositor in a window of an X11 desktop can have a display of the same place and size.
+    #[cfg(target_os = "linux")]
+    wayland: Option<WaylandIdentity>,
+}
+
+impl ChosenRegion {
+    /// Return the region in virtual-desktop coordinates.
+    #[must_use]
+    pub const fn region(&self) -> DesktopRegion {
+        self.region
+    }
+
+    /// Whether a display lies where the one of the region did, and is as large.
+    fn is_on(&self, display: DesktopBounds) -> bool {
+        display == self.display
+    }
+}
+
+/// What it takes to find a display again at its Wayland compositor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg(target_os = "linux")]
+struct WaylandIdentity {
+    /// The connector, for example `DP-1`. Nothing if the compositor gives no names.
+    connector: Option<String>,
+    /// Where the display is and how large, in units of the compositor. They are no pixels.
+    place: DesktopBounds,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -261,72 +403,158 @@ pub(super) struct DesktopBounds {
 #[derive(Debug)]
 #[cfg(not(target_os = "macos"))]
 pub struct RegionCapturer {
-    monitor: xcap::Monitor,
-    x: u32,
-    y: u32,
+    source: RegionSource,
     width: u32,
     height: u32,
 }
 
+#[derive(Debug)]
+#[cfg(not(target_os = "macos"))]
+enum RegionSource {
+    #[cfg(windows)]
+    Windows(Box<windows::Film>),
+
+    /// An X server that `ShareR` cannot read itself.
+    #[cfg(target_os = "linux")]
+    Monitor {
+        monitor: xcap::Monitor,
+        x: u32,
+        y: u32,
+    },
+
+    /// Exact on displays with a scale. The connection stays open between frames.
+    #[cfg(target_os = "linux")]
+    X11 {
+        desktop: Box<x11::Desktop>,
+        region: DesktopRegion,
+        pointer: Pointer,
+    },
+
+    #[cfg(target_os = "linux")]
+    Wayland(Box<wayland::Film>),
+}
+
 #[cfg(not(target_os = "macos"))]
 impl RegionCapturer {
-    /// Prepare repeated capture of a selected desktop region.
+    /// Prepare repeated capture of a selected desktop region, with a bounded frame size.
+    ///
+    /// `shows_pointer` puts the mouse pointer into every frame.
+    /// `now` tells how much time passes between the frames.
     ///
     /// # Errors
     ///
-    /// Returns an error when the region does not fit on an available monitor.
-    pub fn new(region: DesktopRegion, capture_resolution: CaptureResolution) -> Result<Self> {
+    /// Returns an error when the region is too large, or when its display has changed.
+    pub fn new(
+        chosen: &ChosenRegion,
+        capture_resolution: CaptureResolution,
+        shows_pointer: bool,
+        now: fn() -> Instant,
+    ) -> Result<Self> {
         let _ = capture_resolution;
-        let monitor = xcap::Monitor::from_point(region.x, region.y)
-            .context("failed to find the recording display")?;
-        let monitor_x = monitor.x().context("failed to read display position")?;
-        let monitor_y = monitor.y().context("failed to read display position")?;
-        let x = u32::try_from(region.x.saturating_sub(monitor_x))
-            .context("recording starts outside its display")?;
-        let y = u32::try_from(region.y.saturating_sub(monitor_y))
-            .context("recording starts outside its display")?;
-        let monitor_width = monitor.width().context("failed to read display width")?;
-        let monitor_height = monitor.height().context("failed to read display height")?;
+        #[cfg(not(windows))]
+        let _ = now;
 
-        anyhow::ensure!(
-            x.saturating_add(region.width) <= monitor_width
-                && y.saturating_add(region.height) <= monitor_height,
-            "recording region crosses a display boundary"
-        );
+        let region = chosen.region;
+        let pointer = if shows_pointer {
+            Pointer::Shown
+        } else {
+            Pointer::Hidden
+        };
+
+        recording_frame_bytes((region.width, region.height))?;
+
+        #[cfg(target_os = "linux")]
+        if chosen.wayland.is_some() {
+            let session = wayland::Session::connect().context(DISPLAYS_CHANGED)?;
+
+            return Ok(Self {
+                source: RegionSource::Wayland(Box::new(session.record(chosen, pointer)?)),
+                width: region.width,
+                height: region.height,
+            });
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(desktop) = x11::Desktop::connect() {
+            anyhow::ensure!(desktop.still_has(chosen)?, DISPLAYS_CHANGED);
+
+            return Ok(Self {
+                source: RegionSource::X11 {
+                    desktop: Box::new(desktop),
+                    region,
+                    pointer,
+                },
+                width: region.width,
+                height: region.height,
+            });
+        }
+
+        // In a Wayland session `xcap` would ask a compositor, and not the X server.
+        #[cfg(target_os = "linux")]
+        anyhow::ensure!(!x11::is_wayland(), DISPLAYS_CHANGED);
+
+        let monitor = xcap::Monitor::from_point(region.x, region.y).context(DISPLAYS_CHANGED)?;
+        let bounds = monitor_bounds(&monitor)?;
+
+        anyhow::ensure!(chosen.is_on(bounds), DISPLAYS_CHANGED);
+
+        let x = u32::try_from(region.x.saturating_sub(bounds.x))
+            .context("recording starts outside its display")?;
+        let y = u32::try_from(region.y.saturating_sub(bounds.y))
+            .context("recording starts outside its display")?;
+
+        #[cfg(windows)]
+        let source = {
+            let device = monitor.name().context("the display has no name")?;
+            let part = CropBounds {
+                x,
+                y,
+                width: region.width,
+                height: region.height,
+            };
+
+            RegionSource::Windows(Box::new(windows::Film::open(&device, part, pointer, now)?))
+        };
+        #[cfg(target_os = "linux")]
+        let source = RegionSource::Monitor { monitor, x, y };
 
         Ok(Self {
-            monitor,
-            x,
-            y,
+            source,
             width: region.width,
             height: region.height,
         })
     }
 
-    /// Prepare repeated recording with a bounded physical frame size.
+    /// Capture one RGBA frame, or nothing if it would be the last one again.
     ///
-    /// # Errors
-    ///
-    /// Returns an error when the region is too large for recording or cannot be captured.
-    pub fn new_for_recording(
-        region: DesktopRegion,
-        capture_resolution: CaptureResolution,
-    ) -> Result<Self> {
-        recording_frame_bytes((region.width, region.height))?;
-
-        Self::new(region, capture_resolution)
-    }
-
-    /// Capture one RGBA frame.
+    /// Not every platform knows that something has changed. Then the same frame can come twice.
     ///
     /// # Errors
     ///
     /// Returns an error when the platform cannot capture the selected pixels.
-    pub fn capture_rgba(&self) -> Result<Vec<u8>> {
-        self.monitor
-            .capture_region(self.x, self.y, self.width, self.height)
-            .map(image::RgbaImage::into_raw)
-            .context("failed to capture a recording frame")
+    pub fn capture_rgba(&mut self) -> Result<Option<Vec<u8>>> {
+        let picture = match &mut self.source {
+            #[cfg(windows)]
+            RegionSource::Windows(film) => film.capture(),
+
+            #[cfg(target_os = "linux")]
+            RegionSource::Monitor { monitor, x, y } => monitor
+                .capture_region(*x, *y, self.width, self.height)
+                .map(Some)
+                .context("the display could not be captured"),
+
+            #[cfg(target_os = "linux")]
+            RegionSource::X11 {
+                desktop,
+                region,
+                pointer,
+            } => desktop.capture(*region, *pointer).map(Some),
+
+            #[cfg(target_os = "linux")]
+            RegionSource::Wayland(film) => film.capture().map(Some),
+        }?;
+
+        Ok(picture.map(RgbaImage::into_raw))
     }
 
     /// Return the physical pixel dimensions emitted by this capture source.
@@ -352,7 +580,7 @@ pub fn recording_frame_bytes(dimensions: (u32, u32)) -> Result<usize> {
     );
     anyhow::ensure!(
         dimensions.0 <= 16_383 && dimensions.1 <= 16_383,
-        "recording region exceeds WebP's 16383-pixel dimension limit"
+        "Too large to record. At most 16,383 pixels on each side"
     );
     let bytes = u64::from(dimensions.0)
         .checked_mul(u64::from(dimensions.1))
@@ -361,7 +589,7 @@ pub fn recording_frame_bytes(dimensions: (u32, u32)) -> Result<usize> {
 
     anyhow::ensure!(
         bytes <= 32 * 1024 * 1024,
-        "recording region exceeds the 32 MiB frame limit; select a smaller region or logical resolution"
+        "Too large to record. At most 3840 \u{d7} 2160, or another shape with 8.3 million pixels"
     );
 
     usize::try_from(bytes).context("recording region is too large")
@@ -400,6 +628,15 @@ impl DesktopRegion {
     pub const fn height(self) -> u32 {
         self.height
     }
+
+    const fn bounds(self) -> DesktopBounds {
+        DesktopBounds {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+        }
+    }
 }
 
 /// Rectangle in normalized desktop coordinates.
@@ -424,208 +661,174 @@ impl NormalizedRegion {
     }
 }
 
-/// Capture the primary display.
-///
-/// Windows detects extended-range pixels in a 16-bit-float compositor frame.
-/// HDR frames become backwards-compatible Ultra HDR JPEGs.
-/// SDR frames and other platforms use RGBA PNGs.
-/// Ordinary viewers see a tone-mapped base image while gain-map-aware viewers restore the range.
+/// Reject recording where the desktop gives no pictures without asking each time.
 ///
 /// # Errors
 ///
-/// Returns an error when display capture or encoding fails.
-pub fn primary_monitor(
-    color_mode: CaptureColorMode,
-    capture_resolution: CaptureResolution,
-    resize_quality: ResizeQuality,
-) -> Result<UploadPayload> {
-    #[cfg(windows)]
-    {
-        let _ = capture_resolution;
-        let _ = resize_quality;
-
-        windows_hdr::capture_primary(color_mode)
-    }
-
-    #[cfg(target_os = "macos")]
-    return macos::capture_primary(color_mode, capture_resolution, resize_quality);
-
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        let _ = color_mode;
-        let _ = capture_resolution;
-        let _ = resize_quality;
-        let monitor = primary_monitor_handle()?;
-        let image = monitor
-            .capture_image()
-            .context("failed to capture the primary display")?;
-
-        encode_sdr_png(image, "screenshot.png")
-    }
-}
-
-/// Reject repeated-capture recording on native Wayland.
-///
-/// # Errors
-///
-/// Returns an error when region recording is requested from native Wayland on Linux.
+/// Returns an error on Wayland if the compositor does not copy displays into memory itself.
 pub fn ensure_recording_supported() -> Result<()> {
     #[cfg(target_os = "linux")]
     anyhow::ensure!(
-        std::env::var_os("XDG_SESSION_TYPE")
-            .is_none_or(|session| !session.eq_ignore_ascii_case("wayland")),
-        "region recording currently requires an X11 session on Linux"
+        wayland::Session::connect()
+            .map_or_else(|| !x11::is_wayland(), |session| session.can_record()),
+        "recording needs an X11 session on this desktop"
     );
 
     Ok(())
 }
 
-/// Capture every display for interactive region selection.
+/// Whether the system lets this process see the screen.
 ///
-/// # Errors
-///
-/// Returns an error when a display is unavailable or capture fails.
-pub fn capture_region_sources(
-    color_mode: CaptureColorMode,
-    capture_resolution: CaptureResolution,
-) -> Result<Vec<CapturedScreen>> {
-    #[cfg(target_os = "macos")]
-    return macos::capture_region_source(
-        color_mode,
-        capture_resolution,
-        selector_preview_pixel_budget(1),
-    )
-    .map(|screen| vec![screen]);
+/// macOS asks the user the first time. A later yes counts from the next start on.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn has_screen_access() -> bool {
+    let access = core_graphics::access::ScreenCaptureAccess;
 
-    #[cfg(not(target_os = "macos"))]
-    let monitors = xcap::Monitor::all().context("failed to enumerate displays")?;
-    #[cfg(not(target_os = "macos"))]
-    let windows = xcap::Window::all().context("failed to enumerate capturable windows")?;
-    #[cfg(not(target_os = "macos"))]
-    let preview_pixel_budget = selector_preview_pixel_budget(monitors.len());
-
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    let _ = color_mode;
-    #[cfg(not(target_os = "macos"))]
-    let _ = capture_resolution;
-
-    #[cfg(windows)]
-    {
-        // Capture displays serially as RGBA8. A full native frame is transient and is reduced to
-        // its budgeted selector preview before the next display is captured. HDR capture is
-        // deferred until the chosen display and output bounds are known.
-        let screens = monitors
-            .into_iter()
-            .map(|monitor| {
-                let device_name = monitor.name().context("failed to read display name")?;
-                let desktop_bounds = monitor_bounds(&monitor)?;
-                let window_regions = visible_window_regions(&windows, desktop_bounds);
-                let preview = monitor
-                    .capture_image()
-                    .context("failed to capture display preview")?;
-                let preview = bounded_selector_preview(preview, preview_pixel_budget);
-
-                Ok(CapturedScreen {
-                    preview,
-                    desktop_bounds,
-                    window_regions,
-                    color_mode,
-                    device_name,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        anyhow::ensure!(!screens.is_empty(), "failed to find a display");
-        Ok(screens)
-    }
-
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        let screens = monitors
-            .into_iter()
-            .map(|monitor| {
-                let desktop_bounds = monitor_bounds(&monitor)?;
-                let window_regions = visible_window_regions(&windows, desktop_bounds);
-                let preview = monitor
-                    .capture_image()
-                    .context("failed to capture display")?;
-                let preview = bounded_selector_preview(preview, preview_pixel_budget);
-
-                Ok(CapturedScreen {
-                    preview,
-                    desktop_bounds,
-                    window_regions,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        anyhow::ensure!(!screens.is_empty(), "failed to find a display");
-        Ok(screens)
-    }
+    access.preflight() || access.request()
 }
 
-/// Recapture the chosen display and encode the region selected from a bounded preview.
+/// Whether the system lets this process see the screen.
 ///
-/// The selector components must be released before this function runs.
-/// This keeps selector and native capture buffers in separate memory phases.
-/// The output reflects the desktop at click time rather than the earlier selector preview.
+/// Only macOS decides that before a capture.
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+pub const fn has_screen_access() -> bool {
+    true
+}
+
+/// Freeze the desktop, so that somebody can choose a region of it.
+///
+/// This waits for every display, and it can ask for permission on Wayland.
 ///
 /// # Errors
 ///
-/// Returns an error if the selected display is unavailable or capture/encoding fails.
-pub fn capture_selected_region(
-    selection: &SelectedRegionCapture,
-    capture_resolution: CaptureResolution,
-    resize_quality: ResizeQuality,
-) -> Result<UploadPayload> {
-    #[cfg(windows)]
-    {
-        let _ = capture_resolution;
-        let _ = resize_quality;
+/// Returns an error when a display delivers no picture or none is connected.
+pub fn freeze_displays() -> Result<Vec<CapturedScreen>> {
+    #[cfg(target_os = "macos")]
+    let screens = vec![macos::capture_region_source(SELECTOR_PREVIEW_PIXELS)?];
+    #[cfg(not(target_os = "macos"))]
+    let screens = freeze_monitors()?;
 
-        if selection.color_mode == CaptureColorMode::Sdr {
-            return capture_selected_sdr(selection);
+    anyhow::ensure!(!screens.is_empty(), "no display is connected");
+    Ok(screens)
+}
+
+// The pictures come first everywhere, because they should show the moment of the shortcut.
+// The windows only say what can be chosen with one click.
+#[cfg(target_os = "linux")]
+fn freeze_monitors() -> Result<Vec<CapturedScreen>> {
+    if let Some(session) = wayland::Session::connect() {
+        return freeze_wayland(session);
+    }
+
+    let desktop = x11::Desktop::connect();
+    let mut frozen = Vec::new();
+
+    for monitor in all_monitors()? {
+        let bounds = display_bounds(desktop.as_ref(), &monitor)?;
+        let picture = match &desktop {
+            Some(desktop) => desktop.capture(DesktopRegion::from_bounds(bounds), Pointer::Hidden),
+            None => monitor.capture_image().map_err(anyhow::Error::from),
         }
+        .with_context(|| not_captured(monitor.friendly_name().ok()))?;
 
-        let monitor = windows_capture::monitor::Monitor::enumerate()
-            .context("failed to enumerate Windows displays")?
-            .into_iter()
-            .find(|monitor| {
-                monitor.device_name().ok().as_deref() == Some(selection.device_name.as_str())
-            })
-            .with_context(|| {
-                format!("selected display {} is unavailable", selection.device_name)
-            })?;
-        let frame = windows_hdr::capture_frame(monitor)?;
-        let bounds = selection.crop_bounds(frame.width, frame.height)?;
-
-        windows_hdr::encode_region(frame, bounds)
+        frozen.push((bounds, picture));
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        macos::capture_selected_region(selection.desktop_region, capture_resolution, resize_quality)
-    }
+    let windows = all_windows()?;
 
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        let _ = capture_resolution;
-        let _ = resize_quality;
+    Ok(frozen
+        .into_iter()
+        .map(|(bounds, picture)| {
+            let regions = visible_window_regions(&windows, bounds, |window| {
+                visible_bounds(desktop.as_ref(), window)
+            });
 
-        capture_selected_sdr(selection)
-    }
+            CapturedScreen::new(picture, None, bounds, regions)
+        })
+        .collect())
 }
 
-const fn selector_preview_pixel_budget(display_count: usize) -> u64 {
-    let displays = if display_count == 0 {
-        1
-    } else {
-        display_count as u64
-    };
+/// Change a distance and a length from pixels to units.
+///
+/// The length is rather too long than too short.
+#[cfg(target_os = "linux")]
+fn in_units(start: u32, length: u32, pixels: u32, units: u32) -> Option<(u32, u32)> {
+    let pixels = u64::from(pixels.max(1));
+    let share = |along: u64| along.saturating_mul(units.into());
+    let end = share(u64::from(start) + u64::from(length)).div_ceil(pixels);
+    let start = share(start.into()) / pixels;
 
-    SELECTOR_SOURCE_PREVIEW_BUDGET_BYTES / RGBA8_BYTES_PER_PIXEL / displays
+    Some((start.to_u32()?, (end - start).to_u32()?))
 }
 
+/// Ask the compositor itself, which knows how many pixels a scaled display has.
+#[cfg(target_os = "linux")]
+fn freeze_wayland(mut session: wayland::Session) -> Result<Vec<CapturedScreen>> {
+    let displays = session.capture()?;
+
+    Ok(displays
+        .into_iter()
+        .map(|display| {
+            let regions = wayland::window_regions(&display);
+
+            CapturedScreen {
+                wayland: Some(display.identity),
+                ..CapturedScreen::new(display.picture, None, display.bounds, regions)
+            }
+        })
+        .collect())
+}
+
+#[cfg(windows)]
+fn freeze_monitors() -> Result<Vec<CapturedScreen>> {
+    let (devices, bounds): (Vec<_>, Vec<_>) = all_monitors()?
+        .iter()
+        .map(|monitor| {
+            let device = monitor.name().context("a display has no name")?;
+
+            Ok((device, monitor_bounds(monitor)?))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    let exposures = windows::expose(&devices)?;
+    let windows = all_windows()?;
+
+    exposures
+        .into_iter()
+        .zip(bounds)
+        .map(|(exposure, bounds)| {
+            let (picture, light) = exposure.develop()?;
+            let regions =
+                visible_window_regions(&windows, bounds, |window| window_bounds(window).ok());
+
+            Ok(CapturedScreen::new(picture, light, bounds, regions))
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn all_monitors() -> Result<Vec<xcap::Monitor>> {
+    xcap::Monitor::all().context("failed to enumerate displays")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn all_windows() -> Result<Vec<xcap::Window>> {
+    xcap::Window::all().context("failed to enumerate capturable windows")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn not_captured(display: Option<String>) -> String {
+    let display = display
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "The display".to_owned());
+
+    format!("{display} could not be captured")
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn bounded_selector_dimensions(width: u32, height: u32, max_pixels: u64) -> (u32, u32) {
     let source_pixels = u64::from(width) * u64::from(height);
 
@@ -652,6 +855,7 @@ fn bounded_selector_dimensions(width: u32, height: u32, max_pixels: u64) -> (u32
     (target_width, target_height)
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn bounded_selector_preview(image: RgbaImage, max_pixels: u64) -> RgbaImage {
     let dimensions = bounded_selector_dimensions(image.width(), image.height(), max_pixels);
 
@@ -660,36 +864,6 @@ fn bounded_selector_preview(image: RgbaImage, max_pixels: u64) -> RgbaImage {
     } else {
         imageops::thumbnail(&image, dimensions.0, dimensions.1)
     }
-}
-
-#[cfg(test)]
-const fn selector_owned_bytes(preview_pixels: u64) -> u64 {
-    // One capture-module RGBA preview plus one Slint SharedPixelBuffer clone.
-    preview_pixels * RGBA8_BYTES_PER_PIXEL * 2
-}
-
-#[cfg(not(target_os = "macos"))]
-fn capture_selected_sdr(selection: &SelectedRegionCapture) -> Result<UploadPayload> {
-    let capturer = RegionCapturer::new(selection.desktop_region, CaptureResolution::Native)?;
-    let (width, height) = capturer.dimensions();
-    let pixels = capturer.capture_rgba()?;
-    let image = RgbaImage::from_raw(width, height, pixels)
-        .context("capture backend returned invalid region dimensions")?;
-
-    encode_sdr_png(image, "region.png")
-}
-
-/// Crop a normalized selection and encode it as PNG.
-///
-/// # Errors
-///
-/// Returns an error if the selection is empty or encoding fails.
-pub fn crop_region(image: &RgbaImage, region: NormalizedRegion) -> Result<UploadPayload> {
-    let bounds = normalized_bounds(image, region)?;
-    let cropped =
-        imageops::crop_imm(image, bounds.x, bounds.y, bounds.width, bounds.height).to_image();
-
-    encode_sdr_png(cropped, "region.png")
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -703,6 +877,7 @@ fn resize_rgba(image: &RgbaImage, width: u32, height: u32, quality: ResizeQualit
     imageops::resize(image, width, height, filter)
 }
 
+/// A rectangle in the pixels of one picture.
 #[derive(Clone, Copy, Debug)]
 struct CropBounds {
     x: u32,
@@ -711,20 +886,14 @@ struct CropBounds {
     height: u32,
 }
 
-#[cfg(all(not(windows), not(target_os = "macos")))]
-fn primary_monitor_handle() -> Result<xcap::Monitor> {
-    let monitors = xcap::Monitor::all().context("failed to enumerate displays")?;
-
-    for monitor in monitors {
-        if monitor
-            .is_primary()
-            .context("failed to identify the primary display")?
-        {
-            return Ok(monitor);
-        }
-    }
-
-    anyhow::bail!("failed to find the primary display")
+/// The pixels of one picture in memory that belongs to somebody else.
+#[derive(Clone, Copy, Debug)]
+struct Lines<'a> {
+    width: u32,
+    height: u32,
+    bytes: &'a [u8],
+    /// How many bytes lie between the beginnings of two lines.
+    stride: usize,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -737,6 +906,18 @@ fn monitor_bounds(monitor: &xcap::Monitor) -> Result<DesktopBounds> {
     })
 }
 
+/// A display in all its pixels. `desktop` is the one of an X server, if there is one.
+#[cfg(target_os = "linux")]
+fn display_bounds(
+    desktop: Option<&x11::Desktop>,
+    monitor: &xcap::Monitor,
+) -> Result<DesktopBounds> {
+    match desktop {
+        Some(desktop) => desktop.bounds(monitor.id().context("a display has no number")?),
+        None => monitor_bounds(monitor),
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 fn window_bounds(window: &xcap::Window) -> Result<DesktopBounds> {
     Ok(DesktopBounds {
@@ -744,6 +925,18 @@ fn window_bounds(window: &xcap::Window) -> Result<DesktopBounds> {
         y: window.y().context("failed to read window position")?,
         width: window.width().context("failed to read window width")?,
         height: window.height().context("failed to read window height")?,
+    })
+}
+
+/// A window as somebody sees it. `desktop` is the one of an X server, if there is one.
+#[cfg(target_os = "linux")]
+fn visible_bounds(desktop: Option<&x11::Desktop>, window: &xcap::Window) -> Option<DesktopBounds> {
+    let bounds = window_bounds(window).ok()?;
+
+    // The desktop of an X server knows the title bars, which `xcap` leaves out.
+    Some(match (desktop, window.id()) {
+        (Some(desktop), Ok(id)) => desktop.visible_bounds(id, bounds),
+        _ => bounds,
     })
 }
 
@@ -769,6 +962,7 @@ pub(super) fn intersect_bounds(left: DesktopBounds, right: DesktopBounds) -> Opt
 fn visible_window_regions(
     windows: &[xcap::Window],
     desktop_bounds: DesktopBounds,
+    bounds_of: impl Fn(&xcap::Window) -> Option<DesktopBounds>,
 ) -> Vec<WindowRegion> {
     let Some(desktop_width) = desktop_bounds.width.to_f32() else {
         return Vec::new();
@@ -786,8 +980,7 @@ fn visible_window_regions(
                 .then_some((window, title))
         })
         .filter_map(|(window, title)| {
-            intersect_bounds(window_bounds(window).ok()?, desktop_bounds)
-                .map(|bounds| (bounds, title))
+            intersect_bounds(bounds_of(window)?, desktop_bounds).map(|bounds| (bounds, title))
         })
         .filter_map(|(bounds, title)| {
             let x = (bounds.x - desktop_bounds.x).to_f32()? / desktop_width;
@@ -825,7 +1018,7 @@ fn is_snap_candidate_title(title: &str) -> bool {
     reason = "Windows exposes window styles and class names through raw HWND queries"
 )]
 fn is_native_overlay(window: &xcap::Window) -> bool {
-    use windows::Win32::{
+    use ::windows::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, WINDOW_EX_STYLE},
     };
@@ -852,8 +1045,8 @@ fn is_native_overlay(window: &xcap::Window) -> bool {
 }
 
 #[cfg(windows)]
-fn is_overlay_style(style: windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW};
+fn is_overlay_style(style: ::windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE) -> bool {
+    use ::windows::Win32::UI::WindowsAndMessaging::{WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW};
 
     style.contains(WS_EX_TOOLWINDOW) && style.contains(WS_EX_NOACTIVATE)
 }
@@ -927,7 +1120,6 @@ fn normalized_desktop_bounds(
     })
 }
 
-#[cfg(any(windows, test))]
 fn exact_window_bounds(
     desktop: DesktopBounds,
     window: DesktopBounds,
@@ -963,7 +1155,6 @@ fn exact_window_bounds(
     })
 }
 
-#[cfg(any(windows, test))]
 fn scale_coordinate(value: u32, source_extent: u32, target_extent: u32) -> Result<u32> {
     anyhow::ensure!(source_extent > 0, "captured display has an empty extent");
 
@@ -973,46 +1164,6 @@ fn scale_coordinate(value: u32, source_extent: u32, target_extent: u32) -> Resul
     u32::try_from(scaled)
         .context("scaled window coordinate is too large")
         .map(|coordinate| coordinate.min(target_extent))
-}
-
-fn normalized_bounds(image: &RgbaImage, region: NormalizedRegion) -> Result<CropBounds> {
-    normalized_bounds_dimensions(image.width(), image.height(), region)
-}
-
-fn normalized_bounds_dimensions(
-    image_width: u32,
-    image_height: u32,
-    region: NormalizedRegion,
-) -> Result<CropBounds> {
-    let image_width_float = image_width.to_f32().context("image width is too large")?;
-    let image_height_float = image_height.to_f32().context("image height is too large")?;
-    let x = (region.x.clamp(0.0, 1.0) * image_width_float)
-        .floor()
-        .to_u32()
-        .context("invalid horizontal selection")?;
-    let y = (region.y.clamp(0.0, 1.0) * image_height_float)
-        .floor()
-        .to_u32()
-        .context("invalid vertical selection")?;
-    let width = (region.width.clamp(0.0, 1.0) * image_width_float)
-        .round()
-        .to_u32()
-        .context("invalid selection width")?;
-    let height = (region.height.clamp(0.0, 1.0) * image_height_float)
-        .round()
-        .to_u32()
-        .context("invalid selection height")?;
-    let width = width.min(image_width.saturating_sub(x));
-    let height = height.min(image_height.saturating_sub(y));
-
-    anyhow::ensure!(width > 0 && height > 0, "selected region is empty");
-
-    Ok(CropBounds {
-        x,
-        y,
-        width,
-        height,
-    })
 }
 
 fn encode_sdr_png(image: RgbaImage, filename: &str) -> Result<UploadPayload> {
@@ -1032,715 +1183,3 @@ fn encode_sdr_png(image: RgbaImage, filename: &str) -> Result<UploadPayload> {
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
-
-#[cfg(windows)]
-mod windows_hdr {
-    use std::{
-        sync::{
-            Arc, OnceLock,
-            mpsc::{self, RecvTimeoutError},
-        },
-        time::Duration,
-    };
-
-    use anyhow::{Context as _, Result, bail};
-    use half::f16;
-    use num_traits::ToPrimitive as _;
-    use ultrahdr::{Encoder, ImgLabel, RawImage, sys};
-    use windows::Win32::Devices::Display::{
-        DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
-        QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
-    };
-    use windows_capture::{
-        capture::{Context, GraphicsCaptureApiHandler},
-        frame::Frame,
-        graphics_capture_api::InternalCaptureControl,
-        monitor::Monitor,
-        settings::{
-            ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-            MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
-        },
-    };
-
-    use crate::upload::UploadPayload;
-
-    const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
-    #[derive(Debug)]
-    pub(super) struct HdrFrame {
-        pub(super) width: u32,
-        pub(super) height: u32,
-        rgba_f16: Vec<u8>,
-        advanced_color_enabled: bool,
-        sdr_channel_lut: Arc<OnceLock<Box<[u8]>>>,
-    }
-
-    impl HdrFrame {
-        fn new(width: u32, height: u32, rgba_f16: Vec<u8>, advanced_color_enabled: bool) -> Self {
-            Self {
-                width,
-                height,
-                rgba_f16,
-                advanced_color_enabled,
-                sdr_channel_lut: Arc::new(OnceLock::new()),
-            }
-        }
-    }
-
-    struct CaptureOnce {
-        sender: mpsc::Sender<HdrFrame>,
-    }
-
-    impl GraphicsCaptureApiHandler for CaptureOnce {
-        type Flags = mpsc::Sender<HdrFrame>;
-        type Error = anyhow::Error;
-
-        fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-            Ok(Self { sender: ctx.flags })
-        }
-
-        fn on_frame_arrived(
-            &mut self,
-            frame: &mut Frame,
-            capture_control: InternalCaptureControl,
-        ) -> Result<(), Self::Error> {
-            let width = frame.width();
-            let height = frame.height();
-            let mut buffer = frame.buffer().context("failed to map HDR capture frame")?;
-            let mut packed = Vec::new();
-            let rgba_f16 = if buffer.has_padding() {
-                let _ = buffer.as_nopadding_buffer(&mut packed);
-
-                packed
-            } else {
-                buffer.as_raw_buffer().to_vec()
-            };
-            let _ = self
-                .sender
-                .send(HdrFrame::new(width, height, rgba_f16, false));
-
-            capture_control.stop();
-            Ok(())
-        }
-    }
-
-    pub(super) fn capture_primary(color_mode: super::CaptureColorMode) -> Result<UploadPayload> {
-        let monitor = Monitor::primary().context("failed to find the primary display")?;
-        let frame = capture_frame(monitor)?;
-
-        encode_automatic(frame, "screenshot", color_mode)
-    }
-
-    pub(super) fn encode_region(
-        mut frame: HdrFrame,
-        bounds: super::CropBounds,
-    ) -> Result<UploadPayload> {
-        crop_frame_in_place(&mut frame, bounds);
-
-        encode_automatic(frame, "region", super::CaptureColorMode::Automatic)
-    }
-
-    pub(super) fn capture_frame(monitor: Monitor) -> Result<HdrFrame> {
-        let (sender, receiver) = mpsc::channel();
-        let advanced_color_enabled = advanced_color_enabled(&monitor).unwrap_or(false);
-        let settings = Settings::new(
-            monitor,
-            CursorCaptureSettings::WithCursor,
-            DrawBorderSettings::WithoutBorder,
-            SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Default,
-            DirtyRegionSettings::Default,
-            ColorFormat::Rgba16F,
-            sender,
-        );
-
-        let capture = CaptureOnce::start_free_threaded(settings)
-            .context("Windows HDR capture failed to start")?;
-
-        let mut frame = match receiver.recv_timeout(FRAME_TIMEOUT) {
-            Ok(frame) => {
-                capture
-                    .wait()
-                    .context("Windows HDR capture thread failed")?;
-                frame
-            }
-
-            Err(RecvTimeoutError::Timeout) => {
-                capture
-                    .stop()
-                    .context("failed to stop timed-out Windows HDR capture")?;
-                bail!("Windows HDR capture timed out");
-            }
-
-            Err(RecvTimeoutError::Disconnected) => {
-                capture
-                    .wait()
-                    .context("Windows HDR capture thread failed")?;
-                bail!("HDR capture returned no frame");
-            }
-        };
-
-        frame.advanced_color_enabled = advanced_color_enabled;
-        Ok(frame)
-    }
-
-    fn has_extended_range(frame: &HdrFrame) -> bool {
-        frame.rgba_f16.as_chunks::<8>().0.iter().any(|pixel| {
-            pixel[..6].as_chunks::<2>().0.iter().any(|channel| {
-                let value = f16::from_le_bytes([channel[0], channel[1]]).to_f32();
-
-                value.is_finite() && value > 1.001
-            })
-        })
-    }
-
-    fn encode_automatic(
-        frame: HdrFrame,
-        filename_stem: &str,
-        color_mode: super::CaptureColorMode,
-    ) -> Result<UploadPayload> {
-        if color_mode == super::CaptureColorMode::Automatic
-            && frame.advanced_color_enabled
-            && has_extended_range(&frame)
-        {
-            let bytes = encode_ultra_hdr(frame)?;
-
-            Ok(UploadPayload::from_bytes(
-                bytes,
-                format!("{filename_stem}-hdr.jpg"),
-                "image/jpeg".to_owned(),
-            ))
-        } else {
-            let image = sdr_image(&frame)?;
-
-            super::encode_sdr_png(image, &format!("{filename_stem}.png"))
-        }
-    }
-
-    pub(super) fn sdr_image(frame: &HdrFrame) -> Result<image::RgbaImage> {
-        let expected_len = frame.width as usize * frame.height as usize * 8;
-
-        anyhow::ensure!(
-            frame.rgba_f16.len() == expected_len,
-            "invalid SDR frame buffer length"
-        );
-        let pixels = sdr_rgba8(frame)?;
-
-        image::RgbaImage::from_raw(frame.width, frame.height, pixels)
-            .context("invalid SDR capture dimensions")
-    }
-
-    fn sdr_rgba8(frame: &HdrFrame) -> Result<Vec<u8>> {
-        validate_frame_buffer(frame)?;
-        let mut pixels = Vec::with_capacity(frame.width as usize * frame.height as usize * 4);
-        let channel_lut = frame.sdr_channel_lut.get_or_init(build_sdr_channel_lut);
-
-        for pixel in frame.rgba_f16.as_chunks::<8>().0 {
-            append_sdr_pixel(pixel, channel_lut, &mut pixels);
-        }
-
-        Ok(pixels)
-    }
-
-    fn validate_frame_buffer(frame: &HdrFrame) -> Result<()> {
-        let expected_len = frame.width as usize * frame.height as usize * 8;
-
-        anyhow::ensure!(
-            frame.rgba_f16.len() == expected_len,
-            "invalid SDR frame buffer length"
-        );
-        Ok(())
-    }
-
-    fn append_sdr_pixel(pixel: &[u8], channel_lut: &[u8], output: &mut Vec<u8>) {
-        let linear = std::array::from_fn(|index| {
-            let offset = index * 2;
-
-            f16::from_le_bytes([pixel[offset], pixel[offset + 1]]).to_f32()
-        });
-
-        for channel in tone_map_scrgb(linear) {
-            let index = usize::from(f16::from_f32(channel).to_bits());
-
-            output.push(channel_lut[index]);
-        }
-
-        output.push(255);
-    }
-
-    fn tone_map_scrgb(linear: [f32; 3]) -> [f32; 3] {
-        const KNEE: f32 = 0.8;
-        const SHOULDER: f32 = 0.4;
-
-        let linear = linear.map(|channel| {
-            if channel.is_finite() {
-                channel.max(0.0)
-            } else {
-                0.0
-            }
-        });
-        let peak = linear.into_iter().fold(0.0_f32, f32::max);
-
-        if peak <= KNEE {
-            return linear;
-        }
-
-        let distance = peak - KNEE;
-        let mapped_peak = KNEE + (1.0 - KNEE) * distance / (distance + SHOULDER);
-        let scale = mapped_peak / peak;
-
-        linear.map(|channel| channel * scale)
-    }
-
-    fn build_sdr_channel_lut() -> Box<[u8]> {
-        (0..=u16::MAX)
-            .map(|bits| {
-                let linear = f16::from_bits(bits).to_f32();
-                let finite = if linear.is_nan() { 0.0 } else { linear };
-
-                (linear_to_srgb(finite.clamp(0.0, 1.0)) * 255.0)
-                    .round()
-                    .to_u8()
-                    .unwrap_or_default()
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
-    }
-
-    fn crop_frame_in_place(frame: &mut HdrFrame, bounds: super::CropBounds) {
-        let stride = frame.width as usize * 8;
-        let row_bytes = bounds.width as usize * 8;
-
-        for destination_row in 0..bounds.height {
-            let source_row = bounds.y + destination_row;
-            let start = source_row as usize * stride + bounds.x as usize * 8;
-            let end = start + row_bytes;
-            let destination = destination_row as usize * row_bytes;
-
-            frame.rgba_f16.copy_within(start..end, destination);
-        }
-
-        frame.rgba_f16.truncate(row_bytes * bounds.height as usize);
-        frame.width = bounds.width;
-        frame.height = bounds.height;
-    }
-
-    fn encode_ultra_hdr(frame: HdrFrame) -> Result<Vec<u8>> {
-        let expected_len = frame.width as usize * frame.height as usize * 8;
-
-        anyhow::ensure!(
-            frame.rgba_f16.len() == expected_len,
-            "invalid HDR frame buffer length"
-        );
-
-        let mut sdr_pixels = sdr_rgba8(&frame)?;
-        let mut pixels = frame.rgba_f16;
-        let mut peak_linear = 1.0_f32;
-
-        for pixel in pixels.as_chunks_mut::<8>().0 {
-            for channel in pixel[..6].as_chunks_mut::<2>().0 {
-                let value = f16::from_le_bytes([channel[0], channel[1]]).to_f32();
-                let normalized = if value.is_finite() {
-                    super::scrgb_to_ultra_hdr_linear(value.max(0.0))
-                } else {
-                    0.0
-                };
-
-                peak_linear = peak_linear.max(normalized);
-                channel.copy_from_slice(&f16::from_f32(normalized).to_le_bytes());
-            }
-        }
-
-        let mut raw = RawImage::packed(
-            sys::uhdr_img_fmt::UHDR_IMG_FMT_64bppRGBAHalfFloat,
-            frame.width,
-            frame.height,
-            &mut pixels,
-            sys::uhdr_color_gamut::UHDR_CG_BT_709,
-            sys::uhdr_color_transfer::UHDR_CT_LINEAR,
-            sys::uhdr_color_range::UHDR_CR_FULL_RANGE,
-        )
-        .context("failed to describe the HDR frame")?;
-        let mut sdr = RawImage::rgba8888(
-            frame.width,
-            frame.height,
-            &mut sdr_pixels,
-            sys::uhdr_color_gamut::UHDR_CG_BT_709,
-            sys::uhdr_color_transfer::UHDR_CT_SRGB,
-            sys::uhdr_color_range::UHDR_CR_FULL_RANGE,
-        )
-        .context("failed to describe the sharp SDR rendition")?;
-        let mut encoder = Encoder::new().context("failed to create the Ultra HDR encoder")?;
-
-        encoder
-            .set_raw_image(&mut raw, ImgLabel::UHDR_HDR_IMG)
-            .context("failed to provide the HDR frame")?;
-        encoder
-            .set_raw_image(&mut sdr, ImgLabel::UHDR_SDR_IMG)
-            .context("failed to provide the SDR rendition")?;
-        encoder
-            .set_quality(100, ImgLabel::UHDR_BASE_IMG)
-            .context("failed to configure base-image quality")?;
-        encoder
-            .set_quality(100, ImgLabel::UHDR_GAIN_MAP_IMG)
-            .context("failed to configure gain-map quality")?;
-        encoder
-            .set_gainmap_scale_factor(1)
-            .context("failed to configure gain-map size")?;
-        encoder
-            .set_using_multi_channel_gainmap(true)
-            .context("failed to configure the gain map")?;
-        encoder
-            .set_target_display_peak_brightness((peak_linear * 203.0).clamp(203.0, 10_000.0))
-            .context("failed to configure HDR peak brightness")?;
-        encoder
-            .set_output_format(sys::uhdr_codec::UHDR_CODEC_JPG)
-            .context("failed to configure Ultra HDR JPEG output")?;
-        encoder
-            .set_preset(sys::uhdr_enc_preset::UHDR_USAGE_BEST_QUALITY)
-            .context("failed to configure HDR encoding quality")?;
-        encoder
-            .encode()
-            .context("failed to encode backwards-compatible Ultra HDR JPEG")?;
-
-        encoder
-            .encoded_stream()
-            .context("Ultra HDR encoder returned no image")?
-            .bytes()
-            .map(<[u8]>::to_vec)
-            .context("failed to read the encoded Ultra HDR JPEG")
-    }
-
-    #[expect(
-        unsafe_code,
-        reason = "Windows exposes Advanced Color state through pointer-based DisplayConfig APIs"
-    )]
-    fn advanced_color_enabled(monitor: &Monitor) -> Result<bool> {
-        let device_name = monitor
-            .device_name()
-            .context("failed to identify the captured display")?;
-        let mut path_count = 0;
-        let mut mode_count = 0;
-
-        // SAFETY: The API only writes the two initialized counts.
-        unsafe {
-            GetDisplayConfigBufferSizes(
-                QDC_ONLY_ACTIVE_PATHS,
-                &raw mut path_count,
-                &raw mut mode_count,
-            )
-            .ok()
-            .context("failed to size the active display configuration")?;
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-
-        // SAFETY: Buffers match the capacities returned by Windows.
-        unsafe {
-            QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &raw mut path_count,
-                paths.as_mut_ptr(),
-                &raw mut mode_count,
-                modes.as_mut_ptr(),
-                None,
-            )
-            .ok()
-            .context("failed to query the active display configuration")?;
-        }
-
-        let source_name_size =
-            u32::try_from(std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>())
-                .context("display source descriptor is too large")?;
-        let color_info_size =
-            u32::try_from(std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>())
-                .context("advanced color descriptor is too large")?;
-
-        for path in paths.iter().take(path_count as usize) {
-            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                    size: source_name_size,
-                    adapterId: path.sourceInfo.adapterId,
-                    id: path.sourceInfo.id,
-                },
-                viewGdiDeviceName: [0; 32],
-            };
-
-            // SAFETY: The header identifies the initialized output buffer.
-            if unsafe { DisplayConfigGetDeviceInfo(&raw mut source.header) } != 0 {
-                continue;
-            }
-
-            let source_name = String::from_utf16_lossy(
-                source
-                    .viewGdiDeviceName
-                    .iter()
-                    .take_while(|character| **character != 0)
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .as_slice(),
-            );
-
-            if source_name != device_name {
-                continue;
-            }
-
-            let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-                    size: color_info_size,
-                    adapterId: path.targetInfo.adapterId,
-                    id: path.targetInfo.id,
-                },
-                ..Default::default()
-            };
-
-            // SAFETY: The header identifies the initialized output buffer.
-            let flags = unsafe {
-                (DisplayConfigGetDeviceInfo(&raw mut color.header) == 0)
-                    .then_some(color.Anonymous.value)
-            };
-
-            if let Some(flags) = flags {
-                return Ok(flags & 0b10 != 0);
-            }
-        }
-
-        Ok(false)
-    }
-
-    fn linear_to_srgb(linear: f32) -> f32 {
-        if linear <= 0.003_130_8 {
-            linear * 12.92
-        } else {
-            1.055 * linear.powf(1.0 / 2.4) - 0.055
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use ultrahdr::{CompressedImage, Decoder};
-
-        fn solid_frame(width: u32, height: u32, value: f32, hdr: bool) -> HdrFrame {
-            let mut rgba_f16 = Vec::with_capacity(width as usize * height as usize * 8);
-
-            for _ in 0..width * height {
-                for channel in [value, value, value, 1.0] {
-                    rgba_f16.extend_from_slice(&f16::from_f32(channel).to_le_bytes());
-                }
-            }
-
-            HdrFrame::new(width, height, rgba_f16, hdr)
-        }
-
-        fn compressed_image(encoded: &mut [u8]) -> CompressedImage<'_> {
-            CompressedImage::from_bytes(
-                encoded,
-                sys::uhdr_color_gamut::UHDR_CG_UNSPECIFIED,
-                sys::uhdr_color_transfer::UHDR_CT_UNSPECIFIED,
-                sys::uhdr_color_range::UHDR_CR_UNSPECIFIED,
-            )
-        }
-
-        fn jpeg_frame_dimensions(bytes: &[u8]) -> Vec<(u16, u16)> {
-            bytes
-                .windows(9)
-                .filter(|window| {
-                    window[0] == 0xff
-                        && matches!(
-                            window[1],
-                            0xc0 | 0xc1
-                                | 0xc2
-                                | 0xc3
-                                | 0xc5
-                                | 0xc6
-                                | 0xc7
-                                | 0xc9
-                                | 0xca
-                                | 0xcb
-                                | 0xcd
-                                | 0xce
-                                | 0xcf
-                        )
-                })
-                .map(|window| {
-                    (
-                        u16::from_be_bytes([window[7], window[8]]),
-                        u16::from_be_bytes([window[5], window[6]]),
-                    )
-                })
-                .collect()
-        }
-
-        mod sdr {
-            use super::*;
-
-            #[test]
-            fn region_crop_compacts_the_hdr_frame_in_place() {
-                let mut frame = solid_frame(8, 6, 1.0, false);
-                let allocation = frame.rgba_f16.as_ptr();
-
-                crop_frame_in_place(
-                    &mut frame,
-                    super::super::super::CropBounds {
-                        x: 2,
-                        y: 1,
-                        width: 4,
-                        height: 3,
-                    },
-                );
-
-                assert_eq!((frame.width, frame.height), (4, 3));
-                assert_eq!(frame.rgba_f16.len(), 4 * 3 * 8);
-                assert_eq!(frame.rgba_f16.as_ptr(), allocation);
-            }
-
-            #[test]
-            fn forced_sdr_uses_native_resolution_png_for_an_hdr_frame() {
-                let frame = solid_frame(17, 9, 5.0, true);
-                let payload =
-                    encode_automatic(frame, "capture", super::super::super::CaptureColorMode::Sdr)
-                        .unwrap();
-                let decoded = image::load_from_memory(payload.bytes().unwrap()).unwrap();
-
-                assert_eq!(payload.filename, "capture.png");
-                assert_eq!(payload.mime, "image/png");
-                assert_eq!((decoded.width(), decoded.height()), (17, 9));
-            }
-
-            #[test]
-            fn tone_mapping_is_stable_for_black_white_and_invalid_channels() {
-                let mut bytes = Vec::new();
-
-                for channel in [0.0, 1.0, f32::NAN, 1.0] {
-                    bytes.extend_from_slice(&f16::from_f32(channel).to_le_bytes());
-                }
-
-                let pixels = sdr_rgba8(&HdrFrame::new(1, 1, bytes, false)).unwrap();
-
-                assert_eq!(pixels[0], 0);
-                assert!(pixels[1] >= 235);
-                assert_eq!(pixels[2], 0);
-                assert_eq!(pixels[3], 255);
-            }
-
-            #[test]
-            fn tone_mapping_retains_highlight_steps_and_color_ratios() {
-                let lower = tone_map_scrgb([2.0, 1.0, 0.5]);
-                let higher = tone_map_scrgb([5.0, 2.5, 1.25]);
-
-                assert!(lower[0] < higher[0]);
-                assert!(lower[0] < 1.0 && higher[0] < 1.0);
-                assert!((lower[1] / lower[0] - 0.5).abs() < f32::EPSILON);
-                assert!((higher[2] / higher[0] - 0.25).abs() < f32::EPSILON);
-            }
-        }
-
-        mod hdr {
-            use super::*;
-
-            #[test]
-            fn detection_requires_advanced_color_and_extended_pixels() {
-                assert!(!has_extended_range(&solid_frame(2, 2, 1.0, true)));
-                assert!(has_extended_range(&solid_frame(2, 2, 1.01, false)));
-
-                let payload = encode_automatic(
-                    solid_frame(2, 2, 1.01, false),
-                    "capture",
-                    super::super::super::CaptureColorMode::Automatic,
-                )
-                .unwrap();
-
-                assert_eq!(payload.filename, "capture.png");
-            }
-
-            #[test]
-            fn ultra_hdr_round_trip_retains_extended_luminance() {
-                let mut encoded = encode_ultra_hdr(solid_frame(16, 16, 5.0, true)).unwrap();
-                let mut compressed = compressed_image(&mut encoded);
-                let mut decoder = Decoder::new().unwrap();
-
-                decoder.set_image(&mut compressed).unwrap();
-                let view = decoder
-                    .decode_packed_view(
-                        sys::uhdr_img_fmt::UHDR_IMG_FMT_64bppRGBAHalfFloat,
-                        sys::uhdr_color_transfer::UHDR_CT_LINEAR,
-                    )
-                    .unwrap();
-                let first_row = view.row(0).unwrap();
-                let hdr_value = f16::from_le_bytes([first_row[0], first_row[1]]).to_f32();
-
-                assert!(hdr_value > 1.3, "decoded linear HDR value was {hdr_value}");
-            }
-
-            #[test]
-            fn sdr_base_stays_sharp_and_gain_map_is_full_resolution() {
-                let width = 32_u32;
-                let height = 16_u32;
-                let capacity = usize::try_from(width * height * 8).unwrap();
-                let mut rgba_f16 = Vec::with_capacity(capacity);
-
-                for _y in 0..height {
-                    for x in 0..width {
-                        let value = if x % 2 == 0 { 0.0 } else { 1.0 };
-
-                        for channel in [value, value, value, 1.0] {
-                            rgba_f16.extend_from_slice(&f16::from_f32(channel).to_le_bytes());
-                        }
-                    }
-                }
-
-                let mut encoded =
-                    encode_ultra_hdr(HdrFrame::new(width, height, rgba_f16, true)).unwrap();
-                let dimensions = jpeg_frame_dimensions(&encoded);
-
-                assert!(
-                    dimensions.iter().filter(|size| **size == (32, 16)).count() >= 2,
-                    "base and gain map dimensions were {dimensions:?}"
-                );
-
-                let mut compressed = compressed_image(&mut encoded);
-                let mut decoder = Decoder::new().unwrap();
-
-                decoder.set_image(&mut compressed).unwrap();
-                decoder.set_out_max_display_boost(1.0).unwrap();
-                let view = decoder
-                    .decode_packed_view(
-                        sys::uhdr_img_fmt::UHDR_IMG_FMT_32bppRGBA8888,
-                        sys::uhdr_color_transfer::UHDR_CT_SRGB,
-                    )
-                    .unwrap();
-                let row = view.row(8).unwrap();
-                let contrast = row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|pixel| i16::from(pixel[0]))
-                    .collect::<Vec<_>>()
-                    .windows(2)
-                    .map(|pair| (pair[1] - pair[0]).unsigned_abs())
-                    .min()
-                    .unwrap();
-
-                assert!(contrast > 180, "minimum one-pixel contrast was {contrast}");
-            }
-
-            #[test]
-            fn ultra_hdr_contains_only_structural_metadata() {
-                let encoded = encode_ultra_hdr(solid_frame(16, 16, 5.0, true)).unwrap();
-
-                assert!(!encoded.windows(6).any(|window| window == b"Exif\0\0"));
-                assert!(encoded.windows(3).any(|window| window == b"xmp"));
-                assert!(
-                    !encoded
-                        .windows("private-window-title".len())
-                        .any(|window| window == b"private-window-title")
-                );
-            }
-        }
-    }
-}

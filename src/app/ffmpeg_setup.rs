@@ -8,133 +8,345 @@ use std::{
     },
 };
 
-use anyhow::Result;
-use slint::ComponentHandle as _;
+use anyhow::{Context as _, Result};
+use num_traits::ToPrimitive as _;
+use sharer::{
+    config::RecordingFormat,
+    presentation::{COMPUTER, format_size},
+};
 
-use crate::{AppWindow, recording::ffmpeg};
+use super::{
+    desktop::{Desktop, DesktopEvent, Effect},
+    fault::contained,
+    state::{EncoderPhase, EncoderSetup, Status, Tone, Work},
+};
+use crate::recording::ffmpeg;
 
-pub(super) fn show_missing(window: &AppWindow) {
-    let message = match ffmpeg::install::source() {
-        Ok(source) => format!(
-            "MP4 recording needs FFmpeg. Download it from {} into ShareR's own folder? No PATH changes or administrator access are needed. To use WebP instead, cancel and turn off MP4 recording.",
-            source.provider
-        ),
+const MIB: u64 = 1024 * 1024;
 
-        Err(error) => error.to_string(),
-    };
-
-    window.set_busy(true);
-    window.set_ffmpeg_setup_message(message.into());
-    window.set_ffmpeg_setup_visible(true);
-    window.set_status_text("FFmpeg required".into());
-    window.set_status_detail("Download FFmpeg or turn off MP4 to use WebP".into());
-    let _ = window.show();
+/// Report of the download thread.
+#[derive(Debug)]
+pub(crate) enum EncoderEvent {
+    Progress {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Finished {
+        cancelled: bool,
+        result: Result<PathBuf>,
+    },
 }
 
-pub(super) fn wire(window: &AppWindow, require_proxy: bool) {
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let cancellation = Arc::clone(&cancelled);
-    let weak = window.as_weak();
+impl Desktop {
+    /// Explain why MP4 needs `FFmpeg` and offer to download it.
+    pub(super) fn offer_encoder(&mut self) {
+        self.offer_encoder_from(ffmpeg::install::source().as_ref().ok());
+    }
 
-    window.on_cancel_ffmpeg_setup(move || {
-        if let Some(window) = weak.upgrade() {
-            if window.get_ffmpeg_downloading() {
-                cancellation.store(true, Ordering::Release);
-                window.set_ffmpeg_setup_message("Cancelling download...".into());
+    pub(super) fn offer_encoder_from(&mut self, source: Option<&ffmpeg::install::DownloadSource>) {
+        let download_available = source.is_some();
+        let message = if let Some(source) = source {
+            format!(
+                "ShareR downloads this free video tool from {} to its own folder. WebP recordings work without it.",
+                source.provider
+            )
+        } else {
+            format!(
+                "ShareR cannot download this free video tool for this {COMPUTER}. Install FFmpeg yourself, or record as WebP."
+            )
+        };
+
+        self.state.work = Work::EncoderSetup;
+        self.state.encoder = Some(EncoderSetup {
+            message,
+            phase: EncoderPhase::Offered,
+            download_available,
+        });
+        self.tell(Status::new(
+            Tone::Neutral,
+            "FFmpeg required",
+            if download_available {
+                "Download FFmpeg, or record as WebP instead."
             } else {
-                window.set_ffmpeg_setup_visible(false);
-                window.set_busy(false);
-                window.set_status_text("FFmpeg setup cancelled".into());
-                window.set_status_detail("Turn off MP4 recording to use WebP".into());
-            }
-        }
-    });
-    let weak = window.as_weak();
+                "Install FFmpeg yourself, or choose WebP in Settings."
+            },
+        ));
+        self.request(Effect::ShowWindow);
+    }
 
-    window.on_download_ffmpeg(move || {
-        let Some(window) = weak.upgrade() else {
+    /// Leave the dialog, or stop the running download first.
+    pub(crate) fn cancel_encoder_setup(&mut self) {
+        let Some(setup) = &mut self.state.encoder else {
             return;
         };
 
-        if window.get_ffmpeg_downloading() || !window.get_ffmpeg_setup_visible() {
+        match setup.phase {
+            EncoderPhase::Cancelling { .. } => {}
+
+            EncoderPhase::Downloading { progress } => {
+                setup.phase = EncoderPhase::Cancelling { progress };
+                "The partial download is removed.".clone_into(&mut setup.message);
+                self.encoder_cancelled.store(true, Ordering::Release);
+            }
+
+            EncoderPhase::Offered | EncoderPhase::Failed => self.close_encoder_setup(Status::new(
+                Tone::Neutral,
+                "FFmpeg setup canceled",
+                "Choose WebP in Settings to record without FFmpeg.",
+            )),
+
+            EncoderPhase::Ready => {
+                self.close_finished_encoder_setup();
+            }
+        }
+
+        self.turn_to_left_behind();
+    }
+
+    /// Start the recording that had to wait for the encoder.
+    pub(crate) fn record_with_encoder(&mut self) {
+        if self.close_finished_encoder_setup() {
+            self.toggle_recording();
+        }
+    }
+
+    /// Record without `FFmpeg` from now on, beginning with the recording that asked.
+    pub(crate) fn record_as_webp(&mut self) {
+        let Some(setup) = &self.state.encoder else {
+            return;
+        };
+
+        if !matches!(setup.phase, EncoderPhase::Offered | EncoderPhase::Failed) {
             return;
         }
 
-        cancelled.store(false, Ordering::Release);
-        window.set_busy(true);
-        window.set_ffmpeg_downloading(true);
-        window.set_ffmpeg_download_progress(0.0);
-        window.set_ffmpeg_setup_message("Preparing the FFmpeg download...".into());
-        let proxy_required = require_proxy || window.get_require_tor();
-        let cancellation = Arc::clone(&cancelled);
-        let result_window = window.as_weak();
-        let progress_window = window.as_weak();
-        let spawn_result = std::thread::Builder::new()
-            .name("sharer-ffmpeg-download".into())
-            .spawn(move || {
-                let mut previous_progress = None;
-                let result =
-                    ffmpeg::install::install(proxy_required, &cancellation, |downloaded, total| {
-                        let percent = total
-                            .filter(|total| *total > 0)
-                            .map(|total| (downloaded * 100 / total).min(100));
-                        let step = percent.unwrap_or(downloaded / (1024 * 1024));
-
-                        if previous_progress == Some(step) {
-                            return;
-                        }
-
-                        previous_progress = Some(step);
-                        let progress = u8::try_from(percent.unwrap_or(0)).unwrap_or(100);
-                        let message = if progress == 100 {
-                            "Verifying and preparing FFmpeg...".to_owned()
-                        } else {
-                            format!(
-                                "Downloading FFmpeg... {} MiB received",
-                                downloaded / (1024 * 1024)
-                            )
-                        };
-                        let _ = progress_window.upgrade_in_event_loop(move |window| {
-                            window.set_ffmpeg_download_progress(f32::from(progress) / 100.0);
-                            window.set_ffmpeg_setup_message(message.into());
-                        });
-                    });
-                let was_cancelled = cancellation.load(Ordering::Acquire);
-
-                let _ = result_window
-                    .upgrade_in_event_loop(move |window| finish(&window, was_cancelled, result));
-            });
-
-        if let Err(error) = spawn_result {
-            finish(&window, false, Err(error.into()));
-        }
-    });
-}
-
-fn finish(window: &AppWindow, cancelled: bool, result: Result<PathBuf>) {
-    window.set_ffmpeg_downloading(false);
-    window.set_ffmpeg_download_progress(0.0);
-
-    if cancelled {
-        window.set_ffmpeg_setup_visible(false);
-        window.set_busy(false);
-        window.set_status_text("FFmpeg setup cancelled".into());
-        window.set_status_detail("You can retry setup or use WebP".into());
-    } else {
-        match result {
-            Ok(_) => {
-                window.set_ffmpeg_setup_visible(false);
-                window.set_busy(false);
-                window.set_status_text("FFmpeg ready".into());
-                window.set_status_detail("Press Record to start an MP4 recording".into());
+        match self.apply_beside_draft(|config| config.recording_format = RecordingFormat::Webp) {
+            Ok(()) => {
+                self.close_encoder_setup(Status::settings_saved());
+                self.toggle_recording();
             }
 
             Err(error) => {
-                window.set_ffmpeg_setup_message(format!("FFmpeg setup failed: {error:#}. Retry Download, or cancel and turn off MP4 to use WebP.").into());
-                window.set_status_text("FFmpeg setup failed".into());
+                if let Some(setup) = &mut self.state.encoder {
+                    setup.phase = EncoderPhase::Failed;
+                    setup.message = format!("The format could not be changed: {error:#}");
+                }
             }
         }
     }
+
+    /// Nothing waits for an answer once the encoder is installed. Returns whether it is.
+    pub(super) fn close_finished_encoder_setup(&mut self) -> bool {
+        let is_finished = self
+            .state
+            .encoder
+            .as_ref()
+            .is_some_and(|setup| setup.phase == EncoderPhase::Ready);
+
+        if is_finished {
+            self.state.encoder = None;
+        }
+
+        is_finished
+    }
+
+    pub(crate) fn download_encoder(&mut self) {
+        if !self.begin_encoder_download() {
+            return;
+        }
+
+        let proxy_required = self.require_proxy || self.config.privacy.require_tor;
+        let cancelled = Arc::clone(&self.encoder_cancelled);
+        let events = self.events.clone();
+        let spawned = std::thread::Builder::new()
+            .name("sharer-ffmpeg-download".into())
+            .spawn(move || {
+                let mut previous_step = None;
+                let finished =
+                    finish_download(&cancelled, || {
+                        ffmpeg::install::install(proxy_required, &cancelled, |downloaded, total| {
+                            // One message per percent, or per megabyte when the size is unknown.
+                            let step = total
+                                .filter(|total| *total > 0)
+                                .map_or(downloaded / MIB, |total| downloaded * 100 / total);
+
+                            if previous_step != Some(step) {
+                                previous_step = Some(step);
+                                let _ = events.try_send(DesktopEvent::Encoder(
+                                    EncoderEvent::Progress { downloaded, total },
+                                ));
+                            }
+                        })
+                    });
+                let _ = events.try_send(DesktopEvent::Encoder(finished));
+            });
+
+        if let Err(error) = spawned {
+            self.receive_encoder_event(EncoderEvent::Finished {
+                cancelled: false,
+                result: Err(error.into()),
+            });
+        }
+    }
+
+    pub(super) fn begin_encoder_download(&mut self) -> bool {
+        let Some(setup) = &mut self.state.encoder else {
+            return false;
+        };
+
+        if !setup.download_available
+            || !matches!(setup.phase, EncoderPhase::Offered | EncoderPhase::Failed)
+        {
+            return false;
+        }
+
+        setup.phase = EncoderPhase::Downloading { progress: None };
+        "Finding the download…".clone_into(&mut setup.message);
+        self.encoder_cancelled.store(false, Ordering::Release);
+
+        true
+    }
+
+    pub(super) fn receive_encoder_event(&mut self, event: EncoderEvent) {
+        match event {
+            EncoderEvent::Progress { downloaded, total } => {
+                if let Some(setup) = &mut self.state.encoder
+                    && matches!(setup.phase, EncoderPhase::Downloading { .. })
+                {
+                    let progress = download_progress(downloaded, total);
+
+                    setup.message = match total {
+                        Some(total) if downloaded >= total => "Checking and unpacking…".to_owned(),
+
+                        Some(total) => {
+                            format!("{} of {}", format_size(downloaded), format_size(total))
+                        }
+
+                        None => format_size(downloaded),
+                    };
+                    setup.phase = EncoderPhase::Downloading { progress };
+                }
+            }
+
+            // Publishing the verified executable is the commit point. A late Cancel
+            // must not claim that an already installed encoder was rolled back.
+            EncoderEvent::Finished {
+                result: Ok(_),
+                cancelled,
+            } => {
+                let finished = self.state.encoder.take();
+
+                self.close_encoder_setup(Status::new(
+                    Tone::Success,
+                    "FFmpeg ready",
+                    "Press Record region to start an MP4 recording.",
+                ));
+
+                // The user may be elsewhere by now, so nothing starts to record by itself.
+                self.state.encoder = finished.filter(|_| !cancelled).map(|setup| EncoderSetup {
+                    message: "New recordings are saved as MP4.".to_owned(),
+                    phase: EncoderPhase::Ready,
+                    ..setup
+                });
+            }
+
+            EncoderEvent::Finished {
+                cancelled: true,
+                result: Err(_),
+            } => self.close_encoder_setup(Status::new(
+                Tone::Neutral,
+                "FFmpeg setup canceled",
+                "You can start the setup again, or record as WebP.",
+            )),
+
+            EncoderEvent::Finished {
+                cancelled: false,
+                result: Err(error),
+            } => {
+                if let Some(setup) = &mut self.state.encoder {
+                    setup.phase = EncoderPhase::Failed;
+                    setup.message = failure(&error);
+                }
+
+                self.tell(Status::new(
+                    Tone::Failure,
+                    "FFmpeg setup failed",
+                    "Try the download again, or cancel the setup.",
+                ));
+            }
+        }
+
+        self.turn_to_left_behind();
+    }
+
+    /// Take the offer back if no window can show it. Nothing runs for it yet.
+    ///
+    /// It would count as work that never ends. The next recording makes it once more.
+    pub(super) fn withdraw_encoder_offer(&mut self) {
+        let is_offered = self.state.encoder.as_ref().is_some_and(|setup| {
+            matches!(setup.phase, EncoderPhase::Offered | EncoderPhase::Failed)
+        });
+
+        if is_offered {
+            self.state.encoder = None;
+            self.state.work = Work::Idle;
+        }
+    }
+
+    fn close_encoder_setup(&mut self, status: Status) {
+        self.state.encoder = None;
+        self.state.work = Work::Idle;
+        self.tell(status);
+    }
+}
+
+/// Install the encoder and report the end, even after a fault.
+///
+/// The dialog stays open until it hears of one.
+fn finish_download(
+    cancelled: &AtomicBool,
+    install: impl FnOnce() -> Result<PathBuf>,
+) -> EncoderEvent {
+    let result = contained(install)
+        .context("ShareR ran into an unexpected problem")
+        .flatten();
+
+    EncoderEvent::Finished {
+        cancelled: cancelled.load(Ordering::Acquire),
+        result,
+    }
+}
+
+/// What did not work and what helps, for somebody who never heard of `FFmpeg`.
+///
+/// The libraries name the address of the download, which helps nobody and fills the dialog.
+fn failure(error: &anyhow::Error) -> String {
+    let request = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<reqwest::Error>());
+
+    if let Some(request) = request {
+        return if request.is_status() {
+            "FFmpeg could not be downloaded. It is not available right now, so try again later."
+        } else {
+            "FFmpeg could not be downloaded. Check your internet connection and try again."
+        }
+        .to_owned();
+    }
+
+    let reason = format!("{error:#}");
+
+    if reason.contains("://") {
+        return "FFmpeg could not be installed. Try again.".to_owned();
+    }
+
+    format!("FFmpeg could not be installed: {reason}")
+}
+
+fn download_progress(downloaded: u64, total: Option<u64>) -> Option<f32> {
+    let total = total.filter(|total| *total > 0)?;
+
+    Some((downloaded.to_f32()? / total.to_f32()?).clamp(0.0, 1.0))
 }
 
 #[cfg(test)]

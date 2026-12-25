@@ -2,7 +2,7 @@
 name = "sharer"
 version = "0.1.3"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 description = "A lightweight cross-platform capture, clipboard, and file uploader"
 license = "MIT"
 repository = "https://github.com/legacy3/sharer"
@@ -14,51 +14,74 @@ path = "src/main.rs"
 
 [features]
 default = []
+# UI tests and scripted UI control. Never enable this in a shipped build.
+driver = ["desktop", "gpui-kit/driver"]
 desktop = [
     "dep:apple-metal",
+    "dep:ashpd",
+    "dep:async-channel",
+    "dep:block2",
     "dep:core-graphics",
     "dep:getrandom",
     "dep:global-hotkey",
+    "dep:gpui-kit",
     "dep:gtk",
+    "dep:libc",
     "dep:libloading",
+    "dep:libwebp-sys",
     "dep:num-traits",
+    "dep:objc2",
+    "dep:objc2-app-kit",
+    "dep:objc2-core-foundation",
     "dep:open",
+    "dep:raw-window-handle",
     "dep:rfd",
     "dep:rodio",
     "dep:semver",
     "dep:screencapturekit",
-    "dep:slint",
-    "dep:slint-build",
     "dep:tray-icon",
-    "dep:webp-animation",
+    "image/gif",
+    "image/webp",
     "dep:sha2",
     "dep:zip",
     "dep:xcap",
     "dep:half",
     "dep:hex",
     "dep:ultrahdr",
+    "dep:uuid",
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+    "dep:wayland-protocols-wlr",
     "dep:windows-capture",
     "dep:windows",
     "dep:windows-registry",
+    "dep:x11rb",
+    "dep:xkeysym",
 ]
 
 [dependencies]
 anyhow = "1"
-arboard = "3.6.1"
+arboard = { version = "3.6.1", features = ["wayland-data-control"] }
+async-channel = { version = "2.5", optional = true }
 base64 = "0.22"
 cap-std = "4.0.3"
 chrono = "0.4"
 clap = { version = "4.6", features = ["derive"] }
 directories = "6"
 global-hotkey = { version = "0.8.0", optional = true }
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["assets", "component", "gpui-pre", "x11"], optional = true }
 getrandom = { version = "0.3.3", optional = true }
+half = { version = "2", optional = true }
 hex = { version = "0.4.3", optional = true }
-image = { version = "0.25.10", default-features = false, features = ["ico", "png"] }
+image = { version = "0.25.10", default-features = false, features = ["ico", "jpeg", "png"] }
+# Its default features describe the structures of the libwebp that it brings. Without them, the
+# structures are too short, and libwebp writes beyond their end.
+libwebp-sys = { package = "libwebp-sys2", version = "0.2", features = ["static"], optional = true }
 mime_guess = "2"
 futures-util = "0.3"
 num-traits = { version = "0.2", optional = true }
-open = { version = "5", optional = true }
-rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"], optional = true }
+open = { version = "5", features = ["shellexecute-on-windows"], optional = true }
+raw-window-handle = { version = "0.6", optional = true }
 rodio = { version = "0.22.2", default-features = false, features = ["playback"], optional = true }
 roxmltree = "0.21.1"
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled", "fallible_uint"] }
@@ -68,53 +91,61 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = "0.6.1"
 tokio = { version = "1", features = ["rt", "time"] }
-slint = { version = "1.17.1", default-features = false, features = ["accessibility", "backend-winit", "compat-1-2", "renderer-software", "std", "unstable-winit-030"], optional = true }
 tempfile = "3.27"
 thiserror = "2"
 tray-icon = { version = "0.22.0", default-features = false, optional = true }
 url = "2"
-webp-animation = { version = "0.10.0", default-features = false, features = ["static"], optional = true }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 
-[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
-slint = { version = "1.17.1", default-features = false, features = ["renderer-femtovg"], optional = true }
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-half = { version = "2", optional = true }
 reqwest = { version = "0.13.1", default-features = false, features = ["blocking", "json", "multipart", "native-tls", "socks", "stream", "system-proxy"] }
+rfd = { version = "0.17.2", default-features = false, optional = true }
 ultrahdr = { version = "0.1.5", default-features = true, optional = true }
 windows-capture = { version = "2.0.1", optional = true }
-windows = { version = "0.62.2", features = ["Win32_Devices_Display", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"], optional = true }
+windows = { version = "0.62.2", features = ["UI_ViewManagement", "Win32_Devices_Display", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"], optional = true }
 windows-registry = { version = "0.6.1", optional = true }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 xcap = { version = "0.9.8", default-features = false, features = ["wgc"], optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.31"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "file_chooser", "raw_handle", "screenshot", "settings", "wayland"], optional = true }
 gtk = { version = "0.18.2", optional = true }
+libc = { version = "0.2", optional = true }
 libloading = { version = "0.8.9", optional = true }
 reqwest = { version = "0.13.1", default-features = false, features = ["blocking", "json", "multipart", "rustls-no-provider", "socks", "stream", "system-proxy"] }
-rustls = { version = "0.23.37", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["signal"] }
+uuid = { version = "1", features = ["v5"], optional = true }
+wayland-client = { version = "0.31.15", optional = true }
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable"], optional = true }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"], optional = true }
+x11rb = { version = "0.13.2", features = ["randr", "shape", "xfixes", "xkb"], optional = true }
 xcap = { version = "0.9.8", default-features = false, optional = true }
+xkeysym = { version = "0.2", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Newer releases currently require the macOS 26 SDK even when their APIs are unused.
 apple-metal = { version = "=0.6.0", default-features = false, optional = true }
+block2 = { version = "0.6.2", optional = true }
 core-graphics = { version = "0.23.2", default-features = false, features = ["link"], optional = true }
+objc2 = { version = "0.6.4", optional = true }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSApplication", "NSColor", "NSEvent", "NSGraphics", "NSPanel", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSWorkspace", "block2", "std"], optional = true }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes", "CFDate", "CFString", "CFURL", "CFUserNotification", "std"], optional = true }
 reqwest = { version = "0.13.1", default-features = false, features = ["blocking", "json", "multipart", "native-tls", "socks", "stream", "system-proxy"] }
+rfd = { version = "0.17.2", default-features = false, optional = true }
 screencapturekit = { version = "8.0.1", default-features = false, features = ["macos_14_0"], optional = true }
-slint = { version = "1.17.1", default-features = false, features = ["renderer-skia"], optional = true }
-
-[build-dependencies]
-slint-build = { version = "1.17.1", optional = true }
 
 [dev-dependencies]
 allocation-counter = "0.8.1"
 divan = { version = "0.1.21", default-features = false }
 metastrip = "0.1.0"
-tempfile = "3.27"
+webp-animation = { version = "0.10.0", default-features = false, features = ["static"] }
 
 [[bench]]
 name = "memory"
@@ -127,6 +158,23 @@ strip = true
 
 [profile.dev.package.sharer]
 opt-level = 2
+
+# Text shaping, layout, and rasterising are too slow to judge an interface without this.
+# The packages of a platform contain its text system, on Linux the renderer does.
+[profile.dev.package.gpui]
+opt-level = 3
+
+[profile.dev.package.gpui_renderer_wgpu]
+opt-level = 3
+
+[profile.dev.package.gpui_platform_windows]
+opt-level = 3
+
+[profile.dev.package.gpui_platform_apple]
+opt-level = 3
+
+[profile.dev.package.taffy]
+opt-level = 3
 
 [profile.ci]
 inherits = "dev"
@@ -141,3 +189,8 @@ unsafe_code = "deny"
 all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
 module_name_repetitions = "allow"
+
+# Copies of what GPUI uses, each with a repair that its README describes.
+[patch.crates-io]
+accesskit_unix = { path = "patches/accesskit_unix" }
+gpui_platform_windows = { path = "patches/gpui_platform_windows" }

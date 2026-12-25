@@ -51,20 +51,20 @@ fn find_in(
 }
 
 fn is_executable(path: &Path) -> bool {
-    path.metadata().is_ok_and(|metadata| {
-        if !metadata.is_file() {
-            return false;
-        }
+    path.metadata()
+        .is_ok_and(|metadata| metadata.is_file() && may_execute(&metadata))
+}
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
+#[cfg(unix)]
+fn may_execute(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
 
-            metadata.permissions().mode() & 0o111 != 0
-        }
-        #[cfg(not(unix))]
-        true
-    })
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+const fn may_execute(_metadata: &std::fs::Metadata) -> bool {
+    true
 }
 
 fn standard_directories() -> Vec<PathBuf> {

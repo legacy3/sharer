@@ -1,7 +1,7 @@
 use allocation_counter::measure;
 use sharer::{
     history::HistoryEntry,
-    upload::{UploadClient, UploadPayload, UploadReceipt, UploadRoute},
+    upload::{UploadClient, UploadPayload, UploadReceipt, UploadRoute, UploadTarget, UploaderKind},
     validate_lifetime,
 };
 use std::{
@@ -169,22 +169,28 @@ fn stripping_a_large_file_uses_bounded_memory_and_a_streamed_result() {
 
 #[test]
 fn stripping_in_memory_exif_reuses_the_capture_buffer() {
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    // One entry, which says that a camera was held as usual.
+    let upright = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x01\0\0\0\0\0\0";
 
-    png.extend_from_slice(&4_u32.to_be_bytes());
-    png.extend_from_slice(b"eXIf");
-    png.extend_from_slice(b"meta");
-    png.extend_from_slice(&[0; 4]);
-    png.extend_from_slice(&0_u32.to_be_bytes());
-    png.extend_from_slice(b"IEND");
-    png.extend_from_slice(&[0; 4]);
+    for exif in [&b"meta"[..], upright] {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
 
-    let mut payload =
-        UploadPayload::from_bytes(png, "capture.png".to_owned(), "image/png".to_owned());
-    let allocations = measure(|| payload.remove_exif().unwrap());
+        png.extend_from_slice(&u32::try_from(exif.len()).unwrap().to_be_bytes());
+        png.extend_from_slice(b"eXIf");
+        png.extend_from_slice(exif);
+        png.extend_from_slice(&[0; 4]);
+        png.extend_from_slice(&0_u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&[0; 4]);
 
-    assert_eq!(allocations.count_total, 0);
-    assert_eq!(allocations.bytes_total, 0);
+        let mut payload =
+            UploadPayload::from_bytes(png, "capture.png".to_owned(), "image/png".to_owned());
+        let allocations = measure(|| payload.remove_exif().unwrap());
+
+        assert_eq!(allocations.count_total, 0);
+        assert_eq!(allocations.bytes_total, 0);
+        assert_eq!(payload.len(), 20);
+    }
 }
 
 #[test]
@@ -200,7 +206,12 @@ fn streaming_a_large_file_has_a_size_independent_peak_allocation() {
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || serve_one_upload(listener.accept().unwrap().0));
     let endpoint = format!("http://{address}/upload");
-    let client = UploadClient::new(&endpoint, &UploadRoute::Direct, None).unwrap();
+    let target = UploadTarget {
+        kind: UploaderKind::Custom,
+        custom_url: endpoint,
+        ..UploadTarget::default()
+    };
+    let client = UploadClient::for_target(&target, &UploadRoute::Direct).unwrap();
     let payload = UploadPayload::from_path(&path).unwrap();
     let mut receipt = None;
     let allocations = measure(|| {

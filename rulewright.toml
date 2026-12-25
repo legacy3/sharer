@@ -32,12 +32,22 @@ enabled = true
 # Business logic and pure formatting modules remain subject to this rule.
 ignore = [
     "build.rs",
-    "src/app/native_renderer.rs",
+    # Picks the display server and Mesa's software drivers before the first driver loads.
+    "src/app/native/linux.rs",
+    # Hands the current time to the controller, so that tests can choose their own.
+    "src/app/shell.rs",
     "src/autostart.rs",
+    # Asks for the display server, and removes the picture that the desktop portal hands over.
+    "src/capture/wayland.rs",
+    "src/capture/wayland/portal.rs",
+    # Asks for the display server, as `xcap` does for the pixels.
+    "src/capture/x11.rs",
     "src/recording/ffmpeg.rs",
     "src/recording/ffmpeg/install.rs",
     "src/recording/mp4.rs",
     "src/single_instance.rs",
+    "src/single_instance/unix.rs",
+    "src/single_instance/windows.rs",
     "src/storage.rs",
 ]
 
@@ -104,13 +114,12 @@ ignore = []
 
 [rules.rust_busy_wait]
 enabled = true
-# Rulewright 0.1.2 recognizes park(), but not park_timeout().
-# This listener parks when idle; dropping its guard unparks it for shutdown.
-ignore = ["src/single_instance.rs"]
+ignore = []
 
 [rules.rust_catch_unwind]
 enabled = true
-ignore = []
+# One broken file must not end the preview, the thumbnails, or the uploads of the session.
+ignore = ["src/app/fault.rs"]
 
 [rules.rust_cfg_not_test]
 enabled = true
@@ -144,8 +153,9 @@ ignore = []
 
 [rules.rust_concrete_io_param]
 enabled = true
-# The IPC guard owns a File lock and uses TcpStream-specific socket timeouts.
-ignore = ["src/single_instance.rs"]
+# The guard owns a File lock, and the timeouts of a socket belong to its own type.
+# FFmpeg gets the file of a recording itself, as its output.
+ignore = ["src/recording/mp4.rs", "src/single_instance.rs", "src/single_instance/unix.rs"]
 types = [
     "File",
     "Stdin",
@@ -178,7 +188,9 @@ ignore = []
 
 [rules.rust_deep_exit]
 enabled = true
-ignore = []
+# AppKit ends the process inside the event loop, so an error that prevents the start
+# never gets back to main and its exit code.
+ignore = ["src/app/shell.rs"]
 
 [rules.rust_deeply_nested_types]
 enabled = true
@@ -316,18 +328,25 @@ ignore = []
 
 [rules.rust_global_state]
 enabled = true
-ignore = []
+ignore = [
+    # Windows calls a keyboard hook without any context, only on the thread that set it.
+    # The state is a channel, and it is closed as soon as the recorder is dropped.
+    "src/app/native/windows/keyboard.rs",
+    # GTK belongs to one thread for the whole process. The state is the way to that thread.
+    "src/app/native/linux/gtk_thread.rs",
+    # Keep one clipboard selection owner across UI and upload worker operations.
+    # Session guards own its lifetime; the registry only retains a weak reference.
+    "src/clipboard.rs",
+    # One synchronized permit bounds installer DNS across cancelled runtimes.
+    # Regression tests inject independent permits and exercise their release.
+    "src/recording/ffmpeg/install/resolver.rs",
+]
 
 [rules.rust_hardcoded_url]
 enabled = true
 ignore = [
     # Download URLs and SHA-256 checksums form one pinned release manifest.
     "src/recording/ffmpeg/install.rs",
-    "src/upload/providers/imgur.rs",
-    "src/upload/providers/sul.rs",
-    "src/upload/providers/transfer_sh.rs",
-    "src/upload/providers/uguu.rs",
-    "src/upload/providers/vgy.rs",
 ]
 
 [rules.rust_impl_into_for_owned]

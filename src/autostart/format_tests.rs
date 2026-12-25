@@ -1,4 +1,7 @@
-use super::{LINUX_LAUNCH_SCRIPT, launch_agent, linux_argument, windows_executable};
+use super::{
+    LINUX_LAUNCH_SCRIPT, LoginEntry, launch_agent, launch_agent_entry, linux_argument, linux_entry,
+    linux_unescaped, windows_command, windows_entry, windows_executable,
+};
 
 #[test]
 fn windows_disabled_state_is_not_inferred_from_timestamp() {
@@ -16,16 +19,47 @@ fn linux_status_rejects_disabled_or_outdated_entries() {
     let executable = "/opt/Share R/ShareR";
     let data = super::linux_desktop_entry(executable).unwrap();
 
-    assert!(super::linux_is_enabled(&data, executable).unwrap());
-    assert!(!super::linux_is_enabled(&data, "/opt/old/ShareR").unwrap());
-    assert!(!super::linux_is_enabled(&format!("{data}Hidden=true\n"), executable).unwrap());
-    assert!(
-        !super::linux_is_enabled(
-            &format!("{data}X-GNOME-Autostart-enabled=false\n"),
-            executable
-        )
-        .unwrap()
+    assert_eq!(
+        linux_entry(&data, executable).unwrap(),
+        LoginEntry::ThisCopy
     );
+    assert_eq!(
+        linux_entry(&data, "/opt/new/ShareR").unwrap(),
+        LoginEntry::OtherCopy(executable.into())
+    );
+
+    for entry in [
+        format!("{data}Hidden=true\n"),
+        format!("{data}X-GNOME-Autostart-enabled=false\n"),
+        data.replace("/bin/sh", "/bin/true"),
+    ] {
+        for executable in [executable, "/opt/new/ShareR"] {
+            assert_eq!(
+                linux_entry(&entry, executable).unwrap(),
+                LoginEntry::Nothing
+            );
+        }
+    }
+}
+
+#[test]
+fn windows_entries_name_the_program_that_starts() {
+    let executable = r"C:\Tools\ShareR\ShareR.exe";
+    let old = LoginEntry::OtherCopy(r"C:\Old tools\ShareR.exe".into());
+
+    for (command, entry) in [
+        (windows_command(executable).unwrap(), LoginEntry::ThisCopy),
+        (
+            r#""C:\Old tools\ShareR.exe" --background"#.to_owned(),
+            old.clone(),
+        ),
+        (r"C:\Old tools\ShareR.exe".to_owned(), old),
+        // It would open a window, so it is not what the switch means.
+        (format!("\"{executable}\""), LoginEntry::Nothing),
+        (String::new(), LoginEntry::Nothing),
+    ] {
+        assert_eq!(windows_entry(&command, executable).unwrap(), entry);
+    }
 }
 
 #[test]
@@ -33,23 +67,25 @@ fn macos_status_requires_matching_enabled_program() {
     let executable = "/Applications/Share R & <x>/ShareR";
     let data = launch_agent(executable).unwrap();
 
-    assert!(super::launch_agent_is_enabled(&data, executable));
-    assert!(!super::launch_agent_is_enabled(
-        &data,
-        "/Applications/old/ShareR"
-    ));
-    assert!(!super::launch_agent_is_enabled(
-        &data.replace(
+    let entry = |data: &str| launch_agent_entry(data, executable);
+
+    assert_eq!(entry(&data), LoginEntry::ThisCopy);
+    assert_eq!(
+        launch_agent_entry(&data, "/Applications/new/ShareR"),
+        LoginEntry::OtherCopy(executable.into())
+    );
+    assert_eq!(
+        entry(&data.replace(
             "<key>RunAtLoad</key><true/>",
             "<key>RunAtLoad</key><false/>"
-        ),
-        executable
-    ));
-    assert!(!super::launch_agent_is_enabled(
-        &data.replace("</dict>", "<key>Disabled</key><true/></dict>"),
-        executable
-    ));
-    assert!(!super::launch_agent_is_enabled("not a plist", executable));
+        )),
+        LoginEntry::Nothing
+    );
+    assert_eq!(
+        entry(&data.replace("</dict>", "<key>Disabled</key><true/></dict>")),
+        LoginEntry::Nothing
+    );
+    assert_eq!(entry("not a plist"), LoginEntry::Nothing);
 }
 
 #[test]
@@ -61,40 +97,37 @@ fn macos_status_accepts_apple_plist_doctype() {
          \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">",
     );
 
-    assert!(super::launch_agent_is_enabled(&data, executable));
+    assert_eq!(launch_agent_entry(&data, executable), LoginEntry::ThisCopy);
 }
 
 #[test]
 fn macos_status_checks_program_override_and_plist_structure() {
     let executable = "/Applications/ShareR";
+    let old = "/Applications/old/ShareR";
     let data = launch_agent(executable).unwrap();
+    let with = |more: &str| data.replace("</dict>", &format!("{more}</dict>"));
+    let entry = |data: &str| launch_agent_entry(data, executable);
 
-    assert!(!super::launch_agent_is_enabled(
-        &data.replace(
-            "</dict>",
-            "<key>Program</key><string>/Applications/old/ShareR</string></dict>"
-        ),
-        executable
-    ));
-    assert!(super::launch_agent_is_enabled(
-        &data.replace(
-            "</dict>",
-            "<key>Program</key><string>/Applications/ShareR</string></dict>"
-        ),
-        executable
-    ));
-    assert!(!super::launch_agent_is_enabled(
-        &data.replace("</dict>", "<key>Disabled</key></dict>"),
-        executable
-    ));
-    assert!(!super::launch_agent_is_enabled(
-        &data.replace("plist", "not-a-plist"),
-        executable
-    ));
-    assert!(!super::launch_agent_is_enabled(
-        &data.replace("<string>ShareR</string>", "<integer>ShareR</integer>"),
-        executable
-    ));
+    assert_eq!(
+        entry(&with(&format!("<key>Program</key><string>{old}</string>"))),
+        LoginEntry::OtherCopy(old.into())
+    );
+    assert_eq!(
+        entry(&with(&format!(
+            "<key>Program</key><string>{executable}</string>"
+        ))),
+        LoginEntry::ThisCopy
+    );
+
+    for broken in [
+        with("<key>Program</key><true/>"),
+        with("<key>Disabled</key>"),
+        data.replace("plist", "not-a-plist"),
+        data.replace("<string>ShareR</string>", "<integer>ShareR</integer>"),
+        data.replace("<string>--background</string>", ""),
+    ] {
+        assert_eq!(entry(&broken), LoginEntry::Nothing, "{broken}");
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -118,7 +151,7 @@ fn macos_native_plist_tools_preserve_startup_arguments() {
     );
     let data = std::fs::read_to_string(&path).unwrap();
 
-    assert!(super::launch_agent_is_enabled(&data, executable));
+    assert_eq!(launch_agent_entry(&data, executable), LoginEntry::ThisCopy);
     let output = std::process::Command::new("/usr/libexec/PlistBuddy")
         .args(["-c", "Print :ProgramArguments:0"])
         .arg(&path)
@@ -178,6 +211,7 @@ fn linux_escapes_both_desktop_entry_layers_and_literal_field_codes() {
             expected,
             "the desktop entry must preserve the exact executable path"
         );
+        assert_eq!(linux_unescaped(expected).as_deref(), Some(executable));
     }
 
     for executable in ["/opt/Share\nR", "/opt/Share\0R"] {
