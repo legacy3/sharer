@@ -44,6 +44,8 @@ fn download_source_matches_each_shipped_platform_and_architecture() {
     assert!(source_for("linux", "arm").is_err());
 }
 
+const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
 #[test]
 fn streaming_hash_and_cancellation_do_not_publish_a_partial_download() {
     let cancelled = AtomicBool::new(false);
@@ -52,17 +54,23 @@ fn streaming_hash_and_cancellation_do_not_publish_a_partial_download() {
     let mut writer = DownloadWriter::new(&mut output, Some(3));
 
     writer.push(contents, &cancelled).unwrap();
-    let checksum = writer.finish().unwrap();
-
-    assert_eq!(
-        checksum,
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
+    writer.finish(ABC).unwrap();
     assert_eq!(output, contents);
     let mut writer = DownloadWriter::new(Vec::new(), Some(4));
 
     writer.push(contents, &cancelled).unwrap();
-    assert!(writer.finish().is_err());
+    assert!(writer.finish(ABC).is_err());
+
+    let mut writer = DownloadWriter::new(Vec::new(), Some(3));
+
+    writer.push(b"abd", &cancelled).unwrap();
+    assert!(
+        writer
+            .finish(ABC)
+            .unwrap_err()
+            .to_string()
+            .contains("checksum")
+    );
     cancelled.store(true, Ordering::Release);
     let mut output = Vec::new();
 
@@ -71,12 +79,12 @@ fn streaming_hash_and_cancellation_do_not_publish_a_partial_download() {
             .push(contents, &cancelled)
             .is_err()
     );
-    assert!(output.is_empty());
+    assert_eq!(output, b"");
     let mut writer = DownloadWriter::new(Vec::new(), None);
 
     writer.total = MAX_DOWNLOAD_BYTES;
     assert!(writer.push(b"x", &AtomicBool::new(false)).is_err());
-    assert!(writer.output.is_empty());
+    assert_eq!(writer.output, b"");
 }
 
 #[test]

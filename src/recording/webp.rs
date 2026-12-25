@@ -1,351 +1,170 @@
-//! Append independent WebP frames without retaining an animation in the native encoder.
+//! Record an animated WebP file, frame by frame.
 //!
-//! RIFF/VP8X/ANIM/ANMF layout follows Google's WebP Container Specification:
-//! <https://developers.google.com/speed/webp/docs/riff_container>.
+//! A frame that is the same as the last one only makes that one longer.
+//! Of any other frame, only the part that changed is encoded, by several threads at once.
 
-use std::io::{Seek, SeekFrom, Write};
+use std::{
+    collections::VecDeque,
+    io::{Seek, Write},
+    sync::Arc,
+    thread::{self, JoinHandle},
+};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use sharer::capture::recording_frame_bytes;
 
-const HEADER_BYTES: u64 = 44;
-const MAX_FILE_BYTES: u64 = u32::MAX as u64 + 8;
+use super::{Added, Ending, Finished, FrameWriter, UNEXPECTED_FRAME_SIZE};
+use changes::Area;
+use container::Container;
 
-struct FramePosition {
-    duration_offset: u64,
+mod changes;
+mod container;
+mod encoder;
+
+pub(super) use container::repair;
+
+/// Each thread holds a frame of up to 32 MiB. More of them only help to record 4K at 60 fps.
+const MOST_THREADS: usize = 4;
+
+/// The pixels of a frame, which the next one is compared with.
+struct Frame(Vec<u8>);
+
+/// A frame whose turn in the file has not come.
+struct Pending {
+    area: Area,
     timestamp: i32,
+    encoder: JoinHandle<Result<Vec<u8>>>,
 }
 
 pub(super) struct WebpWriter<W> {
-    output: W,
-    dimensions: (u32, u32),
-    length: u64,
-    max_bytes: u64,
-    previous: Option<FramePosition>,
-    has_alpha: bool,
+    file: Container<W>,
+    latest: Option<Arc<Frame>>,
+    pending: VecDeque<Pending>,
+    threads: usize,
+    /// The time of the first frame that is missing. The file was full, or something failed.
+    end: Option<i32>,
 }
 
 impl<W> WebpWriter<W>
 where
     W: Write + Seek,
 {
-    pub(super) fn new(mut output: W, dimensions: (u32, u32), max_bytes: u64) -> Result<Self> {
-        recording_frame_bytes(dimensions)?;
-        anyhow::ensure!(
-            max_bytes >= HEADER_BYTES,
-            "recording file limit is too small"
-        );
-        let mut header = [0_u8; 44];
-
-        header[..4].copy_from_slice(b"RIFF");
-        header[8..16].copy_from_slice(b"WEBPVP8X");
-        header[16..20].copy_from_slice(&10_u32.to_le_bytes());
-        header[20] = 0x02; // Animation; the alpha flag is patched at finalization.
-        header[24..27].copy_from_slice(&uint24(dimensions.0 - 1)?);
-        header[27..30].copy_from_slice(&uint24(dimensions.1 - 1)?);
-        header[30..34].copy_from_slice(b"ANIM");
-        header[34..38].copy_from_slice(&6_u32.to_le_bytes());
-        // Transparent background and infinite looping, matching EncoderOptions::default().
-        output.write_all(&header)?;
+    pub(super) fn new(output: W, dimensions: (u32, u32), max_bytes: u64) -> Result<Self> {
+        let processors = thread::available_parallelism().map_or(1, usize::from);
 
         Ok(Self {
-            output,
-            dimensions,
-            length: HEADER_BYTES,
-            max_bytes: max_bytes.min(MAX_FILE_BYTES),
-            previous: None,
-            has_alpha: false,
+            file: Container::new(output, dimensions, max_bytes)?,
+            latest: None,
+            pending: VecDeque::new(),
+            // The other half is for what is being recorded.
+            threads: (processors / 2).clamp(1, MOST_THREADS),
+            end: None,
         })
     }
 
-    pub(super) const fn dimensions(&self) -> (u32, u32) {
-        self.dimensions
-    }
+    /// Write the frames that are ready, and wait until at most `most` are left.
+    ///
+    /// Returns false if the file is full. Nothing is written after that, or after a failure.
+    fn write_until(&mut self, most: usize) -> Result<bool> {
+        while self.pending.len() > most
+            || self
+                .pending
+                .front()
+                .is_some_and(|next| next.encoder.is_finished())
+        {
+            let Some(next) = self.pending.pop_front() else {
+                break;
+            };
+            let written = next
+                .encoder
+                .join()
+                .map_err(|error| {
+                    anyhow::anyhow!("the WebP encoder stopped unexpectedly: {error:?}")
+                })
+                .flatten()
+                .and_then(|encoded| self.file.add_frame(&encoded, next.area, next.timestamp));
 
-    /// Return false without changing the file if the complete next frame will not fit.
-    pub(super) fn add_frame(&mut self, encoded: &[u8], timestamp: i32) -> Result<bool> {
-        let frame = frame_data(encoded, self.dimensions)?;
-        let chunk_size = frame_chunk_size(frame.bytes.len())?;
-        let next_length = self
-            .length
-            .checked_add(u64::from(chunk_size) + 8)
-            .context("recording file is too large")?;
+            if !matches!(written, Ok(true)) {
+                self.end = Some(next.timestamp);
+                self.pending.clear();
 
-        if next_length > self.max_bytes {
-            return Ok(false);
+                return written;
+            }
         }
-
-        // RIFF's size is patched only after recording; reject an impossible size now.
-        u32::try_from(next_length - 8).context("recording exceeds the WebP file size limit")?;
-        self.finish_previous_frame(timestamp)?;
-        self.output.seek(SeekFrom::Start(self.length))?;
-        self.output.write_all(b"ANMF")?;
-        self.output.write_all(&chunk_size.to_le_bytes())?;
-        let mut header = [0_u8; 16];
-
-        header[..12].copy_from_slice(&frame.rectangle);
-        // Each independently encoded crop has a transparent canvas outside its rectangle.
-        // Clear the preceding rectangle to transparent, then overwrite the new rectangle.
-        // This also preserves transparency when the encoder optimizes a frame to a crop.
-        header[15] = 0x03; // Do not blend; dispose to the transparent background.
-        self.output.write_all(&header)?;
-        self.output.write_all(frame.bytes)?;
-        self.previous = Some(FramePosition {
-            duration_offset: self.length + 20,
-            timestamp,
-        });
-        self.length = next_length;
-        self.has_alpha |= frame.has_alpha;
 
         Ok(true)
     }
+}
 
-    pub(super) fn finish(mut self, timestamp: i32) -> Result<(W, u64)> {
-        anyhow::ensure!(self.previous.is_some(), "recording produced no frames");
-        self.finish_previous_frame(timestamp)?;
-        self.output.seek(SeekFrom::Start(20))?;
-        self.output
-            .write_all(&[0x02 | if self.has_alpha { 0x10 } else { 0 }])?;
-        self.output.seek(SeekFrom::Start(4))?;
-        self.output.write_all(
-            &u32::try_from(self.length - 8)
-                .context("recording exceeds the WebP file size limit")?
-                .to_le_bytes(),
-        )?;
-        self.output.rewind()?;
+impl<W> FrameWriter for WebpWriter<W>
+where
+    W: Write + Seek,
+{
+    type Output = W;
 
-        Ok((self.output, self.length))
+    fn dimensions(&self) -> (u32, u32) {
+        self.file.dimensions()
     }
 
-    fn finish_previous_frame(&mut self, timestamp: i32) -> Result<()> {
-        let Some(previous) = &self.previous else {
-            return Ok(());
+    fn add_rgba(&mut self, image: Option<Vec<u8>>, timestamp: i32) -> Result<Added> {
+        let dimensions = self.dimensions();
+
+        if let Some(image) = &image {
+            anyhow::ensure!(
+                image.len() == recording_frame_bytes(dimensions)?,
+                UNEXPECTED_FRAME_SIZE
+            );
+        }
+
+        let changed = match (&image, &self.latest) {
+            (None, _) => None,
+            (Some(image), Some(latest)) => changes::between(&latest.0, image, dimensions),
+            (Some(_), None) => Some(Area::whole(dimensions)),
         };
-        let duration = timestamp
-            .checked_sub(previous.timestamp)
-            .and_then(|milliseconds| u32::try_from(milliseconds).ok())
-            .filter(|milliseconds| *milliseconds > 0)
-            .context("recording timestamps must increase")?;
-        let duration_bytes = uint24(duration)?;
+        let (Some(image), Some(area)) = (image, changed) else {
+            // A frame stays until the next one, and says how long that was only then.
+            let is_open = self.write_until(self.threads)?;
 
-        self.output
-            .seek(SeekFrom::Start(previous.duration_offset))?;
-        self.output.write_all(&duration_bytes)?;
+            return Ok(if is_open { Added::Kept } else { Added::Full });
+        };
 
-        Ok(())
-    }
-}
-
-fn frame_chunk_size(data_length: usize) -> Result<u32> {
-    u32::try_from(data_length)
-        .ok()
-        .and_then(|length| length.checked_add(16))
-        .context("encoded recording frame is too large")
-}
-
-fn uint24(value: u32) -> Result<[u8; 3]> {
-    anyhow::ensure!(value <= 0x00ff_ffff, "recording frame duration is too long");
-    let bytes = value.to_le_bytes();
-
-    Ok([bytes[0], bytes[1], bytes[2]])
-}
-
-struct EncodedFrame<'a> {
-    bytes: &'a [u8],
-    rectangle: [u8; 12],
-    has_alpha: bool,
-}
-
-/// Extract a static frame or the native encoder's optimized single-frame animation.
-fn frame_data(encoded: &[u8], dimensions: (u32, u32)) -> Result<EncodedFrame<'_>> {
-    anyhow::ensure!(
-        encoded.get(..4) == Some(b"RIFF") && encoded.get(8..12) == Some(b"WEBP"),
-        "encoder returned an invalid WebP frame"
-    );
-    let riff_length = u32::from_le_bytes(encoded[4..8].try_into()?);
-
-    anyhow::ensure!(
-        u64::from(riff_length) + 8 == u64::try_from(encoded.len())?,
-        "encoder returned an invalid WebP frame size"
-    );
-    let mut offset = 12_usize;
-    let mut features = None;
-    let mut animation_params = false;
-    let mut image = None;
-    let mut has_alpha = false;
-    let mut rectangle = [0_u8; 12];
-
-    rectangle[6..9].copy_from_slice(&uint24(dimensions.0 - 1)?);
-    rectangle[9..12].copy_from_slice(&uint24(dimensions.1 - 1)?);
-
-    while offset < encoded.len() {
-        let chunk = read_chunk(encoded, offset)?;
-
-        match chunk.kind {
-            b"VP8X" if offset == 12 && chunk.body.len() == 10 => {
-                anyhow::ensure!(
-                    read_uint24(&chunk.body[4..7]) + 1 == dimensions.0
-                        && read_uint24(&chunk.body[7..10]) + 1 == dimensions.1,
-                    "encoder returned unexpected WebP canvas dimensions"
-                );
-                features = Some(chunk.body[0]);
-                has_alpha = chunk.body[0] & 0x10 != 0;
-            }
-
-            b"ANIM"
-                if !animation_params
-                    && image.is_none()
-                    && features.is_some_and(|flags| flags & 0x02 != 0)
-                    && chunk.body.len() == 6 =>
-            {
-                animation_params = true;
-            }
-
-            b"ANMF" if animation_params && image.is_none() && chunk.body.len() >= 16 => {
-                rectangle.copy_from_slice(&chunk.body[..12]);
-                has_alpha |= validate_rectangle(&rectangle, dimensions)?;
-                image = Some(image_chunks(&chunk.body[16..])?);
-            }
-
-            b"ALPH" | b"VP8 " | b"VP8L" if !animation_params && image.is_none() => {
-                image = Some(image_chunks(&encoded[offset..])?);
-
-                break;
-            }
-
-            _ => bail!("encoder returned an unexpected WebP frame chunk"),
+        // Waiting here slows the recording down instead of filling the memory.
+        if !self.write_until(self.threads - 1)? {
+            return Ok(Added::Full);
         }
 
-        offset = chunk.end;
+        let width = usize::try_from(dimensions.0)?;
+        let frame = Arc::new(Frame(image));
+
+        self.latest = Some(Arc::clone(&frame));
+        self.pending.push_back(Pending {
+            area,
+            timestamp,
+            encoder: thread::Builder::new()
+                .name("sharer-webp".into())
+                .spawn(move || encoder::encode(&frame.0, width, area))
+                .context("failed to start the WebP encoder")?,
+        });
+
+        Ok(Added::Kept)
     }
 
-    let image = image.context("WebP frame has no pixels")?;
+    fn finish(mut self, timestamp: i32) -> Result<Finished<W>> {
+        let ending = match self.write_until(0) {
+            Ok(true) => Ending::Requested,
+            Ok(false) => Ending::FileLimit,
+            Err(error) if self.file.is_empty() => return Err(error),
+            Err(error) => Ending::Failed(error),
+        };
+        let (output, length) = self.file.finish(self.end.unwrap_or(timestamp))?;
 
-    Ok(EncodedFrame {
-        bytes: image.bytes,
-        rectangle,
-        has_alpha: has_alpha || image.has_alpha,
-    })
-}
-
-struct Chunk<'a> {
-    kind: &'a [u8],
-    body: &'a [u8],
-    end: usize,
-}
-
-fn read_chunk(encoded: &[u8], offset: usize) -> Result<Chunk<'_>> {
-    let header_end = offset.checked_add(8).context("WebP frame is too large")?;
-    let header = encoded
-        .get(offset..header_end)
-        .context("encoder returned a truncated WebP chunk")?;
-    let length = usize::try_from(u32::from_le_bytes(header[4..8].try_into()?))?;
-    let body_end = header_end
-        .checked_add(length)
-        .context("WebP frame is too large")?;
-    let end = body_end
-        .checked_add(length % 2)
-        .filter(|end| *end <= encoded.len())
-        .context("encoder returned a truncated WebP chunk")?;
-
-    Ok(Chunk {
-        kind: &header[..4],
-        body: &encoded[header_end..body_end],
-        end,
-    })
-}
-
-struct EncodedImage<'a> {
-    bytes: &'a [u8],
-    has_alpha: bool,
-}
-
-/// Extract the padded ALPH + VP8 or VP8L chunks, retaining no pixel or byte copies.
-fn image_chunks(chunks: &[u8]) -> Result<EncodedImage<'_>> {
-    let mut offset = 0;
-    let mut has_alpha = false;
-    let mut has_pixels = false;
-
-    while offset < chunks.len() {
-        let chunk = read_chunk(chunks, offset)?;
-
-        match chunk.kind {
-            b"ALPH" if !has_alpha && !has_pixels => has_alpha = true,
-
-            b"VP8 " if !has_pixels => has_pixels = true,
-
-            b"VP8L" if !has_alpha && !has_pixels && chunk.body.len() >= 5 => {
-                has_alpha = chunk.body[4] & 0x10 != 0;
-                has_pixels = true;
-            }
-
-            _ => bail!("encoder returned an unexpected WebP image chunk"),
-        }
-
-        offset = chunk.end;
+        Ok(Finished {
+            output,
+            length,
+            ending,
+        })
     }
-
-    anyhow::ensure!(has_pixels, "WebP frame has no pixels");
-
-    Ok(EncodedImage {
-        bytes: chunks,
-        has_alpha,
-    })
-}
-
-fn read_uint24(bytes: &[u8]) -> u32 {
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])
-}
-
-/// Return whether a cropped frame leaves part of its independent canvas transparent.
-fn validate_rectangle(rectangle: &[u8; 12], dimensions: (u32, u32)) -> Result<bool> {
-    let x = read_uint24(&rectangle[..3]) * 2;
-    let y = read_uint24(&rectangle[3..6]) * 2;
-    let width = read_uint24(&rectangle[6..9]) + 1;
-    let height = read_uint24(&rectangle[9..12]) + 1;
-
-    anyhow::ensure!(
-        x + width <= dimensions.0 && y + height <= dimensions.1,
-        "encoder returned an invalid WebP frame rectangle"
-    );
-
-    Ok(x != 0 || y != 0 || width != dimensions.0 || height != dimensions.1)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{frame_chunk_size, frame_data, uint24};
-
-    #[test]
-    fn webp_field_arithmetic_rejects_overflow() {
-        assert!(frame_chunk_size(usize::MAX).is_err());
-        assert!(frame_chunk_size(usize::try_from(u32::MAX).unwrap()).is_err());
-        assert_eq!(frame_chunk_size(20).unwrap(), 36);
-        assert_eq!(uint24(0x00ff_ffff).unwrap(), [255; 3]);
-        assert!(uint24(0x0100_0000).is_err());
-    }
-
-    #[test]
-    fn malformed_encoder_output_is_rejected() {
-        for bytes in [b"RIFF".as_slice(), b"RIFF\x04\0\0\0WEBPVP8 "] {
-            assert!(frame_data(bytes, (2, 2)).is_err());
-        }
-    }
-
-    #[test]
-    fn format_ceiling_stops_before_appending_an_unrepresentable_frame() {
-        let encoded = crate::recording::encode_frame((2, 2), &[255; 16]).unwrap();
-        let mut writer =
-            super::WebpWriter::new(std::io::Cursor::new(Vec::new()), (2, 2), u64::MAX).unwrap();
-
-        assert!(writer.add_frame(&encoded, 0).unwrap());
-        let bytes = writer.output.get_ref().clone();
-
-        // Exercise the size arithmetic without allocating or writing four GiB.
-        writer.length = super::MAX_FILE_BYTES - 1;
-
-        assert!(!writer.add_frame(&encoded, 20).unwrap());
-        assert_eq!(writer.output.get_ref(), &bytes);
-        assert_eq!(writer.previous.as_ref().unwrap().timestamp, 0);
-    }
-}
+mod tests;

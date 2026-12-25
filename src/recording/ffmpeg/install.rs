@@ -165,8 +165,8 @@ async fn download(
         .dns_resolver(resolver::InstallerResolver)
         .https_only(true)
         .connect_timeout(Duration::from_secs(10))
+        // Only silence ends a download. A slow line may take as long as it needs.
         .read_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(180))
         .user_agent(concat!("ShareR/", env!("CARGO_PKG_VERSION")));
     let builder = match preferred_upload_route(require_proxy)? {
         UploadRoute::Direct => builder,
@@ -192,12 +192,7 @@ async fn download(
         tokio::task::yield_now().await;
     }
 
-    anyhow::ensure!(
-        writer.finish()? == source.sha256,
-        "FFmpeg download checksum did not match; nothing was installed"
-    );
-
-    Ok(())
+    writer.finish(source.sha256)
 }
 
 async fn cancellable<F>(future: F, cancelled: &AtomicBool) -> Result<F::Output>
@@ -213,14 +208,14 @@ where
 
     match select(Box::pin(future), Box::pin(cancellation)).await {
         Either::Left((result, _)) => Ok(result),
-        Either::Right(_) => anyhow::bail!("FFmpeg download cancelled"),
+        Either::Right(_) => anyhow::bail!("FFmpeg download canceled"),
     }
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
     anyhow::ensure!(
         !cancelled.load(Ordering::Acquire),
-        "FFmpeg download cancelled"
+        "FFmpeg download canceled"
     );
 
     Ok(())
@@ -259,13 +254,19 @@ where
         Ok(())
     }
 
-    fn finish(self) -> Result<String> {
+    /// End the download, which is only good with exactly the expected contents.
+    fn finish(self, sha256: &str) -> Result<()> {
         anyhow::ensure!(
             self.length.is_none_or(|length| length == self.total),
             "FFmpeg download was incomplete"
         );
 
-        Ok(hex::encode(self.hash.finalize()))
+        anyhow::ensure!(
+            hex::encode(self.hash.finalize()) == sha256,
+            "FFmpeg download checksum did not match; nothing was installed"
+        );
+
+        Ok(())
     }
 }
 

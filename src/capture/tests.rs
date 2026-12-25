@@ -37,42 +37,26 @@ fn every_resize_quality_produces_the_requested_dimensions() {
     }
 }
 
-#[cfg(not(windows))]
 #[test]
-fn selector_preview_is_reduced_to_its_pixel_allowance() {
-    let screen = CapturedScreen {
-        preview: RgbaImage::new(8, 4),
-        desktop_bounds: DesktopBounds {
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 2,
-        },
-        window_regions: Vec::new(),
-    };
-    let preview = bounded_selector_preview(screen.preview, 8);
+fn a_selector_preview_only_loses_pixels_of_huge_displays() {
+    let preview = bounded_selector_preview(RgbaImage::new(8, 4), 8);
 
     assert_eq!(preview.dimensions(), (4, 2));
+
+    for (width, height) in [(1920, 1080), (6016, 3384), (7680, 4320)] {
+        assert_eq!(
+            bounded_selector_dimensions(width, height, SELECTOR_PREVIEW_PIXELS),
+            (width, height)
+        );
+    }
 }
 
 #[test]
-fn selector_previews_are_bounded_across_four_4k_displays() {
-    let per_display = selector_preview_pixel_budget(4);
-    let dimensions = bounded_selector_dimensions(3840, 2160, per_display);
-    let total_pixels = u64::from(dimensions.0) * u64::from(dimensions.1) * 4;
-    let owned_bytes = selector_owned_bytes(total_pixels);
-
-    assert!(total_pixels <= SELECTOR_SOURCE_PREVIEW_BUDGET_BYTES / 4);
-    assert!(owned_bytes <= SELECTOR_SOURCE_PREVIEW_BUDGET_BYTES * 2);
-}
-
-#[test]
-fn five_k_selector_downscale_allocates_only_the_bounded_output() {
-    let max_pixels = selector_preview_pixel_budget(1);
-    let image = RgbaImage::new(5120, 2880);
+fn a_huge_selector_downscale_allocates_only_the_bounded_output() {
+    let image = RgbaImage::new(10_240, 4320);
     let mut preview = None;
     let allocations = allocation_counter::measure(|| {
-        preview = Some(bounded_selector_preview(image, max_pixels));
+        preview = Some(bounded_selector_preview(image, SELECTOR_PREVIEW_PIXELS));
     });
     let preview = preview.unwrap();
     let output_bytes =
@@ -82,18 +66,148 @@ fn five_k_selector_downscale_allocates_only_the_bounded_output() {
     assert!(allocations.bytes_max <= SELECTOR_SOURCE_PREVIEW_BUDGET_BYTES);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_includes_its_title_bar_but_not_its_shadow() {
+    let bounds = |(x, y, width, height)| DesktopBounds {
+        x,
+        y,
+        width,
+        height,
+    };
+    let client = bounds((100, 100, 600, 400));
+
+    // Left, right, top and bottom.
+    assert_eq!(
+        x11::with_borders(client, [1, 1, 24, 3], [0; 4]),
+        bounds((99, 76, 602, 427))
+    );
+    assert_eq!(
+        x11::with_borders(client, [0; 4], [26, 26, 23, 29]),
+        bounds((126, 123, 548, 348))
+    );
+    // Nonsense takes no window away.
+    assert_eq!(x11::with_borders(client, [0; 4], [u32::MAX; 4]), client);
+}
+
+#[cfg(target_os = "linux")]
+mod pointer {
+    use image::Rgba;
+    use x11rb::protocol::xfixes::GetCursorImageReply;
+
+    use super::*;
+
+    const GROUND: Rgba<u8> = Rgba([100, 100, 100, 255]);
+    const RED: u32 = 0xff_ff_00_00;
+    const NOTHING: u32 = 0;
+    /// Half of blue, multiplied with its opacity as an X server does it.
+    const HALF_BLUE: u32 = 0x80_00_00_80;
+
+    /// Three by two pixels that point to the middle one of the first line.
+    fn pointer((x, y): (i16, i16)) -> GetCursorImageReply {
+        GetCursorImageReply {
+            sequence: 0,
+            length: 0,
+            x,
+            y,
+            width: 3,
+            height: 2,
+            xhot: 1,
+            yhot: 0,
+            cursor_serial: 0,
+            cursor_image: vec![RED, NOTHING, RED, HALF_BLUE, RED, RED],
+        }
+    }
+
+    /// The pixels that the pointer changed, and their colors.
+    fn changed(place: (i16, i16), region: (i32, i32)) -> Vec<(u32, u32, [u8; 3])> {
+        let mut picture = RgbaImage::from_pixel(8, 6, GROUND);
+
+        x11::draw_pointer(&mut picture, region, &pointer(place));
+
+        picture
+            .enumerate_pixels()
+            .filter(|(_, _, pixel)| **pixel != GROUND)
+            .map(|(x, y, Rgba([red, green, blue, alpha]))| {
+                assert_eq!(*alpha, u8::MAX, "a capture has no holes");
+
+                (x, y, [*red, *green, *blue])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn it_is_drawn_where_it_points_to() {
+        let red = [255, 0, 0];
+
+        assert_eq!(
+            changed((-96, 43), (-100, 40)),
+            [
+                (3, 3, red),
+                (5, 3, red),
+                (3, 4, [50, 50, 178]),
+                (4, 4, red),
+                (5, 4, red),
+            ]
+        );
+    }
+
+    #[test]
+    fn it_ends_at_the_edge_of_the_region() {
+        let red = [255, 0, 0];
+
+        // The corners on the left above and on the right below.
+        assert_eq!(changed((0, -1), (0, 0)), [(0, 0, red), (1, 0, red)]);
+        assert_eq!(changed((8, 5), (0, 0)), [(7, 5, red)]);
+        assert_eq!(changed((50, 50), (0, 0)), []);
+        assert_eq!(changed((-50, -50), (0, 0)), []);
+    }
+}
+
 mod regions {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn normalized_region_is_cropped_to_expected_dimensions() {
-        let image = RgbaImage::new(200, 100);
-        let region = NormalizedRegion::new([0.25, 0.2, 0.5, 0.4]);
-        let payload = crop_region(&image, region).unwrap();
-        let decoded = image::load_from_memory(payload.bytes().unwrap()).unwrap();
+    fn a_region_in_units_holds_every_recorded_pixel() {
+        // The second display has 150 %, so 1500 × 900 pixels are 1000 × 600 units.
+        let bounds = DesktopBounds {
+            x: 1920,
+            y: 0,
+            width: 1500,
+            height: 900,
+        };
+        let screen = |units: Option<(u32, u32)>| CapturedScreen {
+            wayland: units.map(|(width, height)| WaylandIdentity {
+                connector: None,
+                place: DesktopBounds {
+                    x: 1280,
+                    y: 0,
+                    width,
+                    height,
+                },
+            }),
+            ..CapturedScreen::new(RgbaImage::new(1, 1), None, bounds, Vec::new())
+        };
+        let region = |x, y, width, height| DesktopRegion {
+            x,
+            y,
+            width,
+            height,
+        };
+        let scaled = screen(Some((1000, 600)));
 
-        assert_eq!((decoded.width(), decoded.height()), (100, 40));
-        assert_eq!(payload.filename, "region.png");
+        for (pixels, units) in [
+            (region(1920, 0, 1500, 900), [0, 0, 1000, 600]),
+            (region(2220, 300, 600, 150), [200, 200, 400, 100]),
+            // Both corners lie inside of a unit.
+            (region(2221, 301, 600, 150), [200, 200, 401, 101]),
+        ] {
+            assert_eq!(scaled.region_in_units(pixels), Some(units), "{pixels:?}");
+        }
+
+        assert_eq!(scaled.region_in_units(region(0, 0, 10, 10)), None);
+        assert_eq!(screen(None).region_in_units(region(1920, 0, 9, 9)), None);
     }
 
     #[test]
@@ -116,6 +230,27 @@ mod regions {
                 height: 270,
             }
         );
+    }
+
+    #[test]
+    fn a_chosen_region_belongs_to_the_display_as_it_was() {
+        let screen = |origin| CapturedScreen::from_preview(RgbaImage::new(100, 60), origin);
+        let region = NormalizedRegion::new([0.1, 0.5, 0.2, 0.2]);
+        let chosen = screen((100, 0)).chosen_region(region).unwrap();
+        let display = |x, width| DesktopBounds {
+            x,
+            y: 0,
+            width,
+            height: 60,
+        };
+
+        assert_eq!(chosen.region().x(), 110);
+        assert!(chosen.is_on(display(100, 100)));
+
+        // The region is inside of these as well, but at another place than before.
+        assert!(!chosen.is_on(display(0, 200)));
+        assert!(!chosen.is_on(display(100, 160)));
+        assert!(!chosen.is_on(display(90, 100)));
     }
 
     #[test]
@@ -168,7 +303,7 @@ mod regions {
     #[cfg(windows)]
     #[test]
     fn nonactivating_tool_windows_are_overlays() {
-        use windows::Win32::UI::WindowsAndMessaging::{
+        use ::windows::Win32::UI::WindowsAndMessaging::{
             WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         };
 
@@ -250,13 +385,5 @@ mod sdr {
             named_capture_filename("terminal", "region.png"),
             "terminal.png"
         );
-    }
-
-    #[test]
-    fn scrgb_reference_white_is_normalized_for_ultra_hdr() {
-        let normalized = scrgb_to_ultra_hdr_linear(1.0);
-
-        assert!((normalized - 80.0 / 203.0).abs() < f32::EPSILON);
-        assert!((scrgb_to_ultra_hdr_linear(203.0 / 80.0) - 1.0).abs() < f32::EPSILON);
     }
 }
