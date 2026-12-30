@@ -150,6 +150,9 @@ fn a_record_with_the_number_of_another_never_takes_over_the_focus_of_its_upload(
 }
 
 /// So it is with the result on the Capture page, whose file and link are still there.
+///
+/// The second, the path, the link, the name, and the size are compared as they were recorded. Only a
+/// record that has all of them in common with the removed one would pass for it.
 #[gpui_kit::test]
 fn a_result_without_its_record_does_nothing_with_the_next_one_of_its_number(
     cx: &mut TestAppContext,
@@ -160,24 +163,54 @@ fn a_result_without_its_record_does_nothing_with_the_next_one_of_its_number(
         Verb::DeleteLocalFile,
     ];
 
-    // Whether both still have a file, and whether ShareR itself has removed the record.
-    for (has_file, is_asked) in [(true, true), (true, false), (false, true), (false, false)] {
+    // Whether both still have a file, whether both have a link, whether ShareR itself has removed
+    // the record, and the name and size of the next one.
+    for (has_file, has_link, is_asked, name, size) in [
+        (true, true, true, "map.png", 5000),
+        (true, true, false, "map.png", 5000),
+        (false, true, true, "map.png", 5000),
+        (false, true, false, "map.png", 5000),
+        (true, false, false, "chart.png", 7001),
+        (true, false, false, "map.png", 5000),
+    ] {
         let mut app = TestApp::open(cx);
-        // They were made in the same second.
-        let made = |app: &TestApp<'_>, name| {
-            let mut entry = shared(app, name, NOON);
+        // They were made in the same second. Without links they even have the same path.
+        let made = |app: &TestApp<'_>, name, size_bytes| {
+            let mut entry = if has_link {
+                shared(app, name, NOON)
+            } else {
+                saved(app, "chart.png", NOON)
+            };
 
             if !has_file {
                 entry.local_path.clear();
             }
 
+            name.clone_into(&mut entry.filename);
+            entry.size_bytes = size_bytes;
             entry.id = app.test.archive(slice::from_ref(&entry))[0];
             entry
         };
         let offers =
             |app: &mut TestApp<'_>, verb| app.state(|state| Subject::latest(state).offers(verb));
-        let entry = made(&app, "chart.png");
+        // No file has this size. Another program can change one, and its record stays the same.
+        let entry = made(&app, "chart.png", 5000);
         let id = entry.id;
+        // Whether the question about its deletion link has a picture.
+        let is_shown = |app: &mut TestApp<'_>, preview, thumbnail: Option<Picture>| {
+            app.change(|desktop| {
+                desktop.state.latest.preview = preview;
+                desktop.state.history.thumbnails =
+                    thumbnail.map(|it| (id, it)).into_iter().collect();
+                Verb::OpenDeletionPage.act(CaptureTarget::Latest, desktop);
+            });
+
+            let is_shown = app.find("confirmation-picture").label().is_some();
+
+            app.press("escape");
+            is_shown
+        };
+        let sample = || Picture::sample(64, 40);
 
         app.change(|desktop| finish_record(desktop, entry, None));
         app.answer_history();
@@ -186,6 +219,10 @@ fn a_result_without_its_record_does_nothing_with_the_next_one_of_its_number(
             let needs_file = matches!(verb, Verb::CopyPath | Verb::DeleteLocalFile);
 
             assert_eq!(offers(&mut app, verb), has_file || !needs_file, "{verb:?}");
+        }
+
+        if has_link {
+            assert!(is_shown(&mut app, Preview::Empty, Some(sample())));
         }
 
         if is_asked {
@@ -197,7 +234,7 @@ fn a_result_without_its_record_does_nothing_with_the_next_one_of_its_number(
             app.test.take_from_archive(id);
         }
 
-        assert_eq!(made(&app, "map.png").id, id);
+        assert_eq!(made(&app, name, size).id, id);
         app.change(Desktop::retry_history);
         app.answer_history();
 
@@ -210,20 +247,47 @@ fn a_result_without_its_record_does_nothing_with_the_next_one_of_its_number(
 
         assert!(!offers(&mut app, Verb::ShowInHistory));
         assert_eq!(offers(&mut app, Verb::CopyFile), has_file);
-        assert!(offers(&mut app, Verb::CopyLink));
-        assert!(offers(&mut app, Verb::CopyDeletionLink));
+        assert_eq!(offers(&mut app, Verb::CopyLink), has_link);
+        assert_eq!(offers(&mut app, Verb::CopyDeletionLink), has_link);
+
+        // The page that opens deletes the upload of this result, and not the new one.
+        if has_link {
+            assert!(!is_shown(&mut app, Preview::Empty, Some(sample())));
+            assert!(is_shown(&mut app, Preview::Ready(sample()), None));
+        }
 
         // A question about the new record has no picture of this result.
         app.change(|desktop| {
             let token = desktop.state.history.rows[0].token;
 
-            desktop.state.latest.preview = Preview::Ready(Picture::sample(64, 40));
+            desktop.state.latest.preview = Preview::Ready(sample());
             desktop.ask_remove_history_entry(token);
         });
         assert_eq!(app.find("confirmation-picture").label(), None);
         app.press("escape");
         app.close();
     }
+}
+
+/// The question waits for a picture of its own result, whose page deletes an upload.
+#[gpui_kit::test]
+fn a_question_about_a_result_gets_no_picture_of_the_next_one(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+    let [asked, next] = ["chart.png", "map.png"].map(|name| shared(&app, name, NOON));
+
+    app.change(|desktop| {
+        finish_record(desktop, asked, None);
+        desktop.state.latest.preview = Preview::Empty;
+        Verb::OpenDeletionPage.act(CaptureTarget::Latest, desktop);
+    });
+    assert!(app.shows("confirmation-target"));
+
+    app.change(|desktop| {
+        finish_record(desktop, next, None);
+        desktop.state.latest.preview = Preview::Ready(Picture::sample(64, 40));
+    });
+    assert!(app.shows("confirmation-target"));
+    assert_eq!(app.find("confirmation-picture").label(), None);
 }
 
 /// This record is selected now, and Enter does not upload it.

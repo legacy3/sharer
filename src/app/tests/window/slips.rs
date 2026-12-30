@@ -8,7 +8,7 @@ use sharer::{
 
 use super::{
     super::support::{Fixture, processed},
-    Step, capture_complete, failed, handle, opened, perform, record_region, requested_region,
+    Step, capture_complete, failed, handle, opened, perform, record_region, requested_region, row,
     saved_capture, succeeded, uploaded_capture,
 };
 use crate::{
@@ -147,6 +147,71 @@ fn a_recording_never_loses_the_only_way_to_end_it() {
     fixture.desktop.slip_failed();
     assert_told(&mut fixture, None, "close offer");
     assert_eq!(fixture.desktop.state.window, WindowPresence::Shown);
+}
+
+/// A panel can crash or be restarted while it has the only icon that ends the recording.
+#[test]
+fn a_recording_that_loses_the_tray_gets_another_way_to_end_it() {
+    let lose_tray = |fixture: &mut Fixture| {
+        handle(fixture, DesktopEvent::Tray(TrayIcon::Unseen));
+    };
+    let mut fixture = waiting(|config| config.shortcuts.recording.clear());
+
+    record_region(&mut fixture);
+    fixture.effects();
+    fixture.desktop.dismiss_slip();
+    assert_told(&mut fixture, None, "close");
+    lose_tray(&mut fixture);
+    assert_told(&mut fixture, Some(Slip::Recording), "show");
+
+    // One that is still there stays, and so does a refusal, which goes over into it.
+    handle(&mut fixture, DesktopEvent::Tray(TrayIcon::Ready));
+    lose_tray(&mut fixture);
+    assert_told(&mut fixture, Some(Slip::Recording), "");
+    handle(&mut fixture, DesktopEvent::Tray(TrayIcon::Ready));
+    press(&mut fixture, TrayAction::Screenshot);
+    let (refusal, _) = told(&mut fixture);
+
+    assert!(matches!(refusal, Some(Slip::Refused(_))));
+    lose_tray(&mut fixture);
+    assert_told(&mut fixture, refusal, "");
+
+    // Without slips it is the window.
+    let mut fixture = waiting(|config| {
+        config.shortcuts.recording.clear();
+        config.behavior.show_notifications = false;
+    });
+
+    record_region(&mut fixture);
+    assert_told(&mut fixture, None, "");
+    lose_tray(&mut fixture);
+    assert_told(&mut fixture, None, "offer");
+}
+
+#[test]
+fn a_recording_that_can_be_ended_without_the_tray_does_not_miss_it() {
+    // The shortcut works, or the window has a button.
+    for is_open in [false, true] {
+        let mut fixture = waiting(|config| {
+            if is_open {
+                config.shortcuts.recording.clear();
+            }
+        });
+
+        record_region(&mut fixture);
+        fixture.effects();
+
+        if is_open {
+            fixture.desktop.window_shown();
+            fixture.desktop.window_minimized(true);
+        } else {
+            fixture.desktop.dismiss_slip();
+        }
+
+        fixture.effects();
+        handle(&mut fixture, DesktopEvent::Tray(TrayIcon::Unseen));
+        assert_told(&mut fixture, None, "");
+    }
 }
 
 #[test]
@@ -397,6 +462,23 @@ fn a_question_is_asked_in_the_window() {
         assert_told(&mut fixture, None, "window");
         assert!(fixture.desktop.state.confirmation.is_some());
     }
+}
+
+/// That question is about something else, and the upload may have begun long ago.
+#[test]
+fn a_failure_behind_another_question_only_offers_the_window() {
+    let mut fixture = opened(|_| {});
+
+    saved_capture(&fixture, "capture.png");
+    let token = row(&mut fixture, "capture.png");
+
+    fixture.upload_clipboard();
+    fixture.effects();
+    fixture.desktop.ask_remove_history_entry(token);
+    fixture.desktop.window_left_behind();
+    handle(&mut fixture, failed(FailureStage::Upload, "No connection"));
+    assert_told(&mut fixture, None, "offer");
+    assert!(fixture.desktop.state.confirmation.is_some());
 }
 
 #[test]

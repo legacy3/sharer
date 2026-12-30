@@ -424,6 +424,15 @@ enum Meanwhile {
 }
 
 impl Meanwhile {
+    const ALL: [Self; 6] = [
+        Self::Nothing,
+        Self::Removed,
+        Self::Newer,
+        Self::NewerWithoutOriginal,
+        Self::NewerWithoutNewer,
+        Self::NewerWithoutBoth,
+    ];
+
     /// Do all that, and return the number of the record that has the file now.
     fn happen(self, storage: &PlatformStorage, original: &HistoryEntry) -> Option<i64> {
         if self == Self::Nothing {
@@ -476,15 +485,9 @@ fn travelling(
     is_refused_first: bool,
     mut happen: impl FnMut(Option<HistoryEntry>),
 ) -> (ProcessedUpload, Vec<HistoryEntry>) {
-    let (endpoint, server) = match answer {
-        Some((status, body)) => {
-            let (endpoint, server) = fake_upload_server(status, body);
-
-            (endpoint, std::thread::spawn(move || drop(server.join())))
-        }
-
-        None => silent_upload_server(),
-    };
+    let (endpoint, server) = answer.map_or_else(silent_upload_server, |(status, body)| {
+        fake_upload_server(status, body)
+    });
     let job = Job {
         source,
         ..history_upload_job(
@@ -562,7 +565,7 @@ fn no_record_gets_the_file_of_another_capture_while_one_travels() {
     ] {
         for answer in ANSWERS {
             let case = format!("{meanwhile:?}, refused first: {is_refused_first}, {answer:?}");
-            let fixture = Fixture::new();
+            let mut fixture = Fixture::new();
             let storage = fixture.open_storage();
             let folder = fixture.directory.path().join("captures");
             let path = sharer::storage::monthly_capture_directory(&folder).join("capture.png");
@@ -612,8 +615,10 @@ fn no_record_gets_the_file_of_another_capture_while_one_travels() {
                 assert!(result.entry.is_unanswered(), "{case}");
             } else {
                 // A refusal brings no removed record back, and says what is left of the other ones.
-                assert!(
-                    stored.is_none_or(|stored| *stored == result.entry),
+                // The next record can get the number, so the result does not keep it either.
+                assert_eq!(
+                    stored,
+                    (result.entry.id != 0).then_some(&result.entry),
                     "{case}"
                 );
             }
@@ -629,8 +634,9 @@ fn no_record_gets_the_file_of_another_capture_while_one_travels() {
             // Nobody reads that it is on this computer if its record does not have the file.
             // Only a look at the disk can tell that it is gone.
             let has_file = result.local_copy.is_some();
-            let mut fixture = Fixture::new();
+            let has_link = !result.entry.link.is_empty();
 
+            assert_eq!(has_file, owner == Some(result.entry.id), "{case}");
             finish_upload(&mut fixture.desktop, result);
             let Status {
                 headline, detail, ..
@@ -642,25 +648,121 @@ fn no_record_gets_the_file_of_another_capture_while_one_travels() {
                 "{case}: {headline}, {detail}"
             );
             assert!(!detail.contains(LOCAL_FILE_GONE), "{case}: {detail}");
+
+            // Whoever tries it again must not send the file of another capture.
+            fixture.desktop.upload(CaptureTarget::Latest);
+            assert_eq!(
+                fixture.jobs.try_recv().is_ok(),
+                has_file && !has_link,
+                "{case}"
+            );
         }
+    }
+}
+
+/// Its links are still true, but the file may be another capture by now.
+#[test]
+fn a_refused_second_upload_keeps_the_first_links_and_the_file_only_with_its_record() {
+    for meanwhile in Meanwhile::ALL {
+        let mut fixture = Fixture::new();
+        let storage = fixture.open_storage();
+        let ended = capture_with_ended_link(&fixture);
+        let (result, records) = travelling(
+            &fixture,
+            JobSource::History(ended.clone()),
+            ANSWERS[1],
+            false,
+            |_| {
+                meanwhile.happen(&storage, &ended);
+            },
+        );
+
+        finish_upload(&mut fixture.desktop, result);
+        let receipt = fixture.desktop.state.latest.receipt.clone();
+        let has_file = meanwhile == Meanwhile::Nothing;
+        let is_recorded = records.iter().any(|record| record.link == ended.link);
+
+        assert_eq!(receipt.link, ended.link, "{meanwhile:?}");
+        assert_eq!(receipt.delete_url, ended.delete_url, "{meanwhile:?}");
+        assert_eq!(receipt.local_path.is_empty(), !has_file, "{meanwhile:?}");
+        assert_eq!(receipt.history_saved, is_recorded, "{meanwhile:?}");
+        assert_eq!(receipt.entry_id != 0, is_recorded, "{meanwhile:?}");
+        assert_eq!(
+            fixture.desktop.state.failed_uploads.contains_key(&ended.id),
+            is_recorded,
+            "{meanwhile:?}"
+        );
+        assert!(fixture.desktop.state.latest.unrecorded.is_none());
+
+        fixture.desktop.upload(CaptureTarget::Latest);
+        assert_eq!(fixture.jobs.try_recv().is_ok(), has_file, "{meanwhile:?}");
+    }
+}
+
+/// The worker opens the file by its path, and that leads to another capture by now.
+#[test]
+fn nobody_is_asked_about_the_file_of_another_capture() {
+    for (meanwhile, has_dialog) in Meanwhile::ALL
+        .into_iter()
+        .flat_map(|meanwhile| [(meanwhile, false), (meanwhile, true)])
+    {
+        let case = format!("{meanwhile:?}, another dialog: {has_dialog}");
+        let mut fixture = Fixture::new();
+        let storage = fixture.open_storage();
+        let original = local_history_capture(fixture.directory.path(), &storage);
+
+        meanwhile.happen(&storage, &original);
+        // Neither content is a picture, so nobody knows what it would tell.
+        let job = Job {
+            remove_exif: true,
+            ..history_upload_job(
+                original.clone(),
+                "http://127.0.0.1:9/".to_owned(),
+                Arc::new(UploadCancellation::new()),
+            )
+        };
+        let result = worked_off(&fixture, job);
+        let has_file = meanwhile == Meanwhile::Nothing;
+
+        assert_eq!(
+            result.upload_failure.as_ref().unwrap().stage,
+            FailureStage::Metadata
+        );
+        assert_eq!(result.local_copy.is_some(), has_file, "{case}");
+
+        if has_dialog {
+            fixture.desktop.state.work = Work::Uploading(UploadWork::default());
+            fixture.desktop.quit_requested();
+        }
+
+        finish_upload(&mut fixture.desktop, result);
+        let state = &fixture.desktop.state;
+
+        assert_eq!(
+            state.confirmation.is_some(),
+            has_file && !has_dialog,
+            "{case}"
+        );
+        // Without the file there is nothing to upload again.
+        assert_eq!(
+            state.status.detail.contains("Upload the file again"),
+            has_file && has_dialog,
+            "{case}: {}",
+            state.status.detail
+        );
+        assert_eq!(state.latest.receipt.is_empty(), !has_file, "{case}");
+        assert!(!state.status.headline.contains(SAVED) || has_file);
+
+        fixture.desktop.answer_confirmation(false);
+        fixture.desktop.upload(CaptureTarget::Latest);
+        assert_eq!(fixture.jobs.try_recv().is_ok(), has_file, "{case}");
     }
 }
 
 /// The new link is for the same file, so both records may offer it, but no other one.
 #[test]
 fn a_second_link_shares_the_file_only_as_long_as_the_first_record_has_it() {
-    use Meanwhile::{
-        Newer, NewerWithoutBoth, NewerWithoutNewer, NewerWithoutOriginal, Nothing, Removed,
-    };
-
-    for meanwhile in [
-        Nothing,
-        Removed,
-        Newer,
-        NewerWithoutOriginal,
-        NewerWithoutNewer,
-        NewerWithoutBoth,
-    ] {
+    for meanwhile in Meanwhile::ALL {
         for answer in [ANSWERS[0], ANSWERS[2]] {
             let case = format!("{meanwhile:?}, {answer:?}");
             let fixture = Fixture::new();
@@ -676,7 +778,7 @@ fn a_second_link_shares_the_file_only_as_long_as_the_first_record_has_it() {
             );
             let mut owners = Vec::from_iter(owner);
 
-            if meanwhile == Nothing {
+            if meanwhile == Meanwhile::Nothing {
                 owners.push(result.entry.id);
             }
 
@@ -695,8 +797,13 @@ fn a_second_link_shares_the_file_only_as_long_as_the_first_record_has_it() {
 
             assert_eq!(
                 first.map(|first| (first.id, &first.delete_url)),
-                (!matches!(meanwhile, Removed | NewerWithoutOriginal | NewerWithoutBoth))
-                    .then_some((ended.id, &ended.delete_url)),
+                (!matches!(
+                    meanwhile,
+                    Meanwhile::Removed
+                        | Meanwhile::NewerWithoutOriginal
+                        | Meanwhile::NewerWithoutBoth
+                ))
+                .then_some((ended.id, &ended.delete_url)),
                 "{case}"
             );
         }
@@ -774,8 +881,15 @@ fn what_only_the_page_has_is_recorded_without_the_file_of_a_newer_capture() {
             stored.delete_url, "https://public.example/delete/original",
             "{case}"
         );
-        assert_eq!(with_file(&records), [newer.unwrap_or(stored.id)], "{case}");
-        assert_eq!(records.len(), 2 + usize::from(has_newer), "{case}");
+        let of_file = |record: &&HistoryEntry| {
+            newer.map_or(record.id != older.id, |newer| record.id == newer)
+        };
+        let of_file = records.iter().filter(of_file).map(|record| record.id);
+        // The first link has an entry of its own once the second one is on the page.
+        let count = 2 + usize::from(has_newer) + usize::from(link == "has ended");
+
+        assert_eq!(with_file(&records), of_file.collect::<Vec<_>>(), "{case}");
+        assert_eq!(records.len(), count, "{case}");
         assert_eq!(
             storage.history_entry(older.id).unwrap(),
             Some(HistoryEntry {
@@ -823,6 +937,174 @@ fn a_link_without_its_first_record_does_not_say_that_the_file_is_gone() {
     assert!(Path::new(&original.local_path).is_file());
     assert!(!latest.has_lost_its_file());
     assert!(!latest.outcome.detail.contains(LOCAL_FILE_GONE));
+}
+
+/// Something else is about to take the place of a result whose links only the page has.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Next {
+    /// The file of the next capture is safe, and its upload begins.
+    Saved,
+    Result,
+    Entry,
+    /// The entry that the links belong to. The history shows it without them.
+    ItsEntry,
+    /// It looks as if it could be uploaded.
+    ItsUpload,
+    End,
+}
+
+impl Next {
+    fn happen(self, fixture: &mut Fixture, its: &HistoryEntry) {
+        let other = HistoryEntry {
+            link: PREVIOUS_LINK.to_owned(),
+            ..HistoryEntry::default()
+        };
+        let desktop = &mut fixture.desktop;
+
+        match self {
+            Self::Saved => fixture.begin_sending("new.png", Some(other)),
+
+            Self::Result => fixture.finish_job(processed(other)),
+
+            Self::Entry | Self::ItsEntry | Self::ItsUpload => {
+                let is_its = |row: &&HistoryRow| row.token.entry_id == its.id;
+                let mut rows = desktop.state.history.rows.iter();
+                let row = rows.find(|row| is_its(row) == (self != Self::Entry));
+                let token = row.unwrap().token;
+
+                if self == Self::ItsUpload {
+                    desktop.upload(CaptureTarget::Row(token));
+                } else {
+                    desktop.open_recent(token);
+                }
+
+                fixture.wait_for_drives();
+            }
+
+            Self::End => {
+                desktop.quit_requested();
+                assert!(desktop.state.confirmation.is_none());
+                assert!(matches!(fixture.effects()[..], [Effect::Quit]));
+                // The system calls this at the end of a session as well.
+                fixture.desktop.finish_before_the_end();
+            }
+        }
+    }
+}
+
+#[test]
+fn links_that_only_the_page_has_are_recorded_before_something_else_takes_their_place() {
+    for (next, is_locked) in [
+        Next::Saved,
+        Next::Result,
+        Next::Entry,
+        Next::ItsEntry,
+        Next::ItsUpload,
+        Next::End,
+    ]
+    .into_iter()
+    .flat_map(|next| [(next, false), (next, true)])
+    {
+        let case = format!("{next:?}, locked: {is_locked}");
+        let mut fixture = Fixture::with_config(|config| {
+            use_custom_uploader(config, "https://uploads.example.test/upload".to_owned());
+        });
+        let storage = fixture.open_storage();
+        let original = local_history_capture(fixture.directory.path(), &storage);
+
+        older_record(&storage, Path::new("older.png"));
+        show_history(&mut fixture.desktop);
+        fixture.finish_job(ProcessedUpload {
+            history_warning: Some(UNSAVED.to_owned()),
+            original: Some(original.clone()),
+            ..processed(HistoryEntry {
+                id: 0,
+                uploaded_at: 1,
+                link: "https://public.example/original".to_owned(),
+                delete_url: "https://public.example/delete/original".to_owned(),
+                ..original.clone()
+            })
+        });
+
+        // Nothing waits for a database that stays locked. The page has told to copy the links.
+        let other = rusqlite::Connection::open(fixture.directory.path().join("sharer.sqlite3"));
+        let other = other.unwrap();
+
+        if is_locked {
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        }
+
+        next.happen(&mut fixture, &original);
+
+        if is_locked {
+            other.execute_batch("COMMIT").unwrap();
+        }
+
+        let stored = storage.history_entry(original.id).unwrap().unwrap();
+        let receipt = &fixture.desktop.state.latest.receipt;
+        let links = |link: &str, delete_url: &str| (link.to_owned(), delete_url.to_owned());
+        let expected = if is_locked {
+            links("", "")
+        } else {
+            links(
+                "https://public.example/original",
+                "https://public.example/delete/original",
+            )
+        };
+
+        assert_eq!((stored.link, stored.delete_url), expected, "{case}");
+        assert_eq!(stored.local_path, original.local_path, "{case}");
+
+        // Nothing gets a second link while the first one works.
+        assert_eq!(
+            fixture.jobs.try_recv().is_ok(),
+            next == Next::ItsUpload && is_locked,
+            "{case}"
+        );
+
+        // Its own entry shows what the history has now.
+        if matches!(next, Next::ItsEntry | Next::ItsUpload) {
+            assert_eq!(receipt.entry_id, original.id, "{case}");
+            assert_eq!(
+                links(&receipt.link, &receipt.delete_url),
+                expected,
+                "{case}"
+            );
+        } else if next != Next::End {
+            assert_eq!(receipt.link, PREVIOUS_LINK, "{case}");
+        }
+    }
+}
+
+/// It is a new entry, which none of the rows can show that are there already.
+#[test]
+fn links_that_are_recorded_late_appear_in_the_open_history() {
+    let mut fixture = Fixture::new();
+    let storage = fixture.open_storage();
+    let older = older_record(&storage, Path::new("older.png"));
+
+    show_history(&mut fixture.desktop);
+    fixture.finish_job(ProcessedUpload {
+        history_warning: Some(UNSAVED.to_owned()),
+        ..processed(HistoryEntry {
+            uploaded_at: 1,
+            link: "https://public.example/original".to_owned(),
+            ..HistoryEntry::default()
+        })
+    });
+    let token = row(&fixture.desktop, &older).token;
+
+    fixture.desktop.open_recent(token);
+    fixture.wait_for_drives();
+    fixture.desktop.wait_for_history();
+
+    let history = &fixture.desktop.state.history;
+
+    for rows in [&history.rows, &history.recent] {
+        let is_listed = |row: &HistoryRow| row.link == "https://public.example/original";
+
+        assert!(rows.iter().any(is_listed));
+    }
 }
 
 /// Another capture has got the name of its file, so there is nothing left to upload again.

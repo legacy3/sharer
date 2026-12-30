@@ -63,13 +63,34 @@ impl Link {
     }
 }
 
+/// Where the history lists a capture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Listing {
+    Missing,
+    /// Its number leads to a page that is not loaded.
+    Elsewhere,
+    /// A loaded row was compared with the capture. Whatever deletes needs that.
+    Loaded,
+}
+
+impl Listing {
+    fn of_latest(state: &UiState) -> Self {
+        if latest_row(state).is_some() {
+            Self::Loaded
+        } else if state.latest_is_recorded() {
+            Self::Elsewhere
+        } else {
+            Self::Missing
+        }
+    }
+}
+
 /// A capture together with everything that decides which commands make sense.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Subject {
     pub target: CaptureTarget,
     pub entry_id: i64,
-    /// Whether the history has a record of it.
-    pub has_record: bool,
+    pub listing: Listing,
     pub link: Link,
     pub file: FileKind,
     /// The clipboard takes only the standard version of the picture.
@@ -86,7 +107,7 @@ impl Subject {
         Self {
             target: CaptureTarget::Latest,
             entry_id: receipt.entry_id,
-            has_record: latest_row(state).is_some(),
+            listing: Listing::of_latest(state),
             link: Link::of(&link),
             file: if receipt.local_path.is_empty() {
                 FileKind::Missing
@@ -105,7 +126,7 @@ impl Subject {
         Self {
             target: CaptureTarget::Row(row.token),
             entry_id: row.token.entry_id,
-            has_record: true,
+            listing: Listing::Loaded,
             link: Link::of(&state),
             file: if row.has_local_file() {
                 FileKind::of(&row.local_path)
@@ -126,15 +147,17 @@ impl Subject {
     /// It can still have to wait, see [`refusal`].
     pub(crate) fn offers(&self, verb: Verb) -> bool {
         let has_link = self.link == Link::Works;
+        let has_row = self.listing == Listing::Loaded;
 
         match verb {
             Verb::ShowLarge => true,
-            Verb::ShowInHistory | Verb::RemoveFromHistory => self.has_record,
+            Verb::ShowInHistory => self.listing != Listing::Missing,
+            Verb::RemoveFromHistory => has_row,
             Verb::CopyLink | Verb::OpenLink => has_link,
             Verb::CopyImage => self.file == FileKind::Image,
             Verb::CopyFile | Verb::Open | Verb::ShowInFolder => self.has_file(),
             Verb::Upload => self.has_file() && !has_link,
-            Verb::CopyPath | Verb::DeleteLocalFile => self.has_file() && self.has_record,
+            Verb::CopyPath | Verb::DeleteLocalFile => self.has_file() && has_row,
             Verb::CopyDeletionLink | Verb::OpenDeletionPage => self.has_deletion_link,
         }
     }
@@ -410,7 +433,7 @@ mod tests {
         Subject {
             target: CaptureTarget::Latest,
             entry_id: 7,
-            has_record: true,
+            listing: Listing::Loaded,
             link,
             file: if has_file {
                 FileKind::Image

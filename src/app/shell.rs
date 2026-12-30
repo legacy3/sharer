@@ -154,10 +154,16 @@ enum SlipWindow {
 }
 
 /// Platform side of the running application.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the timer, the recording, and the window have nothing to do with each other"
+)]
 struct Shell {
     desktop: Entity<Desktop>,
     native: Native,
     window: MainWindow,
+    /// Somebody has asked for the window that is opening, so it comes to the front.
+    is_awaited: bool,
     whereabouts: Whereabouts,
     /// The window goes back there.
     standing: Standing,
@@ -219,6 +225,7 @@ pub(super) fn start(cx: &mut App, launch: Launch) {
         desktop,
         native,
         window: MainWindow::Closed,
+        is_awaited: false,
         whereabouts: Whereabouts::default(),
         standing: Standing::InFront,
         arrival: async_channel::bounded(1).1,
@@ -414,6 +421,13 @@ fn keep_ticking(cx: &mut App) {
 /// Returns whether another tick is needed.
 fn tick(cx: &mut App) -> bool {
     let desktop = cx.global::<Shell>().desktop.clone();
+
+    // A shortcut in the setup can wait for a drive, and nothing else tells that the window is away.
+    // Without the setup, a late failure would bring the window back in front of another program.
+    if desktop.read(cx).state.wizard.visible {
+        note_minimized(cx);
+    }
+
     let needs_tick = desktop.update(cx, |desktop, cx| {
         if desktop.tick(Instant::now()) {
             cx.notify();
@@ -524,9 +538,19 @@ async fn present_window(is_asked: bool, cx: &mut AsyncApp) {
     let (arriving, arrival) = async_channel::bounded(1);
     let current = cx.update_global(|shell: &mut Shell, _| {
         let next = match &shell.window {
-            MainWindow::Closed => MainWindow::Opening,
+            MainWindow::Closed => {
+                shell.is_awaited = is_asked;
+
+                MainWindow::Opening
+            }
+
             // Whoever has asked first tells when it is there.
-            MainWindow::Opening => return MainWindow::Opening,
+            MainWindow::Opening => {
+                shell.is_awaited |= is_asked;
+
+                return MainWindow::Opening;
+            }
+
             MainWindow::Open(handle) | MainWindow::Hidden(handle, _) => MainWindow::Open(*handle),
         };
 
@@ -539,7 +563,7 @@ async fn present_window(is_asked: bool, cx: &mut AsyncApp) {
     match current {
         MainWindow::Opening => return,
 
-        MainWindow::Closed => open_window(is_asked, cx).await,
+        MainWindow::Closed => open_window(cx).await,
 
         MainWindow::Open(handle) => raise_window(handle, is_asked, cx),
 
@@ -580,7 +604,7 @@ fn announce_arrival(arriving: async_channel::Sender<()>, cx: &AsyncApp) {
     .detach();
 }
 
-async fn open_window(is_asked: bool, cx: &mut AsyncApp) {
+async fn open_window(cx: &mut AsyncApp) {
     prepare_first_frame(cx).await;
 
     let opening = cx.update(|cx| {
@@ -625,7 +649,12 @@ async fn open_window(is_asked: bool, cx: &mut AsyncApp) {
 
     match opening.await.context(rescue::WindowFailure) {
         Ok((handle, _)) => {
-            cx.update_global(|shell: &mut Shell, _| shell.window = MainWindow::Open(handle));
+            let is_asked = cx.update_global(|shell: &mut Shell, _| {
+                shell.window = MainWindow::Open(handle);
+
+                shell.is_awaited
+            });
+
             raise_window(handle, is_asked, cx);
             explain_renderer(handle, cx);
             whereabouts::watch_new_window(handle, cx);
@@ -713,10 +742,11 @@ async fn restore_window(cx: &mut AsyncApp) {
 /// Leave a closed window closed until there is a display for it. Returns whether that is so.
 ///
 /// Nobody has asked for it just now, and some compositors crash over a window without a display.
+/// macOS may list none while the display sleeps, and does not tell when it wakes up.
 fn wait_for_a_display(cx: &mut App) -> bool {
     let is_closed = matches!(cx.global::<Shell>().window, MainWindow::Closed);
 
-    if !is_closed || !cx.displays().is_empty() {
+    if cfg!(not(target_os = "linux")) || !is_closed || !cx.displays().is_empty() {
         return false;
     }
 

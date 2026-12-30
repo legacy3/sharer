@@ -9,10 +9,13 @@ use serde_json::Value;
 
 use super::{Provider, ResponseMetadata};
 use crate::upload::{
-    UploadPayload, UploadReceipt, UploadTarget, parse_uploader_url, transfer::Rejected,
+    UploadPayload, UploadReceipt, UploadTarget, parse_uploader_url,
+    transfer::{Rejected, Unanswered},
 };
 
 const UPLOAD_URL: &str = "https://img.fish/up";
+/// Whoever opens an address below this deletes a file.
+const DELETION_PATH: &str = "/destroy/";
 /// All that the documentation of the host names.
 const EXTENSIONS: [&str; 29] = [
     "png", "jpeg", "jpg", "gif", "bmp", "tiff", "mp4", "flac", "mp3", "aac", "wav", "ogg", "opus",
@@ -78,9 +81,11 @@ impl Provider for ImgFish {
             .filter(|link| !link.is_empty())
             .context(Rejected("the answer of img.fish has no upload link"))?;
 
+        let address = on_host(link).context("the answer of img.fish has an unexpected link")?;
+
         anyhow::ensure!(
-            is_on_host(link),
-            "the answer of img.fish has an unexpected link"
+            !address.path().starts_with(DELETION_PATH),
+            Unanswered::OnlyDeletionLink
         );
         Ok(UploadReceipt {
             original_name: metadata.filename,
@@ -89,7 +94,7 @@ impl Provider for ImgFish {
             // The file is public by now. Its link counts more than a way to delete it.
             delete_url: answer["destroy"]
                 .as_str()
-                .filter(|link| is_on_host(link))
+                .filter(|link| on_host(link).is_some())
                 .unwrap_or_default()
                 .to_owned(),
             expires_at: String::new(),
@@ -103,17 +108,21 @@ fn extension(filename: &str) -> Option<String> {
     Some(extension.to_ascii_lowercase())
 }
 
-fn is_on_host(link: &str) -> bool {
-    let link = Url::parse(link);
-    let host = Url::parse(UPLOAD_URL);
+/// The address behind a link, if it leads to the host.
+///
+/// The origin alone does not tell that: a `blob:` address has the one of the site that made it.
+fn on_host(link: &str) -> Option<Url> {
+    let host = Url::parse(UPLOAD_URL).ok()?;
 
-    matches!((link, host), (Ok(link), Ok(host)) if link.origin() == host.origin())
+    Url::parse(link)
+        .ok()
+        .filter(|link| link.scheme() == host.scheme() && link.origin() == host.origin())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::upload::providers::tests::form_body;
+    use crate::upload::{is_upload_unanswered, providers::tests::form_body};
     use reqwest::multipart;
 
     const LINK: &str = "https://img.fish/Ab12Cd34.png";
@@ -160,11 +169,29 @@ mod tests {
             answer(LINK, "fake-token"),
             answer(LINK, "http://img.fish/destroy/fake-token"),
             answer(LINK, "https://files.example/destroy/fake-token"),
+            answer(LINK, "blob:https://img.fish/destroy/fake-token"),
         ] {
             let receipt = parse(&body).unwrap();
 
             assert_eq!(receipt.link, LINK, "{body}");
             assert_eq!(receipt.delete_url, "", "{body}");
+        }
+    }
+
+    /// The host has the file, and whoever gets this link could delete it.
+    #[test]
+    fn a_deletion_link_is_never_the_public_link() {
+        for body in [
+            format!(r#"{{"link":"{DELETION}"}}"#),
+            answer(DELETION, ""),
+            answer(DELETION, LINK),
+            answer(DELETION, "https://img.fish/destroy/another-token"),
+            answer("https://img.fish:443/destroy/fake-token", DELETION),
+        ] {
+            let error = parse(&body).unwrap_err();
+
+            assert!(is_upload_unanswered(error.as_ref()), "{body}");
+            assert!(!format!("{error:#}").contains("fake-token"), "{error:#}");
         }
     }
 

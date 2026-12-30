@@ -87,16 +87,14 @@ impl UploaderKind {
         match self {
             Self::Vgy => Some(
                 "vgy.me is no longer offered because its upload API could not be verified. Choose \
-                 another host in Settings.",
+                 another host.",
             ),
 
-            Self::Uguu => {
-                Some("Uguu was shut down by its operator. Choose another host in Settings.")
-            }
+            Self::Uguu => Some("Uguu was shut down by its operator. Choose another host."),
 
             Self::TransferSh => Some(
-                "The public transfer.sh service is unavailable. Choose another host in Settings, \
-                 or configure your own server.",
+                "The public transfer.sh service is unavailable. Choose another host, or configure \
+                 your own server.",
             ),
 
             _ => None,
@@ -158,20 +156,12 @@ impl UploaderKind {
         matches!(self, Self::ImgFish)
     }
 
-    pub(super) const fn images_only(self) -> bool {
-        match self {
-            Self::Custom => custom::Custom::IMAGES_ONLY,
-            Self::ImgFish => img_fish::ImgFish::IMAGES_ONLY,
-            Self::Catbox => catbox::Catbox::IMAGES_ONLY,
-            Self::Litterbox => litterbox::Litterbox::IMAGES_ONLY,
-            Self::Pixeldrain => pixeldrain::Pixeldrain::IMAGES_ONLY,
-            Self::Imgur => imgur::Imgur::IMAGES_ONLY,
-            Self::Vgy | Self::Uguu | Self::TransferSh => false,
-            Self::Sul => sul::Sul::IMAGES_ONLY,
-        }
-    }
-
-    pub(super) fn validate_payload(self, payload: &UploadPayload) -> Result<()> {
+    /// Refuse a file that the host never takes, before anything of it is sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error that says what the host takes instead.
+    pub fn validate_payload(self, payload: &UploadPayload) -> Result<()> {
         let mime = payload.mime.as_str();
 
         anyhow::ensure!(
@@ -202,6 +192,19 @@ impl UploaderKind {
 
         // The other size limits depend on a plan or are ambiguous, so the host decides about them.
         Ok(())
+    }
+
+    pub(super) const fn images_only(self) -> bool {
+        match self {
+            Self::Custom => custom::Custom::IMAGES_ONLY,
+            Self::ImgFish => img_fish::ImgFish::IMAGES_ONLY,
+            Self::Catbox => catbox::Catbox::IMAGES_ONLY,
+            Self::Litterbox => litterbox::Litterbox::IMAGES_ONLY,
+            Self::Pixeldrain => pixeldrain::Pixeldrain::IMAGES_ONLY,
+            Self::Imgur => imgur::Imgur::IMAGES_ONLY,
+            Self::Vgy | Self::Uguu | Self::TransferSh => false,
+            Self::Sul => sul::Sul::IMAGES_ONLY,
+        }
     }
 
     /// The name of a file as the host gets it. The history keeps the real one.

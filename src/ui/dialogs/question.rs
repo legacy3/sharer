@@ -30,7 +30,6 @@ use crate::{
     app::{
         desktop::Desktop,
         excerpt::Excerpt,
-        history::HistoryRow,
         picture_file::Picture,
         shell,
         state::{ConfirmedAction, JobFile, Tone, UiState, Work},
@@ -135,6 +134,8 @@ impl Subject {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Capture {
     entry_id: i64,
+    /// The link of the result on the Capture page, which can do without a record.
+    latest_link: Option<String>,
     name: SharedString,
     /// Where it is and how large, for example "Pictures/ShareR, 18.9 KB".
     facts: SharedString,
@@ -151,6 +152,7 @@ impl Capture {
 
         Self {
             entry_id,
+            latest_link: None,
             name: words::safe(name),
             facts: facts.join(", ").into(),
         }
@@ -159,31 +161,18 @@ impl Capture {
     /// Its picture as far as it is decoded already. Nothing is read for a question.
     ///
     /// Everything without a record has the same number, so its picture could be of another file.
-    fn picture(&self, state: &UiState) -> Option<Picture> {
-        if self.entry_id == 0 {
-            return None;
-        }
-
+    fn picture<'a>(&self, state: &'a UiState) -> Option<&'a Picture> {
         let latest = &state.latest;
-        let history = &state.history;
-        // Another program can remove the record of the latest result. The next one gets its number.
-        let is_another = |row: &HistoryRow| {
-            row.token.entry_id == self.entry_id && !latest.receipt.is_recorded_in(row)
-        };
-        let shown = || {
-            let is_latest = latest.receipt.entry_id == self.entry_id
-                && !history.rows.iter().chain(&history.recent).any(is_another);
+        let is_recorded = latest.receipt.entry_id == self.entry_id && state.latest_is_recorded();
+        let preview = latest.preview.picture();
+        let thumbnail = state.history.thumbnails.get(&self.entry_id);
 
-            is_latest
-                .then(|| latest.preview.picture().cloned())
-                .flatten()
-        };
-
-        history
-            .thumbnails
-            .get(&self.entry_id)
-            .cloned()
-            .or_else(shown)
+        match &self.latest_link {
+            // Another result can take its place while the question is open.
+            Some(link) if *link != latest.receipt.link => None,
+            Some(_) => preview.or(thumbnail.filter(|_| is_recorded)),
+            None => thumbnail.or(preview.filter(|_| is_recorded)),
+        }
     }
 }
 
@@ -250,12 +239,12 @@ impl Question {
 
             // The page belongs to the upload, so its link says which one it is.
             ConfirmedAction::OpenLatestDeletionPage { name, receipt } => {
-                Subject::File(Capture::new(
-                    receipt.entry_id,
-                    name,
-                    words::short_link(&receipt.link),
-                    receipt.size_bytes,
-                ))
+                let place = words::short_link(&receipt.link);
+
+                Subject::File(Capture {
+                    latest_link: Some(receipt.link.clone()),
+                    ..Capture::new(receipt.entry_id, name, place, receipt.size_bytes)
+                })
             }
 
             ConfirmedAction::OpenHistoryDeletionPage(selection) => {
@@ -345,7 +334,8 @@ impl Question {
                     question
                         .subject
                         .capture()
-                        .and_then(|file| file.picture(state)),
+                        .and_then(|file| file.picture(state))
+                        .cloned(),
                 );
             }
 

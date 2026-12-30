@@ -55,13 +55,15 @@ impl Native {
         card: Size<Pixels>,
         region: DesktopRegion,
         frame: Option<&RecordingFrame>,
-        _cx: &App,
+        cx: &App,
     ) -> Option<WindowOptions> {
         let Some(x11) = &self.x11 else {
             let frame = frame?;
             let (corner, display) = corner_beside(frame.scene()?, card, frame.other_display())?;
+            // In place of one that is gone, the compositor would take any, also the recorded one.
+            let is_there = cx.displays().iter().any(|known| known.id() == display);
 
-            return Some(self.layer(card, corner, Some(display)));
+            return is_there.then(|| self.layer(card, corner, Some(display)));
         };
         let look = self.slip_frame();
         // A corner of a whole display can have a panel, so the free area comes first.

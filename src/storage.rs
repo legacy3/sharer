@@ -382,6 +382,29 @@ impl PlatformStorage {
         Ok(())
     }
 
+    /// Take from an entry what its record has lost.
+    ///
+    /// This is for an upload that has brought no link. Nothing changes in the history.
+    /// The entry keeps the path only as long as the record of its capture has it.
+    /// If that is gone, the number is gone as well, because the next record can get it.
+    /// The links stay in any case.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `SQLite` cannot read the record. The entry stays as it is then.
+    pub fn follow_record(&self, entry: &mut HistoryEntry) -> Result<()> {
+        let recorded = recorded_path(&self.connection.borrow(), entry)
+            .or_locked("failed to read history entry")?;
+
+        if recorded.is_none() {
+            entry.id = 0;
+        }
+
+        entry.local_path = recorded.unwrap_or_default();
+
+        Ok(())
+    }
+
     /// Load one newest-first page from the complete upload archive.
     ///
     /// # Errors
@@ -631,19 +654,7 @@ fn has_its_path(connection: &Connection, original: &HistoryEntry) -> rusqlite::R
 
     if original.id != 0 {
         // A newer capture takes the path away from its record, and without that nobody knows.
-        return connection.query_row(
-            "SELECT EXISTS (SELECT 1 FROM upload_history
-             WHERE id = ?1 AND created_at = ?2 AND original_name = ?3 AND size_bytes = ?4
-               AND local_path = ?5)",
-            params![
-                original.id,
-                original.created_at,
-                original.filename,
-                original.size_bytes,
-                original.local_path
-            ],
-            |row| row.get(0),
-        );
+        return Ok(recorded_path(connection, original)?.as_ref() == Some(&original.local_path));
     }
 
     // No record has lost the path to its file yet. The name was free when that was made, so the
@@ -663,6 +674,30 @@ fn has_its_path(connection: &Connection, original: &HistoryEntry) -> rusqlite::R
         ],
         |row| row.get(0),
     )
+}
+
+/// The path that the record of a capture still has.
+///
+/// Nothing if that record is gone. Another capture can have its number by now.
+fn recorded_path(
+    connection: &Connection,
+    original: &HistoryEntry,
+) -> rusqlite::Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT local_path FROM upload_history
+             WHERE id = ?1 AND created_at = ?2 AND original_name = ?3 AND size_bytes = ?4
+               AND local_path IN (?5, '')",
+            params![
+                original.id,
+                original.created_at,
+                original.filename,
+                original.size_bytes,
+                original.local_path
+            ],
+            |row| row.get(0),
+        )
+        .optional()
 }
 
 /// Take a path away from every record that has it. Everything else about them stays.

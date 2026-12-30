@@ -162,13 +162,13 @@ fn with_key(button: Button, words: &'static str, verb: Verb, subject: Subject) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::widgets::verbs::{FileKind, Link};
+    use crate::ui::widgets::verbs::{FileKind, Link, Listing};
 
     fn subject(link: Link, file: FileKind) -> Subject {
         Subject {
             target: CaptureTarget::Latest,
             entry_id: 1,
-            has_record: true,
+            listing: Listing::Loaded,
             link,
             file,
             is_hdr: false,

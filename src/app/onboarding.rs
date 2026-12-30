@@ -80,7 +80,12 @@ impl Desktop {
             && self.state.window.is_on_screen()
             && self.state.wizard.step == WizardStep::Review
         {
-            self.finish_setup_and(move |desktop| desktop.run(action));
+            self.finish_setup_and(move |desktop| {
+                // Whoever has put the window away meanwhile does not expect a capture any more.
+                if desktop.state.window.is_on_screen() {
+                    desktop.run(action);
+                }
+            });
         } else {
             self.state.wizard.hint = if is_first {
                 FIRST_SETUP_IS_OPEN

@@ -22,6 +22,7 @@ use crate::{
         },
     },
     tray::TrayAction,
+    ui::words,
 };
 
 /// Shorter than the time that a slip stays.
@@ -567,6 +568,13 @@ fn a_deletion_link_that_was_not_recorded_can_be_copied(cx: &mut TestAppContext) 
     assert_eq!(slip(&mut app), Some(Slip::Failure));
     assert_eq!(app.find("slip-copy").label(), Some("Copy deletion link"));
     assert!(!spoken(&mut app).contains("https://"));
+
+    // The page says it as well, until something else is on it.
+    app.open_again();
+    let note = app.find(("result-problem", 1_usize));
+    let hint = note.label().unwrap();
+
+    assert!(hint.starts_with(words::DELETION_LINK_AT_RISK), "{hint}");
 }
 
 /// The link is there. Only the clipboard was in use by another program.

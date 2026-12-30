@@ -9,7 +9,7 @@ use sharer::storage::Storage as _;
 use super::{
     artifact::CaptureTarget,
     desktop::{Desktop, Effect, WindowReason},
-    state::{NoticeArea, Page, Unfinished, WindowPresence},
+    state::{ConfirmedAction, NoticeArea, Page, Unfinished, WindowPresence},
 };
 
 /// Set as soon as the user has heard that `ShareR` goes on without its window.
@@ -71,15 +71,12 @@ impl Desktop {
     ///
     /// It can have been the only way to end the recording, or a refusal in the place of that.
     pub(crate) fn dismiss_slip(&mut self) {
-        let was_way_out = matches!(
-            self.state.slip.as_deref(),
-            Some(Slip::Refused(_) | Slip::Recording)
-        );
+        let was_way_out = self.is_slip_way_out();
 
         self.close_slip();
 
-        if was_way_out && !self.can_stop_unseen() && !self.state.window.is_open() {
-            self.tell_of_recording();
+        if was_way_out {
+            self.keep_recording_in_reach();
         }
     }
 
@@ -150,6 +147,13 @@ impl Desktop {
         }
     }
 
+    /// Tell of a recording that nothing can end any more. The icon in the tray may be gone.
+    pub(super) fn keep_recording_in_reach(&mut self) {
+        if !self.is_slip_way_out() && !self.can_stop_unseen() && !self.state.window.is_open() {
+            self.tell_of_recording();
+        }
+    }
+
     /// A job has ended well. In the main window everybody sees that.
     pub(super) fn hand_out_result(&mut self) {
         if !self.state.status.tone.needs_attention() {
@@ -191,7 +195,11 @@ impl Desktop {
 
         self.pending.told_failure = Some(serial);
 
-        if self.state.confirmation.is_some() {
+        let asks_about_it = self.state.confirmation.as_ref().is_some_and(|question| {
+            matches!(question.action, ConfirmedAction::UploadAsItIs { .. })
+        });
+
+        if asks_about_it {
             // Nothing goes on without an answer, and the user has just started the upload.
             self.request(Effect::ShowWindow);
         } else if self.is_covered() || !self.put_slip(Slip::Failure) {
@@ -245,6 +253,14 @@ impl Desktop {
         if self.state.window == WindowPresence::Closed {
             self.suspend_preview();
         }
+    }
+
+    /// Whether the slip can end the recording, or refuses something in the place of that.
+    fn is_slip_way_out(&self) -> bool {
+        matches!(
+            self.state.slip.as_deref(),
+            Some(Slip::Refused(_) | Slip::Recording)
+        )
     }
 
     /// Bring the window back if no slip can end the recording.

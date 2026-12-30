@@ -4,19 +4,21 @@ use std::sync::mpsc;
 
 use sharer::{
     capture::Canceled,
+    history::HistoryEntry,
     presentation::TRAY,
     upload::{UploadPayload, UploaderKind},
 };
 
 use super::{
-    super::support::Fixture, UNSAVED_ENDPOINT, capture_complete, choose_region, failed, handle,
-    opened, perform, record_region, requested_region, saved_capture, succeeded, uploaded_capture,
+    super::support::{Fixture, UNSAVED, entry_count, processed},
+    UNSAVED_ENDPOINT, capture_complete, choose_region, failed, handle, opened, perform,
+    record_region, requested_region, saved_capture, succeeded, uploaded_capture,
 };
 use crate::{
     app::{
         capture::ScreenCapture,
         desktop::{DesktopEvent, Effect, Restart, TrayIcon},
-        job::{FailureStage, JobResult, JobSource},
+        job::{FailureStage, JobResult, JobSource, ProcessedUpload},
         region::NO_RECORDING,
         result::SAVED,
         slip::Slip,
@@ -1576,6 +1578,27 @@ fn another_start_waits_for_the_end_of_an_upload() {
     ));
     fail_window(&mut fixture);
     assert!(matches!(fixture.effects().as_slice(), [Effect::Abort(_)]));
+}
+
+/// Neither another start nor macOS lets this one finish its work.
+#[test]
+fn links_that_only_the_page_has_are_recorded_before_a_missing_window_ends_the_application() {
+    for restart in [Restart::Possible, Restart::Useless] {
+        let mut fixture = Fixture::new();
+
+        fixture.desktop.pending.restart = restart;
+        fixture.finish_job(ProcessedUpload {
+            history_warning: Some(UNSAVED.to_owned()),
+            ..processed(HistoryEntry {
+                link: "https://public.example/original".to_owned(),
+                ..HistoryEntry::default()
+            })
+        });
+        fixture.effects();
+        fail_window(&mut fixture);
+        assert!(matches!(fixture.effects().as_slice(), [Effect::Abort(_)]));
+        assert_eq!(entry_count(&fixture.open_storage()), 1, "{restart:?}");
+    }
 }
 
 #[test]

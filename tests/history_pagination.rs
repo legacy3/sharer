@@ -477,6 +477,48 @@ fn a_finished_upload_gets_its_links_but_not_the_file_of_a_newer_capture() {
     }
 }
 
+/// `SQLite` gives the number of a removed record to the next one, here with the same path.
+#[test]
+fn an_entry_keeps_its_number_and_its_file_only_with_its_own_record() {
+    for (is_removed, has_newer) in [(false, false), (true, false), (false, true), (true, true)] {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = PlatformStorage::open_in(directory.path()).unwrap();
+        let path = directory.path().join("capture.png");
+        let mut entry = HistoryEntry {
+            link: "https://files.example/a".to_owned(),
+            ..HistoryEntry::local("capture.png".to_owned(), 1, &path)
+        };
+
+        entry.id = storage.insert_new_capture(&entry).unwrap();
+        let recorded = entry.clone();
+
+        if is_removed {
+            storage.remove_history(entry.id).unwrap();
+        }
+
+        if has_newer {
+            let newer = HistoryEntry::local("capture.png".to_owned(), 2, &path);
+            let id = storage.insert_new_capture(&newer).unwrap();
+
+            assert_eq!(id == entry.id, is_removed);
+        }
+
+        storage.follow_record(&mut entry).unwrap();
+        assert_eq!(
+            entry,
+            HistoryEntry {
+                id: if is_removed { 0 } else { recorded.id },
+                local_path: if is_removed || has_newer {
+                    String::new()
+                } else {
+                    recorded.local_path.clone()
+                },
+                ..recorded
+            }
+        );
+    }
+}
+
 /// The database was locked at first, so nothing knows them in the order in which they were made.
 #[test]
 fn only_the_newest_of_several_captures_with_one_name_gets_the_file_however_late_they_are_recorded()

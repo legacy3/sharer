@@ -75,7 +75,10 @@ impl Desktop {
             JobResult::Success(mut upload) => {
                 let was_quitting = self.pending.quit.is_some();
 
-                if let Some(failure) = &mut upload.upload_failure {
+                // Without a file for the question there is nothing to upload again either.
+                if upload.undecided.is_some()
+                    && let Some(failure) = &mut upload.upload_failure
+                {
                     self.explain_metadata(failure);
                 }
 
@@ -125,6 +128,12 @@ impl Desktop {
 
     /// Put an earlier result back on the capture page.
     pub(super) fn show_entry(&mut self, entry: HistoryEntry, file: LocalFile) {
+        // The links that only the page has can belong to this very entry.
+        let recorded = self.record_latest().ok().flatten();
+        let entry = recorded
+            .filter(|recorded| recorded.id == entry.id)
+            .unwrap_or(entry);
+
         self.clear_receipt();
         let path = PathBuf::from(&entry.local_path);
 
@@ -175,9 +184,11 @@ impl Desktop {
     /// Keep the link of the latest result, if the history could not do that before.
     ///
     /// Once another result comes, nothing else has it, nor the link to delete the upload.
-    pub(super) fn record_latest(&mut self) -> anyhow::Result<()> {
+    /// So this is tried once before it leaves the page, which has told that the link is at risk.
+    /// Returns what is stored now, unless there was nothing left to do.
+    pub(super) fn record_latest(&mut self) -> anyhow::Result<Option<HistoryEntry>> {
         let Some((mut entry, original)) = self.state.latest.unrecorded.clone() else {
-            return Ok(());
+            return Ok(None);
         };
 
         self.storage
@@ -197,7 +208,10 @@ impl Desktop {
             self.withdraw_latest_file(Path::new(&original.local_path));
         }
 
-        Ok(())
+        // Without its worker the list says by itself that it could not be loaded.
+        let _ = self.follow_history();
+
+        Ok(Some(entry))
     }
 
     /// A local file was deleted. It may belong to the latest result.
@@ -244,7 +258,6 @@ impl Desktop {
             return false;
         }
 
-        receipt.filename = receipt.display_name();
         receipt.local_path.clear();
         self.forget_landing();
 
@@ -437,6 +450,11 @@ impl Desktop {
             .take()
             .filter(|notice| notice.area == NoticeArea::History);
         let landing = self.state.landing.take();
+
+        // Nothing else has the links of the last result.
+        // It also tells whether another capture has the file of that result by now.
+        let _ = self.record_latest();
+
         let previous = PathBuf::from(&self.state.latest.receipt.local_path);
         let is_same_file = !previous.as_os_str().is_empty()
             && previous.as_path() == Path::new(&latest.receipt.local_path);
@@ -557,7 +575,8 @@ impl Desktop {
 
         self.replace_latest(Latest {
             receipt: Receipt {
-                history_saved,
+                // A record can go while its file travels, and a refusal does not bring it back.
+                history_saved: history_saved && entry.id != 0,
                 is_rescued: upload.was_rescued,
                 upload_failure,
                 refused_folder: upload.refused_folder,

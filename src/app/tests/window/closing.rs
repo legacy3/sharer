@@ -447,9 +447,10 @@ fn a_draft_written_during_an_upload_is_not_lost_when_quitting_after_it() {
         &mut fixture,
         failed(FailureStage::UploadCancelled, "The upload was canceled"),
     );
+    // Meanwhile the user can work with another program, which keeps the keyboard.
     assert!(matches!(
         perform(&mut fixture).as_slice(),
-        [Effect::ShowWindow]
+        [Effect::OfferWindow]
     ));
     assert_asks_about_the_draft(&fixture);
     fixture.desktop.answer_confirmation(true);

@@ -60,6 +60,8 @@ pub(crate) struct HistoryRow {
     pub filename: SharedString,
     /// The size of the file as it is now. Only without a file it is that of the record.
     pub size_bytes: u64,
+    /// The size in the record, whatever has become of the file.
+    pub recorded_bytes: u64,
     pub size: SharedString,
     pub expires: SharedString,
     /// Unix seconds, if the host has promised an end.
@@ -867,6 +869,7 @@ fn row_from_entry(entry: &HistoryEntry, stamp: Option<&Stamp>, generation: u64) 
         created_at: entry.created_at,
         filename: display_name(&entry.filename),
         size_bytes,
+        recorded_bytes: entry.size_bytes,
         size: format_size(size_bytes).into(),
         expires: if entry.expires_at.is_empty() {
             if entry.link.is_empty() {
@@ -887,7 +890,7 @@ fn row_from_entry(entry: &HistoryEntry, stamp: Option<&Stamp>, generation: u64) 
 }
 
 /// Older versions have recorded files from the clipboard without a name.
-fn display_name(filename: &str) -> SharedString {
+pub(super) fn display_name(filename: &str) -> SharedString {
     if filename.trim().is_empty() {
         UNNAMED.into()
     } else {

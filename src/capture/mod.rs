@@ -406,9 +406,13 @@ struct WaylandIdentity {
 
 #[cfg(target_os = "linux")]
 impl WaylandIdentity {
-    /// Whether both are the same display, whatever its number is by now.
+    /// Whether both are the same display. One with a name may have another number by now.
+    ///
+    /// Several displays without a name can report the same place, so the number counts as well.
     fn is_same_display(&self, other: &Self) -> bool {
-        self.connector == other.connector && self.place == other.place
+        self.connector == other.connector
+            && self.place == other.place
+            && (self.connector.is_some() || self.number == other.number)
     }
 }
 

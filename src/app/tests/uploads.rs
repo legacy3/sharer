@@ -664,6 +664,17 @@ fn history_upload_gates_reject_stale_and_missing_sources() {
         refused_upload_reason(&mut fixture, token).contains("Your history has changed"),
         "removed entries must not upload"
     );
+    let newer = HistoryEntry {
+        created_at: removed.created_at + 1,
+        ..removed.clone()
+    };
+
+    assert_eq!(storage.insert_new_capture(&newer).unwrap(), removed.id);
+    assert!(
+        refused_upload_reason(&mut fixture, token).contains("Your history has changed"),
+        "the next capture can have the number and the path of a removed one"
+    );
+    storage.remove_history(removed.id).unwrap();
     let mut uploaded = original.clone();
 
     uploaded.id = storage.insert_history(&uploaded).unwrap();
@@ -770,7 +781,11 @@ fn a_saved_capture_shows_its_upload_and_can_be_cancelled_then() {
 fn a_second_request_opens_no_second_file_dialog() {
     let asks = |fixture: &mut Fixture| {
         fixture.desktop.choose_file();
-        fixture.effects().len()
+        fixture
+            .effects()
+            .iter()
+            .filter(|effect| matches!(effect, Effect::PickUploadFile(_)))
+            .count()
     };
     let mut fixture = Fixture::with_config(|config| {
         config.uploader_kind = UploaderKind::Litterbox;
@@ -800,8 +815,14 @@ fn a_second_request_opens_no_second_file_dialog() {
     fixture.desktop.window_shown();
     fixture.desktop.window_closed();
     fixture.effects();
-    assert_eq!(asks(&mut fixture), 0);
+    fixture.desktop.choose_file();
+    assert!(matches!(fixture.effects()[..], [Effect::ShowWindow]));
+    assert_eq!(
+        fixture.desktop.state.notice.as_ref().unwrap().text,
+        "The file dialog is already open. It may be behind another window."
+    );
     fixture.desktop.file_chosen(Ok(None), &host);
+    assert_eq!(fixture.desktop.state.notice, None);
     assert_eq!(asks(&mut fixture), 1);
 }
 
@@ -1350,21 +1371,11 @@ fn cancelled_upload_after_local_save_keeps_a_local_history_result() {
     );
 }
 
-/// A server that takes the whole file and hangs up without a word.
-fn silent_upload_server() -> (String, std::thread::JoinHandle<()>) {
+/// A server that takes the complete request and hangs up without a word. Returns the request.
+fn silent_upload_server() -> (String, std::thread::JoinHandle<Vec<u8>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/upload", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = Vec::new();
-        let mut chunk = [0_u8; 4_096];
-
-        while !request.ends_with(b"--\r\n") {
-            let read = std::io::Read::read(&mut stream, &mut chunk).unwrap();
-
-            request.extend_from_slice(&chunk[..read]);
-        }
-    });
+    let server = std::thread::spawn(move || crate::command_tests::receive_upload(&listener).1);
 
     (endpoint, server)
 }

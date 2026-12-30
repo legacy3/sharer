@@ -4,7 +4,7 @@
 //! It stays and is empty, or it is closed and opened again.
 
 use gpui_kit::{
-    Decorations, DisplayId, TestAppContext, VisualTestContext, WindowHandle, WindowVisibility,
+    Decorations, TestAppContext, VisualTestContext, WindowHandle, WindowVisibility,
     test::TestWindowExt as _,
 };
 use image::{Rgba, RgbaImage};
@@ -19,11 +19,14 @@ use crate::{
         job::{FailureStage, JobResult, JobSource},
         shell::testing::{finish_capture, take_effects},
         slip::Slip,
-        state::{Failure, RecordingWork, SelectionPurpose, UiState, UploadWork, Work},
+        state::{Failure, NoticeArea, RecordingWork, SelectionPurpose, UiState, UploadWork, Work},
     },
     tray::{TrayAction, TrayClick},
     ui::{picture::render_image, selection::RegionOverlay},
 };
+
+#[cfg(target_os = "linux")]
+mod displays;
 
 const CHOICE: Decision = Decision::Chosen {
     screen: 0,
@@ -411,8 +414,7 @@ fn a_window_that_was_not_there_does_not_come_back(cx: &mut TestAppContext) {
 fn the_overlay_does_not_wait_for_a_window_that_stays_minimized(cx: &mut TestAppContext) {
     // A minimized window is not hidden for a capture, so for the shell it is open all the time.
     let mut stage = Stage::begin_with(cx, SelectionPurpose::Screenshot, |_, cx| {
-        cx.spawn(async move |cx| open_window(false, cx).await)
-            .detach();
+        cx.spawn(async move |cx| open_window(cx).await).detach();
     });
     let window = stage.main_window();
 
@@ -492,7 +494,7 @@ impl Sight {
             }
 
             Self::Window => {
-                cx.spawn(async move |cx| open_window(false, &mut cx.clone()).await)
+                cx.spawn(async move |cx| open_window(&mut cx.clone()).await)
                     .detach();
             }
 
@@ -598,6 +600,34 @@ fn a_minimized_window_stays_minimized_during_a_capture(cx: &mut TestAppContext) 
     assert_eq!(left.try_recv(), Ok(false), "nothing has to fade away");
     assert_eq!(cx.windows().len(), 1);
     assert!(cx.read_global(|shell: &Shell, _| matches!(shell.window, MainWindow::Open(_))));
+}
+
+/// What follows the answer must not take the window for one that somebody looks at.
+#[gpui_kit::test]
+fn a_window_that_is_minimized_while_the_setup_waits_is_known_to_be(cx: &mut TestAppContext) {
+    let (_test, window) = open_main_window(cx);
+    let (answer, awaited) = mpsc::channel::<()>();
+
+    cx.update(|cx| {
+        act(cx, |desktop| {
+            desktop.state.wizard.visible = true;
+            desktop.patience = Duration::ZERO;
+            desktop.ask_drive(NoticeArea::Application, move || {
+                let _ = awaited.recv();
+
+                |_: &mut Desktop| {}
+            });
+        });
+    });
+    cx.simulate_window_visibility_change(window, WindowVisibility::Hidden);
+    cx.executor().advance_clock(TICK);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| desktop(cx).read(cx).state.window),
+        WindowPresence::Minimized
+    );
+
+    drop(answer);
 }
 
 /// Let a capture take everything off the screen, and tell what it learns about the window.
@@ -903,142 +933,6 @@ fn a_window_in_full_screen_is_closed_and_comes_back_in_full_screen(cx: &mut Test
     }
 }
 
-/// The only display goes to sleep or is unplugged, and with it goes the recording.
-///
-/// The window was closed for the recording. Returns the display.
-fn recorded_until_the_display_went_away(cx: &mut TestAppContext) -> (TestDesktop, DisplayId) {
-    let (test, _) = open_main_window(cx);
-    let display = cx.update(|cx| cx.displays()[0].id());
-    let left = leaving(Absence::Recording, cx);
-
-    cx.run_until_parked();
-    cx.executor().advance_clock(CLOSE_ANIMATION);
-    cx.run_until_parked();
-    assert!(left.try_recv().is_ok());
-    cx.simulate_display_removed(display);
-    come_back(cx);
-    assert_eq!(cx.windows(), [], "there is no place for a window");
-
-    (test, display)
-}
-
-fn come_back(cx: &mut TestAppContext) {
-    cx.spawn(async move |cx| restore_window(&mut cx.clone()).await)
-        .detach();
-    cx.run_until_parked();
-}
-
-#[gpui_kit::test]
-fn a_closed_window_comes_back_as_soon_as_there_is_a_display(cx: &mut TestAppContext) {
-    let (_test, display) = recorded_until_the_display_went_away(cx);
-
-    // The controller and the end of a selection can both ask for it.
-    come_back(cx);
-    cx.simulate_display_added(display, None);
-    cx.run_until_parked();
-
-    let windows = cx.windows();
-
-    assert_eq!(windows.len(), 1);
-    // Whatever happens to the displays later has nothing to do with it.
-    cx.spawn(async move |cx| close_window(&mut cx.clone()))
-        .detach();
-    cx.run_until_parked();
-    cx.simulate_display_removed(display);
-    cx.simulate_display_added(display, None);
-    cx.run_until_parked();
-    assert_eq!(cx.windows(), []);
-}
-
-#[gpui_kit::test]
-fn whoever_asks_for_the_window_does_not_wait_for_a_display(cx: &mut TestAppContext) {
-    let (_test, display) = recorded_until_the_display_went_away(cx);
-
-    cx.spawn(async move |cx| present_window(true, &mut cx.clone()).await)
-        .detach();
-    cx.run_until_parked();
-    assert_eq!(cx.windows().len(), 1);
-
-    // It was closed again, so nothing is left to wait for, and no capture brings it back.
-    cx.spawn(async move |cx| close_window(&mut cx.clone()))
-        .detach();
-    cx.run_until_parked();
-    let left = leaving(Absence::Recording, cx);
-
-    cx.executor().advance_clock(CLOSE_ANIMATION);
-    cx.run_until_parked();
-    assert_eq!(left.try_recv(), Ok(false));
-    cx.simulate_display_added(display, None);
-    cx.run_until_parked();
-    assert_eq!(cx.windows(), []);
-}
-
-/// A command has started `ShareR` for a recording, and only its end brings the first window.
-#[gpui_kit::test]
-fn a_window_that_was_never_open_waits_for_a_display_as_well(cx: &mut TestAppContext) {
-    for is_captured in [false, true] {
-        let _test = cx.update(|cx| {
-            ui::init(cx);
-
-            TestDesktop::start(cx, |_| {})
-        });
-        let display = cx.update(|cx| cx.displays()[0].id());
-
-        cx.simulate_display_removed(display);
-        cx.spawn(async move |cx| perform(Effect::OfferWindow, &mut cx.clone()).await)
-            .detach();
-        cx.run_until_parked();
-        assert_eq!(cx.windows(), [], "there is no place for a window");
-
-        if is_captured {
-            let left = leaving(Absence::Picture, cx);
-
-            cx.run_until_parked();
-            assert_eq!(left.try_recv(), Ok(true), "it has to come back afterwards");
-        }
-
-        cx.simulate_display_added(display, None);
-        cx.run_until_parked();
-        assert_eq!(cx.windows().is_empty(), is_captured);
-
-        // The end of the capture asks for it. Otherwise it is there already.
-        come_back(cx);
-        assert_eq!(cx.windows().len(), 1);
-        close_windows(cx);
-    }
-}
-
-/// Otherwise the window would be in the picture, or would not come back any more.
-#[gpui_kit::test]
-fn a_capture_takes_care_of_a_window_that_waits_for_a_display(cx: &mut TestAppContext) {
-    let (_test, display) = recorded_until_the_display_went_away(cx);
-    let left = leaving(Absence::Recording, cx);
-
-    cx.executor().advance_clock(CLOSE_ANIMATION);
-    cx.run_until_parked();
-    assert_eq!(left.try_recv(), Ok(true), "it has to come back afterwards");
-    cx.simulate_display_added(display, None);
-    cx.run_until_parked();
-    assert_eq!(cx.windows(), []);
-
-    // The displays can also come back just before the capture begins with its work.
-    cx.simulate_display_removed(display);
-    come_back(cx);
-    cx.update(|cx| {
-        act(cx, |desktop| {
-            desktop.state.work = Work::Selecting(SelectionPurpose::Recording);
-        });
-    });
-    cx.simulate_display_added(display, None);
-    cx.run_until_parked();
-    assert_eq!(cx.windows(), []);
-
-    let left = leaving(Absence::Recording, cx);
-
-    cx.run_until_parked();
-    assert_eq!(left.try_recv(), Ok(true));
-}
-
 /// Somebody who works with another program calls for a capture, and gets the keyboard back.
 #[gpui_kit::test]
 fn only_a_window_that_was_in_use_comes_back_with_the_keyboard(cx: &mut TestAppContext) {
@@ -1089,6 +983,13 @@ fn only_a_window_that_was_in_use_comes_back_with_the_keyboard(cx: &mut TestAppCo
     }
 }
 
+fn refused_upload() -> JobResult {
+    JobResult::Error {
+        failure: Failure::new(FailureStage::Upload, "the host does not answer"),
+        payload: None,
+    }
+}
+
 /// An upload takes long enough to go on with something else, over the open window.
 #[gpui_kit::test]
 fn whoever_works_elsewhere_hears_how_an_upload_ends(cx: &mut TestAppContext) {
@@ -1107,12 +1008,7 @@ fn whoever_works_elsewhere_hears_how_an_upload_ends(cx: &mut TestAppContext) {
             VisualTestContext::from_window(window, cx).deactivate_window();
         }
 
-        worker
-            .try_send(JobResult::Error {
-                failure: Failure::new(FailureStage::Upload, "the host does not answer"),
-                payload: None,
-            })
-            .unwrap();
+        worker.try_send(refused_upload()).unwrap();
         cx.run_until_parked();
 
         cx.update(|cx| {

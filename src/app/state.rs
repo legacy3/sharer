@@ -20,7 +20,7 @@ use sharer::{
 
 use super::{
     excerpt::Excerpt,
-    history::{HistoryRow, RowToken},
+    history::{HistoryRow, RowToken, display_name},
     job::{FailureStage, UploadOptions},
     landing::Landing,
     picture_file::{Head, Picture, Stamp},
@@ -445,6 +445,8 @@ impl Receipt {
             && self.entry_id != 0
             && row.token.entry_id == self.entry_id
             && row.created_at == self.created_at
+            && row.filename == display_name(&self.filename)
+            && row.recorded_bytes == self.size_bytes
             && is_same(&self.local_path, &row.local_path)
             && is_same(&self.link, &row.link)
     }
@@ -1079,6 +1081,25 @@ impl UiState {
         let entry_id = self.latest.receipt.entry_id;
 
         (self.is_uploading_latest() && entry_id != 0).then_some(entry_id)
+    }
+
+    /// Whether the latest result has a record, as far as the loaded rows tell.
+    ///
+    /// Another program can remove it, and the next record gets its number.
+    pub(crate) fn latest_is_recorded(&self) -> bool {
+        let receipt = &self.latest.receipt;
+        let is_another = |row: &HistoryRow| {
+            row.token.entry_id == receipt.entry_id && !receipt.is_recorded_in(row)
+        };
+
+        receipt.history_saved
+            && receipt.entry_id != 0
+            && !self
+                .history
+                .rows
+                .iter()
+                .chain(&self.history.recent)
+                .any(is_another)
     }
 }
 

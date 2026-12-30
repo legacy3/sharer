@@ -35,6 +35,7 @@ pub(crate) const ACCESS_REQUIRED: &str = "Allow ShareR under Privacy & Security,
 pub(super) const WORKER_STOPPED: &str = "The background worker has stopped. Restart ShareR.";
 /// The button has named another host than the one that would get the file now.
 pub(super) const HOST_CHANGED: &str = "The upload host has changed. Start the upload again.";
+const DIALOG_IS_OPEN: &str = "The file dialog is already open. It may be behind another window.";
 /// Somebody has agreed to an upload that would be another one now.
 const OPTIONS_CHANGED: &str = "The upload settings have changed. Start the upload again.";
 
@@ -179,9 +180,13 @@ impl Desktop {
 
     /// Let the user choose a file to upload, in one dialog at a time.
     pub(crate) fn choose_file(&mut self) {
-        // The dialog does not block, so the tray can ask for it again.
-        if !self.can_start_job() || std::mem::replace(&mut self.pending.file_dialog, true) {
+        if !self.can_start_job() {
             return;
+        }
+
+        // The dialog does not block, so the tray can ask for it again.
+        if std::mem::replace(&mut self.pending.file_dialog, true) {
+            return self.notify(NoticeArea::Application, DIALOG_IS_OPEN, true);
         }
 
         let host = Box::new(self.config.upload_target());
@@ -194,6 +199,9 @@ impl Desktop {
     /// The file is not uploaded if another host than `host` was chosen meanwhile.
     pub(crate) fn file_chosen(&mut self, chosen: Result<Option<PathBuf>>, host: &UploadTarget) {
         self.pending.file_dialog = false;
+        self.state
+            .notice
+            .take_if(|notice| notice.text == DIALOG_IS_OPEN);
 
         match chosen {
             Ok(Some(path)) if self.config.upload_target().is_same_host(host) => {

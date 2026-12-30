@@ -11,9 +11,13 @@ use crate::{
     app::{
         desktop::Desktop,
         picture_file::{HDR_JPEG, Head},
+        shell::testing::finish_record,
         state::Page,
     },
-    ui::{Legibility, window::show_in_history},
+    ui::{
+        Legibility,
+        widgets::verbs::{Subject, Verb},
+    },
 };
 
 /// Beside the first command of a menu.
@@ -406,7 +410,10 @@ fn a_menu_is_never_taller_than_the_window(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_record_from_another_page_is_revealed_in_spite_of_a_search(cx: &mut TestAppContext) {
     let mut app = TestApp::open(cx);
-    let records = many(&app, 30);
+    let mut records = many(&app, 30);
+
+    records[1] = shared(&app, "capture-1.png", records[1].created_at);
+
     let ids = open(&mut app, &records);
 
     app.click(at("history-row", ids[29]));
@@ -415,8 +422,27 @@ fn a_record_from_another_page_is_revealed_in_spite_of_a_search(cx: &mut TestAppC
     app.press("enter");
     app.answer_history();
 
-    // The Capture page shows an old record and leads back to it.
-    app.with(|window, cx| show_in_history(ids[1], window, cx));
+    // An old capture got its link just now, which does not make its record a new one.
+    app.change(|desktop| {
+        let entry = HistoryEntry {
+            id: ids[1],
+            ..records[1].clone()
+        };
+
+        desktop.show_page(Page::Capture);
+        finish_record(desktop, entry, None);
+    });
+    app.answer_history();
+
+    let latest = app.state(Subject::latest);
+
+    assert!(latest.offers(Verb::ShowInHistory));
+    // Nobody has compared the record with the result yet.
+    assert!(!latest.offers(Verb::RemoveFromHistory));
+    assert!(!latest.offers(Verb::DeleteLocalFile));
+
+    app.click("result-menu");
+    app.click_label("Show in History");
     app.settle();
     app.answer_history();
 

@@ -73,7 +73,7 @@ impl Desktop {
         }
 
         match &self.state.work {
-            Work::Idle => self.quit_unless_drafting(),
+            Work::Idle => self.quit_unless_drafting(Effect::ShowWindow),
 
             Work::Uploading(upload) if upload.cancelling => self.quit_anyway(),
 
@@ -149,7 +149,7 @@ impl Desktop {
         if self.state.work.is_busy() {
             self.pending.quit = Some(Quitting::WhenDone);
         } else {
-            self.quit_unless_drafting();
+            self.quit_unless_drafting(Effect::ShowWindow);
         }
     }
 
@@ -165,10 +165,13 @@ impl Desktop {
     /// Save what is being recorded before the system ends `ShareR`.
     ///
     /// At the end of a session nobody can be asked any more, and nobody would get a link.
+    /// Links that only the Capture page has get into the history, if it takes them by now.
     /// The worker writes the file and its record, and this waits for it.
     /// After that it tries once more to save the captures that are only in memory.
     /// A recording that needs longer is saved at the next start.
     pub(super) fn finish_before_the_end(&mut self) {
+        let _ = self.record_latest();
+
         self.cancellation.abandon();
 
         if let Some(stop) = self.recording_stop.take() {
@@ -200,9 +203,11 @@ impl Desktop {
     }
 
     /// Quit, or ask first about unsaved settings or captures without a file.
-    pub(super) fn quit_unless_drafting(&mut self) {
+    ///
+    /// `show` brings up the window for the question.
+    pub(super) fn quit_unless_drafting(&mut self, show: Effect) {
         if self.state.held_in_memory().next().is_some() {
-            self.request(Effect::ShowWindow);
+            self.request(show);
 
             return self.ask_discard_held_and_quit();
         }
@@ -212,7 +217,7 @@ impl Desktop {
         }
 
         self.state.page = Page::Settings;
-        self.request(Effect::ShowWindow);
+        self.request(show);
         self.ask(Confirmation {
             title: "Save your changes before you quit?",
             description: "If you do not save, your changes are lost.".into(),
@@ -259,11 +264,12 @@ impl Desktop {
             && (self.state.settings.dirty || self.state.held_in_memory().next().is_some());
 
         match self.pending.quit.take() {
-            Some(Quitting::Anyway) => self.quit_unless_drafting(),
+            Some(Quitting::Anyway) => self.quit_unless_drafting(Effect::ShowWindow),
 
             // Nobody would ever hear of a failure, and a capture could be lost with it.
             Some(Quitting::WhenDone) if !must_wait && !self.state.status.tone.needs_attention() => {
-                self.quit_unless_drafting();
+                // The user may work with another program by now, which keeps the keyboard.
+                self.quit_unless_drafting(Effect::OfferWindow);
             }
 
             // Whoever wanted to quit sees in the window why `ShareR` is still there.

@@ -1338,6 +1338,37 @@ fn a_shortcut_waits_for_a_slow_drive_and_captures_once() {
     assert!(fixture.effects().is_empty());
 }
 
+/// By then the screen shows something else, which nobody wanted to capture or upload.
+#[test]
+fn a_shortcut_captures_nothing_after_the_window_was_put_away() {
+    type PutAway = fn(&mut Desktop);
+
+    let ways: [PutAway; 2] = [
+        |desktop| {
+            desktop.close_requested();
+            desktop.window_hidden();
+        },
+        |desktop| desktop.window_minimized(true),
+    ];
+
+    for (index, put_away) in ways.into_iter().enumerate() {
+        let mut fixture = finished_on_a_slow_drive(&AppConfig::default(), "other", |desktop| {
+            desktop.state.tray_available = true;
+            desktop.run(TrayAction::Screenshot);
+        });
+
+        put_away(&mut fixture.desktop);
+        fixture.effects();
+        fixture.wait_for_drives();
+        assert_eq!(fixture.desktop.state.work, Work::Idle, "{index}");
+        assert!(fixture.effects().is_empty(), "{index}");
+        assert!(
+            fixture.saved_config().behavior.onboarding_complete,
+            "{index}"
+        );
+    }
+}
+
 #[test]
 fn a_first_setup_that_cannot_use_its_folder_ends_where_another_one_can_be_typed() {
     for is_default in [true, false] {

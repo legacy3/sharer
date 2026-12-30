@@ -407,7 +407,12 @@ fn a_question_about_a_file_without_a_record_never_shows_another_one(cx: &mut Tes
         (0, ConfirmedAction::DiscardCapture, None),
         (7, question("region.png").action, Some("File preview")),
     ] {
-        app.change(|desktop| desktop.state.latest.receipt.entry_id = entry_id);
+        app.change(|desktop| {
+            let receipt = &mut desktop.state.latest.receipt;
+
+            receipt.entry_id = entry_id;
+            receipt.history_saved = entry_id != 0;
+        });
         ask(
             &mut app,
             Confirmation {

@@ -322,6 +322,52 @@ fn a_video_of_a_camcorder_leads_to_the_same_question() {
     assert!(request.windows(video.len()).any(|part| part == video));
 }
 
+/// A yes would only lead to the refusal of the host.
+#[test]
+fn a_file_that_the_host_never_takes_is_refused_without_a_question() {
+    let mut fixture = Fixture::with_config(|config| {
+        config.uploader_kind = UploaderKind::ImgFish;
+        config.privacy.remove_exif = true;
+    });
+
+    for (name, video, is_taken) in [
+        (
+            "film.mov",
+            &b"\0\0\0\x14ftypqt  \0\0\0\0qt  taken at home"[..],
+            true,
+        ),
+        ("film.avi", b"RIFF\0\0\0\0AVI taken at home", false),
+    ] {
+        let path = fixture.directory.path().join(name);
+
+        std::fs::write(&path, video).unwrap();
+        fixture.desktop.upload_file(path);
+        work_off(&mut fixture);
+        assert_eq!(fixture.desktop.state.confirmation.is_some(), is_taken);
+        fixture.desktop.answer_confirmation(false);
+    }
+
+    let desktop = &mut fixture.desktop;
+
+    assert_eq!(desktop.state.status.headline, "Upload failed");
+    assert_eq!(
+        desktop.state.status.detail,
+        "only images, videos, and sound in common formats can go to img.fish; choose another host \
+         for this file format"
+    );
+
+    // Another host may take it, and that is worth the question.
+    let mut next = desktop.config().clone();
+
+    use_custom_uploader(&mut next, "http://127.0.0.1:9/".to_owned());
+    desktop.apply_settings(next).unwrap();
+    desktop.retry_unsent();
+    work_off(&mut fixture);
+    let question = fixture.desktop.state.confirmation.as_ref().unwrap();
+
+    assert_eq!(question.target, "film.avi");
+}
+
 #[test]
 fn a_recording_of_sharer_needs_no_question() {
     let directory = tempfile::tempdir().unwrap();

@@ -605,7 +605,13 @@ where
         JobSource::History(entry) | JobSource::ExistingLocal(entry) => Some(entry.clone()),
         _ => None,
     };
-    let prepared = match prepare_upload_source(source, shown, remove_exif, capture_complete) {
+    let prepared = match prepare_upload_source(
+        source,
+        upload.as_ref(),
+        shown,
+        remove_exif,
+        capture_complete,
+    ) {
         Ok(prepared) => PreparedSource {
             copying: copy_image.then(|| prepared.copy_image()).flatten(),
             ..prepared
@@ -619,11 +625,9 @@ where
                 return Err(failure);
             };
             let mut entry = original.clone();
-            let history_warning = if entry.id == 0 {
-                persist_history(&mut entry, Some(&original))
-            } else {
-                None
-            };
+            // Nothing can get lost if there is a record already.
+            let history_warning =
+                persist_history(&mut entry, Some(&original)).filter(|_| original.id == 0);
 
             return Ok(retained_artifact_failure(
                 original,
@@ -1024,8 +1028,12 @@ fn retained_artifact_failure(
     failure: JobFailure,
     history_warning: Option<String>,
 ) -> ProcessedUpload {
+    let local_copy = kept_copy(&entry);
+
     ProcessedUpload {
-        local_copy: kept_copy(&entry),
+        // Without the path, nobody knows whose file the worker has opened.
+        undecided: failure.payload.filter(|_| local_copy.is_some()),
+        local_copy,
         lost_copy: None,
         entry,
         was_unwanted: false,
@@ -1036,7 +1044,6 @@ fn retained_artifact_failure(
         capture_warnings: Vec::new(),
         refused_folder: None,
         upload_failure: Some(failure.failure),
-        undecided: failure.payload,
         unsaved: None,
         original: Some(original),
     }
@@ -1139,8 +1146,34 @@ impl PreparedSource {
     }
 }
 
+/// Let the user decide about this file, unless the host never takes it.
+///
+/// A yes could only fail then.
+fn undecided(
+    failure: JobFailure,
+    payload: UploadPayload,
+    upload: Option<&UploadOptions>,
+) -> JobFailure {
+    let is_taken = upload.map_or(Ok(()), |upload| {
+        upload.uploader.kind.validate_payload(&payload)
+    });
+
+    match is_taken {
+        Ok(()) => failure.with_payload(payload),
+        Err(error) => JobFailure::new(&error, FailureStage::Upload),
+    }
+}
+
+/// Let the user see a copied text first, because it can be a password.
+pub(super) fn unseen(text: UploadPayload, upload: Option<&UploadOptions>) -> JobFailure {
+    let failure = Failure::new(FailureStage::Unseen, UNSEEN).into();
+
+    undecided(failure, text, upload)
+}
+
 fn prepare_upload_source(
     source: JobSource,
+    upload: Option<&UploadOptions>,
     shown: Option<Stamp>,
     remove_exif: bool,
     capture_complete: impl FnOnce(),
@@ -1168,8 +1201,7 @@ fn prepare_upload_source(
     }
 
     if is_copied && prepared.payload.text().is_some() {
-        return Err(JobFailure::from(Failure::new(FailureStage::Unseen, UNSEEN))
-            .with_payload(prepared.payload));
+        return Err(unseen(prepared.payload, upload));
     }
 
     if should_remove_exif {
@@ -1184,7 +1216,7 @@ fn prepare_upload_source(
                     failure.failure.reason = format!("{CHANGED}. {}", failure.failure.reason);
                 }
 
-                return Err(failure.with_payload(prepared.payload));
+                return Err(undecided(failure, prepared.payload, upload));
             }
 
             Err(error) => return Err(JobFailure::new(&error, stage)),
@@ -1298,7 +1330,7 @@ where
 /// The first one follows a new file at once, however late that was saved.
 /// Every later one has an original, even if that could not be stored.
 /// Another capture can have the name of the file by then.
-/// If there is nothing new to tell, the entry only learns whether its record has lost the file.
+/// If there is nothing new to tell, the entry only learns what its record has lost.
 fn record(
     storage: &PlatformStorage,
     entry: &mut HistoryEntry,
@@ -1314,16 +1346,7 @@ fn record(
         return storage.complete_history_upload(original, entry);
     }
 
-    let without_file = HistoryEntry {
-        local_path: String::new(),
-        ..original.clone()
-    };
-
-    if storage.history_entry(original.id)?.as_ref() == Some(&without_file) {
-        *entry = without_file;
-    }
-
-    Ok(())
+    storage.follow_record(entry)
 }
 
 fn upload_failure_stage(error: &anyhow::Error) -> FailureStage {
@@ -1346,10 +1369,13 @@ mod tests {
     use std::time::Duration;
 
     use image::RgbaImage;
-    use sharer::capture::{CapturedScreen, NormalizedRegion};
+    use sharer::{
+        capture::{CapturedScreen, NormalizedRegion},
+        upload::UploaderKind,
+    };
 
     use super::*;
-    use crate::app::tests::support::processed;
+    use crate::app::tests::support::{custom_upload, png, processed};
 
     fn recording(restore_window: bool) -> Job {
         let (_, stop) = mpsc::channel();
@@ -1432,6 +1458,32 @@ mod tests {
                 stage
             );
         }
+    }
+
+    /// What lies behind the picture makes it too large for img.fish, and is not sent.
+    #[test]
+    fn a_file_that_fits_once_it_is_cleaned_is_not_refused_before() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("picture.png");
+        let mut upload = custom_upload(String::new());
+
+        upload.uploader.kind = UploaderKind::ImgFish;
+        std::fs::write(&path, png(1, 1, [0; 4])).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(96 * 1024 * 1024)
+            .unwrap();
+
+        let kind = upload.uploader.kind;
+        let is_taken = |payload: &UploadPayload| kind.validate_payload(payload).is_ok();
+
+        assert!(!is_taken(&UploadPayload::from_path(&path).unwrap()));
+        let prepared =
+            prepare_upload_source(JobSource::File(path), Some(&upload), None, true, || {}).unwrap();
+
+        assert!(is_taken(&prepared.payload));
     }
 
     /// The record is all that keeps the link to delete the upload.

@@ -386,6 +386,13 @@ fn the_title_of_a_window_is_only_shown_to_others_if_that_is_wanted(cx: &mut Test
         "Example: Release-checklist.png. Uploads get a neutral name."
     );
 
+    // img.fish never gets the title, whatever the switch says.
+    assert_eq!(
+        explanation(&mut app, "Use the window title in uploads"),
+        "Anyone with a link can read it, except on img.fish. Titles can contain names, subjects, \
+         and addresses."
+    );
+
     click(&mut app, "send-window-title");
     assert!(draft(&mut app, |draft| draft
         .capture_naming

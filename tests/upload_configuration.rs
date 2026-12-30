@@ -112,7 +112,7 @@ fn a_saved_host_that_closed_is_kept_and_takes_no_uploads() {
     assert!(loaded.behavior.auto_upload_captures);
     assert_eq!(
         loaded.upload_target().validate().unwrap_err().to_string(),
-        "Uguu was shut down by its operator. Choose another host in Settings."
+        "Uguu was shut down by its operator. Choose another host."
     );
 
     // Without a host in the saved settings, none was ever chosen.

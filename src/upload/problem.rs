@@ -53,6 +53,20 @@ pub(super) struct UploadProblem {
 #[error("{0}")]
 pub(super) struct Details(pub String);
 
+impl Details {
+    /// An answer in its readable form.
+    fn of(status: StatusCode, answer: &str) -> Self {
+        let code = status.as_u16();
+        let answer = if answer.is_empty() {
+            status.canonical_reason().unwrap_or("no reason given")
+        } else {
+            answer
+        };
+
+        Self(format!("HTTP {code}: {answer}"))
+    }
+}
+
 /// An error in plain words, apart from what only helps to find its cause.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Explanation {
@@ -109,29 +123,20 @@ fn is_kind(error: &(dyn StdError + 'static), kind: Kind) -> bool {
 impl UploadTarget {
     /// Explain an answer other than success.
     pub(super) fn refused(&self, status: StatusCode, answer: &[u8]) -> anyhow::Error {
-        let details = self.answered(status, answer);
-        let answer = self.readable(&String::from_utf8_lossy(answer));
+        let answer = self.readable(answer);
         let (kind, words) = self.words_for(status, &answer);
 
         UploadProblem {
             kind,
             words,
-            details: Some(details),
+            details: Some(Details::of(status, &answer)),
         }
         .into()
     }
 
     /// Such an answer alone, without words about what helps.
     pub(super) fn answered(&self, status: StatusCode, answer: &[u8]) -> Details {
-        let answer = self.readable(&String::from_utf8_lossy(answer));
-        let code = status.as_u16();
-        let answer = if answer.is_empty() {
-            status.canonical_reason().unwrap_or("no reason given")
-        } else {
-            &answer
-        };
-
-        Details(format!("HTTP {code}: {answer}"))
+        Details::of(status, &self.readable(answer))
     }
 
     /// Whether the host gets something that it can refuse as a key.
@@ -210,7 +215,8 @@ impl UploadTarget {
     }
 
     /// The readable part of an answer, without secrets, on one line, and not endless.
-    fn readable(&self, answer: &str) -> String {
+    fn readable(&self, answer: &[u8]) -> String {
+        let answer = String::from_utf8_lossy(answer);
         let answer = answer.trim();
         let text = if let Ok(mut answer) = serde_json::from_str::<Value>(answer) {
             let Some(deletions) = hide_deletions(&mut answer) else {

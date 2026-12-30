@@ -256,30 +256,23 @@ impl Mp4Writer {
             .to_owned()
     }
 
-    /// End `FFmpeg` and everything that talks to it.
-    fn stop(&mut self) {
-        // Killing first also unblocks a pipe writer on every early-error path.
+    /// End `FFmpeg` and everything that talks to it. Returns false if some of it may go on.
+    fn stop(&mut self) -> bool {
+        // PATH can resolve to a launcher (for example, a Scoop shim).
+        // Terminate its encoder child too, before joining the pipe workers.
         #[cfg(windows)]
-        if matches!(self.child.try_wait(), Ok(None)) {
-            use std::os::windows::process::CommandExt as _;
+        let is_over = !matches!(self.child.try_wait(), Ok(None))
+            || end_tree(std::env::var_os("SystemRoot"), &mut self.child);
+        #[cfg(not(windows))]
+        let is_over = true;
 
-            // PATH can resolve to a launcher (for example, a Scoop shim).
-            // Terminate its encoder child too, before joining the pipe workers.
-            if let Some(program) = taskkill(std::env::var_os("SystemRoot")) {
-                let _ = Command::new(program)
-                    .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
-                    .creation_flags(0x0800_0000)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            } else {
-                // That child can keep the pipes open, so nobody waits for the workers.
-                self.writer.take();
-                self.diagnostic.take();
-            }
+        if !is_over {
+            // That child can keep the pipes open, so nobody waits for the workers.
+            self.writer.take();
+            self.diagnostic.take();
         }
 
+        // Killing first also unblocks a pipe writer on every early-error path.
         let _ = self.child.kill();
         let _ = self.child.wait();
 
@@ -292,6 +285,8 @@ impl Mp4Writer {
         if let Some(diagnostic) = self.diagnostic.take() {
             let _ = diagnostic.join();
         }
+
+        is_over
     }
 
     fn output_length(&self) -> Result<u64> {
@@ -302,6 +297,26 @@ impl Mp4Writer {
             .metadata()?
             .len())
     }
+}
+
+/// End a process with everything that it has started. Returns false if some of it may go on.
+#[cfg(windows)]
+fn end_tree(system_root: Option<OsString>, process: &mut Child) -> bool {
+    use std::os::windows::process::CommandExt as _;
+
+    let is_ended = taskkill(system_root).is_some_and(|program| {
+        Command::new(program)
+            .args(["/PID", &process.id().to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+
+    // It is a failure for taskkill if the process ends by itself in the meantime.
+    is_ended || !matches!(process.try_wait(), Ok(None))
 }
 
 /// The program of Windows that ends a process with everything that it has started.
@@ -452,10 +467,14 @@ impl FrameWriter for Mp4Writer {
         let completed = self.complete();
 
         // Nobody may write any more once the length is known.
-        self.stop();
+        let is_over = self.stop();
         let mut output = self.output.take().context("MP4 output unavailable")?;
         let (length, ending) = match completed {
             Ok(()) => (output.metadata()?.len(), Ending::Requested),
+
+            // An encoder that goes on writes wherever a look into the file would leave off.
+            // The next start takes up what there is.
+            Err(problem) if !is_over => return Err(problem),
 
             Err(problem) => {
                 let most = self.file_limit + FINALIZATION_RESERVE;

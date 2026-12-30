@@ -44,11 +44,19 @@ fn identity(name: Option<&str>, place: DesktopBounds) -> WaylandIdentity {
 
 /// Displays that the compositor calls like this and puts there.
 fn displays<const COUNT: usize>(described: [(Option<&str>, DesktopBounds); COUNT]) -> Vec<Display> {
-    line_up(described.into_iter().map(|(name, place)| {
-        let picture = numbered(place.width, place.height);
+    line_up(
+        described
+            .into_iter()
+            .enumerate()
+            .map(|(number, (name, place))| {
+                let identity = WaylandIdentity {
+                    number,
+                    ..identity(name, place)
+                };
 
-        (identity(name, place), picture)
-    }))
+                (identity, numbered(place.width, place.height))
+            }),
+    )
 }
 
 /// Some compositors report the same place for every display.
@@ -141,6 +149,23 @@ fn displays_without_a_name_are_told_apart_by_their_places() {
 
     let after = displays([(None, right), (None, left)]);
     let error = find(&after, &region).unwrap_err();
+
+    assert_eq!(error.to_string(), DISPLAYS_CHANGED);
+}
+
+/// The first one was switched off when somebody has chosen the region on the second one.
+#[test]
+fn displays_without_a_name_at_the_same_place_are_told_apart_by_their_numbers() {
+    let same = place(0, 0, 100, 60);
+    let mut before = displays([(None, same)]);
+
+    before[0].identity.number = 1;
+
+    let region = chosen(&before[0], 20, 10);
+
+    assert_eq!(find(&before, &region).unwrap().0, 0);
+
+    let error = find(&displays([(None, same), (None, same)]), &region).unwrap_err();
 
     assert_eq!(error.to_string(), DISPLAYS_CHANGED);
 }

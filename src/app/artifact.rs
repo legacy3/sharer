@@ -251,12 +251,20 @@ impl Desktop {
         );
 
         // Reuse the history record, so the upload completes it instead of adding another one.
-        if receipt.history_saved
-            && receipt.entry_id != 0
-            && let Some(entry) = self.storage.history_entry(receipt.entry_id)?
-        {
+        // Without that record the path can lead to another capture by now.
+        if receipt.history_saved && receipt.entry_id != 0 {
+            let entry = self
+                .storage
+                .history_entry(receipt.entry_id)?
+                .context(HISTORY_CHANGED)?;
+
+            // The next record can get the number of a removed one, and the path as well.
             anyhow::ensure!(
-                entry.link == receipt.link && Path::new(&entry.local_path) == path,
+                entry.link == receipt.link
+                    && Path::new(&entry.local_path) == path
+                    && entry.created_at == receipt.created_at
+                    && entry.filename == receipt.filename
+                    && entry.size_bytes == receipt.size_bytes,
                 HISTORY_CHANGED
             );
 
@@ -289,7 +297,9 @@ impl Desktop {
             .context(HISTORY_CHANGED)?;
 
         anyhow::ensure!(
-            entry.link == row.link && entry.local_path == row.local_path,
+            entry.link == row.link
+                && entry.local_path == row.local_path
+                && entry.created_at == row.created_at,
             HISTORY_CHANGED
         );
         anyhow::ensure!(found.size.is_some(), "this is not a file that can be read");
@@ -444,6 +454,11 @@ impl Desktop {
                 // The capture page shows the file while it travels, as after its own upload.
                 if let Some(row) = row {
                     self.show_row(row, found.file);
+
+                    // It has the link now that only the page had, and needs no second one.
+                    if self.state.latest.receipt.link != row.link {
+                        return;
+                    }
                 }
 
                 self.send_upload(source, options, shown);

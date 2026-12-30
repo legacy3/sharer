@@ -580,7 +580,7 @@ fn a_host_that_closed_is_told_at_the_start_and_never_replaced() {
     assert_eq!(status(desktop).0, "Settings incomplete");
     assert_eq!(
         desktop.state.latest.outcome.detail,
-        "Uguu was shut down by its operator. Choose another host in Settings."
+        "Uguu was shut down by its operator. Choose another host."
     );
     assert_eq!(fixture.saved_config().uploader_kind, UploaderKind::Uguu);
 }

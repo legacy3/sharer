@@ -44,7 +44,8 @@ impl SettingsPage {
                 draft.capture_naming.send_window_title = is_on;
             })
             .help(
-                "Anyone with a link can read it. Titles can contain names, subjects, and addresses.",
+                "Anyone with a link can read it, except on img.fish. Titles can contain names, \
+                 subjects, and addresses.",
             )
         });
         let words = SharedString::from(names(form.draft()));
@@ -148,8 +149,8 @@ fn connection(form: &Form, cx: &App) -> Div {
     } else if is_required {
         "SOCKS5 on 127.0.0.1, port 9050 or 9150. Without a proxy, nothing is uploaded."
     } else {
-        "ShareR uses a local proxy if it finds one, or else your system's HTTP proxy if one is \
-         set. Without either, it connects directly."
+        "A local SOCKS5 proxy goes first if ShareR finds one. Otherwise, the proxy rules of your \
+         environment or system apply."
     };
     let row = if is_forced {
         form.locked(Setting::RequireProxy, Lock::AlwaysOn)

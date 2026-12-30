@@ -63,6 +63,7 @@ impl TestDesktop {
             desktop: entity.clone(),
             native,
             window: MainWindow::Closed,
+            is_awaited: false,
             whereabouts: Whereabouts::default(),
             standing: Standing::InFront,
             arrival: async_channel::bounded(1).1,

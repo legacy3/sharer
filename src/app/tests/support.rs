@@ -1,7 +1,7 @@
 //! A controller with a throw-away profile and nobody behind its channels.
 
 use std::{
-    io::{Cursor, Read as _, Write as _},
+    io::{Cursor, Write as _},
     net::TcpListener,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
@@ -32,6 +32,7 @@ use crate::{
         slip::KNOWS_TRAY,
         state::{Abilities, Failure, JobFile, SelectionPurpose},
     },
+    command_tests::receive_upload,
     hotkeys::Hotkeys,
     ui::picture::render_image,
 };
@@ -416,37 +417,7 @@ pub(in crate::app) fn fake_upload_server(
         body.len()
     );
     let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut request = Vec::new();
-        let mut chunk = [0_u8; 4096];
-
-        loop {
-            let count = stream.read(&mut chunk).unwrap();
-
-            assert_ne!(count, 0, "upload ended before its complete request body");
-            request.extend_from_slice(&chunk[..count]);
-            let Some(header_end) = request.windows(4).position(|part| part == b"\r\n\r\n") else {
-                continue;
-            };
-            let headers = std::str::from_utf8(&request[..header_end]).unwrap();
-            let length = headers
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse::<usize>().unwrap())
-                })
-                .expect("upload must declare its content length");
-
-            if request.len() >= header_end + 4 + length {
-                break;
-            }
-        }
+        let (mut stream, request) = receive_upload(&listener);
 
         stream.write_all(response.as_bytes()).unwrap();
         request

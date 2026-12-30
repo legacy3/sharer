@@ -461,7 +461,7 @@ impl Desktop {
         if self.pending.quit.take().is_some() {
             self.withdrawal = None;
 
-            return self.quit_unless_drafting();
+            return self.quit_unless_drafting(Effect::ShowWindow);
         }
 
         if let Some(next) = self

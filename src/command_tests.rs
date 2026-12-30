@@ -1,4 +1,8 @@
-use std::io;
+use std::{
+    io::{self, Read as _, Write as _},
+    net::{TcpListener, TcpStream},
+    time::{Duration, Instant},
+};
 
 use clap::error::ErrorKind;
 use sharer::storage::monthly_capture_directory;
@@ -231,21 +235,41 @@ fn options_for_one_upload_need_something_to_upload() {
     assert_eq!(two_sources.unwrap_err().kind(), ErrorKind::ArgumentConflict);
 }
 
-/// Take the request of an upload, and do something before the host answers.
-fn answer_after(listener: &std::net::TcpListener, answer: &str, act: impl FnOnce()) {
-    let (mut stream, _) = listener.accept().unwrap();
+/// Take the complete request of an upload.
+///
+/// A proxy of this computer can keep it away, and no test may wait for ever then.
+pub(crate) fn receive_upload(listener: &TcpListener) -> (TcpStream, Vec<u8>) {
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    let deadline = Instant::now() + PATIENCE;
+
+    listener.set_nonblocking(true).unwrap();
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+                assert!(Instant::now() < deadline, "the upload never came");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
     let mut request = Vec::new();
     let mut chunk = [0_u8; 4_096];
 
+    // Some systems give it the mode of the listener.
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+
     while !request.ends_with(b"--\r\n") {
-        let read = io::Read::read(&mut stream, &mut chunk).unwrap();
+        let read = stream.read(&mut chunk).unwrap();
 
         assert_ne!(read, 0, "the upload ended too early");
         request.extend_from_slice(&chunk[..read]);
     }
 
-    act();
-    io::Write::write_all(&mut stream, answer.as_bytes()).unwrap();
+    (stream, request)
 }
 
 /// The sizes tell the captures with one name apart.
@@ -276,7 +300,7 @@ fn send_while(
     let storage = open();
     let folder = directory.path().join("captures");
     let path = monthly_capture_directory(&folder).join("screenshot.png");
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let config = AppConfig {
         uploader_kind: UploaderKind::Custom,
         uploader_url: format!("http://{}/upload", listener.local_addr().unwrap()),
@@ -302,10 +326,11 @@ fn send_while(
 
     let result = std::thread::scope(|scope| {
         scope.spawn(|| {
-            answer_after(&listener, answer, || {
-                change_database("DROP TRIGGER IF EXISTS refuse_entry");
-                act(&open(), &path);
-            });
+            let (mut stream, _) = receive_upload(&listener);
+
+            change_database("DROP TRIGGER IF EXISTS refuse_entry");
+            act(&open(), &path);
+            stream.write_all(answer.as_bytes()).unwrap();
         });
 
         send(
@@ -392,6 +417,18 @@ fn a_screenshot_is_recorded_before_it_travels_and_learns_how_that_ended() {
             };
 
             assert_eq!(result.is_ok(), answer == LINK, "{case}: {result:?}");
+
+            // Its record and its file can be gone by now, so only the past is certain.
+            if let Err(error) = result {
+                let message = error.to_string();
+
+                assert!(
+                    message.starts_with("the screenshot was saved at ")
+                        && message.ends_with("screenshot.png, but the upload failed"),
+                    "{case}: {message}"
+                );
+            }
+
             assert_eq!(Vec::from_iter(with_file), Vec::from_iter(owner), "{case}");
             assert_eq!(links(OWN), expected, "{case}");
             assert_eq!(links(EARLIER), [SHARED_EARLIER], "{case}");

@@ -391,14 +391,12 @@ fn failed_upload(
 
     let place = &entry.local_path;
 
+    // Somebody can have taken the file or its record away meanwhile.
     error.context(if record(&entry).is_ok() {
-        format!(
-            "the screenshot is saved at {place} and recorded in the upload history, but the \
-             upload failed"
-        )
+        format!("the screenshot was saved at {place}, but the upload failed")
     } else {
         format!(
-            "the screenshot is saved at {place}, but it could not be recorded in the upload \
+            "the screenshot was saved at {place}, but it could not be recorded in the upload \
              history, and the upload failed"
         )
     })
@@ -674,15 +672,15 @@ mod tests {
         assert_eq!(entry.link, "");
         assert_eq!(
             format!("{error:#}"),
-            "the screenshot is saved at /x/capture.png and recorded in the upload history, but \
-             the upload failed: the host does not answer"
+            "the screenshot was saved at /x/capture.png, but the upload failed: the host does not \
+             answer"
         );
 
         let error = failed_upload(refused(), Some(screenshot()), |_| anyhow::bail!("secret"));
 
         assert_eq!(
             format!("{error:#}"),
-            "the screenshot is saved at /x/capture.png, but it could not be recorded in the \
+            "the screenshot was saved at /x/capture.png, but it could not be recorded in the \
              upload history, and the upload failed: the host does not answer"
         );
 

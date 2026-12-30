@@ -80,10 +80,11 @@ fn shorten(line: &str, room: &mut usize) -> (String, bool) {
     let mut shown = String::new();
 
     for (place, character) in line.chars().enumerate() {
+        let mut bytes = [0; 4];
         let character = match character {
             // A tab is no harm, but it has no width of its own.
             '\t' => "    ".into(),
-            character => safe_text(character.encode_utf8(&mut [0; 4])).into_owned(),
+            character => safe_text(character.encode_utf8(&mut bytes)),
         };
         let width = character.chars().count();
 

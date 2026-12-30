@@ -1,9 +1,17 @@
 //! The dialog of the desktop, or the one of GTK where the desktop has none.
 
-use std::path::PathBuf;
+use std::{future::ready, path::PathBuf, pin::pin};
 
 use anyhow::{Context as _, Result};
-use ashpd::{PortalError, WindowIdentifier, desktop::file_chooser::SelectedFiles};
+use ashpd::{
+    PortalError, WindowIdentifier,
+    desktop::file_chooser::SelectedFiles,
+    zbus::{Connection, fdo::DBusProxy},
+};
+use futures_util::{
+    StreamExt as _,
+    future::{Either, select},
+};
 use gpui_kit::{AnyWindowHandle, AsyncApp};
 use gtk::prelude::*;
 use raw_window_handle::{HasDisplayHandle as _, HasWindowHandle as _};
@@ -34,7 +42,7 @@ pub(super) async fn ask(
 ) -> Result<Option<PathBuf>> {
     let parent = identify(parent, cx).await;
 
-    match ask_portal(&wanted, parent).await {
+    match while_portal_runs(ask_portal(&wanted, parent)).await {
         Ok(chosen) => address_to_path(chosen),
         Err(error) if is_cancel(&error) => Ok(None),
         Err(_) => ask_gtk(wanted).await,
@@ -71,6 +79,32 @@ async fn ask_portal(
         .response()?;
 
     Ok(answer.uris().first().map(|uri| uri.as_str().to_owned()))
+}
+
+/// Wait for an answer of the portal for as long as that one is there.
+///
+/// Its successor knows nothing of the dialog.
+async fn while_portal_runs(
+    answer: impl Future<Output = Result<Option<String>, ashpd::Error>>,
+) -> Result<Option<String>, ashpd::Error> {
+    let bus = Connection::session().await?;
+    let owners = DBusProxy::new(&bus)
+        .await?
+        .receive_name_owner_changed_with_args(&[(0, "org.freedesktop.portal.Desktop")])
+        .await?;
+    // The question can start the portal, and then there was none before.
+    let end = owners.any(|change| {
+        ready(
+            change
+                .args()
+                .is_ok_and(|change| change.old_owner().is_some()),
+        )
+    });
+
+    match select(pin!(answer), pin!(end)).await {
+        Either::Left((answer, _)) => answer,
+        Either::Right(_) => Err(ashpd::Error::NoResponse),
+    }
 }
 
 /// Some desktops report a closed dialog in another way than a pressed "Cancel".

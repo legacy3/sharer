@@ -306,6 +306,9 @@ fn bar_options(bar: PhysicalBounds, display: DisplayId) -> WindowOptions {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "driver")]
+    use {gpui_kit::TestAppContext, sharer::capture::NormalizedRegion};
+
     use super::*;
 
     const fn area(x: i32, y: i32, width: u32, height: u32) -> PhysicalBounds {
@@ -370,6 +373,33 @@ mod tests {
                 "{pixels:?} pixels in {extent:?} units"
             );
         }
+    }
+
+    #[cfg(feature = "driver")]
+    #[gpui_kit::test]
+    fn a_slip_goes_to_no_display_that_is_unplugged_by_now(cx: &mut TestAppContext) {
+        let screen = CapturedScreen::from_preview(image::RgbaImage::new(1600, 1000), (0, 0));
+        let whole = NormalizedRegion::new([0., 0., 1., 1.]);
+        let region = screen.desktop_region(whole).unwrap();
+        let other = DisplayId::new(700);
+        let scene = Scene {
+            display: cx.update(|cx| cx.displays()[0].id()),
+            extent: (1600, 1000),
+            region: region.into(),
+        };
+        let frame = RecordingFrame(Line::Wayland(scene, Some(other), Vec::new()));
+        let place = |cx: &mut TestAppContext| {
+            let card = size(px(400.), px(134.));
+            let native = Native { x11: None };
+
+            cx.update(|cx| native.slip_beside(card, region, Some(&frame), cx))
+                .map(|options| options.display_id)
+        };
+
+        cx.simulate_display_added(other, None);
+        assert_eq!(place(cx), Some(Some(other)));
+        cx.simulate_display_removed(other);
+        assert_eq!(place(cx), None);
     }
 
     #[test]

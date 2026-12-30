@@ -678,6 +678,8 @@ impl Desktop {
 
         // It was read for the window that did not come.
         self.suspend_history();
+        // Neither another start nor macOS lets this one get to `finish_before_the_end`.
+        let _ = self.record_latest();
 
         if self.pending.restart == Restart::Possible {
             let nothing_is_lost = self.held.iter().all(HeldCapture::can_wait);
@@ -976,6 +978,8 @@ impl Desktop {
         } else if is_unreachable {
             self.pending.window.get_or_insert(WindowReason::WayBack);
         }
+
+        self.keep_recording_in_reach();
     }
 }
 
