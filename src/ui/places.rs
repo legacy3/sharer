@@ -475,7 +475,7 @@ impl Places<'_> {
         let explanation = if !has_host {
             "Choose a host to get a link.".into()
         } else if self.state == LinkState::Unanswered {
-            "The host got the whole file, but ShareR has no public link to it.".into()
+            "The host got the whole file, but this entry has no public link.".into()
         } else if has_ended {
             promise.renewal()
         } else {

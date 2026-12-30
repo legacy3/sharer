@@ -687,6 +687,7 @@ fn a_closed_window_forgets_the_view_but_keeps_the_latest_result() {
     assert_eq!(
         state.latest.receipt,
         Receipt {
+            entry_id: 0,
             history_saved: false,
             ..receipt
         }

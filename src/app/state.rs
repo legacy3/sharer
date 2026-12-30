@@ -431,6 +431,21 @@ impl Receipt {
         self.link.is_empty() && self.local_path.is_empty() && self.delete_url.is_empty()
     }
 
+    /// Whether this row of the history stands for the same result.
+    ///
+    /// The number is not enough: once a record is gone, the next one can get it in the same second.
+    pub(crate) fn is_recorded_in(&self, row: &HistoryRow) -> bool {
+        // The history can know a file that this one has lost, and a link that is still on its way.
+        let is_same = |own: &str, listed: &str| own.is_empty() || own == listed;
+
+        self.history_saved
+            && self.entry_id != 0
+            && row.token.entry_id == self.entry_id
+            && row.created_at == self.created_at
+            && is_same(&self.local_path, &row.local_path)
+            && is_same(&self.link, &row.link)
+    }
+
     /// Name shown for the result and as the target of a confirmation.
     pub(crate) fn display_name(&self) -> String {
         if !self.local_path.is_empty()
@@ -542,6 +557,8 @@ impl std::fmt::Debug for Preview {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Latest {
     pub receipt: Receipt,
+    /// The entry with its link, if the history could not keep it.
+    pub unrecorded: Option<HistoryEntry>,
     /// How the attempt that produced the receipt, or that failed without one, ended.
     pub outcome: Status,
     /// What the clipboard has of it, without being asked by a button.

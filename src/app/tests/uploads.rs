@@ -1220,6 +1220,7 @@ fn upload_without_clipboard_copy_retains_local_save_failure() {
         "a working link must not hide that the local copy is missing"
     );
     assert!(!status.detail.contains("instead"), "no folder has it");
+    assert_eq!(fixture.desktop.state.held.len(), 1, "it can still get one");
 }
 
 #[test]

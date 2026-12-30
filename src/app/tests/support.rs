@@ -300,6 +300,7 @@ pub(in crate::app) fn processed(entry: HistoryEntry) -> ProcessedUpload {
         refused_folder: None,
         upload_failure: None,
         undecided: None,
+        unsaved: None,
     }
 }
 

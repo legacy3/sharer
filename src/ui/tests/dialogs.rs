@@ -392,6 +392,30 @@ fn a_question_shows_the_picture_of_its_file(cx: &mut TestAppContext) {
     assert!(!app.shows("confirmation-picture"));
 }
 
+/// The history could not keep the latest result, so its number says nothing.
+#[gpui_kit::test]
+fn a_question_about_a_file_without_a_record_never_shows_another_one(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+
+    app.show_saved_capture();
+
+    for (entry_id, action, picture) in [
+        (0, ConfirmedAction::DiscardCapture, None),
+        (7, question("region.png").action, Some("File preview")),
+    ] {
+        app.change(|desktop| desktop.state.latest.receipt.entry_id = entry_id);
+        ask(
+            &mut app,
+            Confirmation {
+                action,
+                ..question("region.png")
+            },
+        );
+        assert_eq!(app.find("confirmation-picture").label(), picture);
+        app.press("escape");
+    }
+}
+
 #[gpui_kit::test]
 fn a_second_question_replaces_the_words_of_the_first(cx: &mut TestAppContext) {
     let mut app = TestApp::open(cx);

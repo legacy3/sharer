@@ -1,6 +1,9 @@
 //! Paginated history: loading, searching, and row actions with stable identities.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result};
 use cap_std::{ambient_authority, fs::Dir};
@@ -12,7 +15,7 @@ use sharer::{
 };
 
 use super::{
-    desktop::Desktop,
+    desktop::{Desktop, LOCK_WAIT},
     launch::Opening,
     picture_file::Stamp,
     state::{
@@ -36,6 +39,11 @@ pub(crate) const FOLDER_AWAY: &str = "This folder cannot be reached right now";
 pub(crate) const FILE_NOT_FOUND: &str = "The file no longer exists: it was moved or deleted";
 /// Its file is being read, and its record is about to receive the link.
 pub(crate) const RECORD_IS_SENT: &str = "Wait until the upload is finished, or cancel it first";
+
+/// How long another program may write before a deleted file keeps its records.
+///
+/// Another click could not make up for that, because the file is gone.
+const CLEANUP_WAIT: Duration = Duration::from_secs(5);
 
 /// Identity of a row on screen. It expires as soon as another page is requested.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -580,7 +588,9 @@ impl Desktop {
     /// The list shows at once what is left of them.
     /// Nothing may say in between that a file cannot be found, because it was never lost.
     fn local_file_deleted(&mut self, path: &Path) {
+        let _ = self.storage.set_lock_wait_timeout(CLEANUP_WAIT);
         let cleanup = self.storage.forget_deleted_file(&path.to_string_lossy());
+        let _ = self.storage.set_lock_wait_timeout(LOCK_WAIT);
 
         if let Ok(removed) = &cleanup {
             for id in removed {

@@ -79,10 +79,15 @@ impl Desktop {
                     .take()
                     .zip(upload.upload_failure.clone())
                     .map(|(file, failure)| (failure.reason, file, upload.entry.clone()));
+                let unsaved = upload.unsaved.take();
 
                 // The slip leaves with the job, often before anybody could read it.
                 self.state.refused_next = self.says_to_wait();
                 self.apply_success(*upload);
+
+                if let Some(capture) = unsaved {
+                    self.hold_uploaded(*capture);
+                }
 
                 if let Some((reason, file, capture)) = question {
                     self.ask_about_metadata(&reason, file, Some(Box::new(capture)));
@@ -151,6 +156,7 @@ impl Desktop {
 
         if entry_id != 0 && receipt.entry_id == entry_id {
             receipt.history_saved = false;
+            receipt.entry_id = 0;
         }
 
         // The page that is loaded next has no such row either.
@@ -159,6 +165,24 @@ impl Desktop {
         for rows in [&mut history.rows, &mut history.recent] {
             rows.retain(|row| row.token.entry_id != entry_id);
         }
+    }
+
+    /// Keep the link of the latest result, if the history could not do that before.
+    ///
+    /// Once another result comes, nothing else has it, nor the link to delete the upload.
+    pub(super) fn record_latest(&mut self) -> anyhow::Result<()> {
+        let latest = &mut self.state.latest;
+        let Some(entry) = &latest.unrecorded else {
+            return Ok(());
+        };
+
+        latest.receipt.entry_id = self.storage.insert_history(entry)?;
+        latest.receipt.history_saved = true;
+        latest.unrecorded = None;
+        // That was the last of them, see [`upload_problems`].
+        latest.receipt.problems.pop();
+
+        Ok(())
     }
 
     /// A local file was deleted. It may belong to the latest result.
@@ -489,6 +513,7 @@ impl Desktop {
             self.renew_row(&entry);
         }
 
+        let unrecorded = (!history_saved && !entry.link.is_empty()).then(|| entry.clone());
         let copied = upload.copied.map(|copied| self.teller.tell(copied));
 
         self.replace_latest(Latest {
@@ -500,6 +525,7 @@ impl Desktop {
                 problems,
                 ..Receipt::from(entry)
             },
+            unrecorded,
             copied,
             excerpt,
             ..Latest::default()

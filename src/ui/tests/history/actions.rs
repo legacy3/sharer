@@ -1,6 +1,6 @@
 //! What can be done with the selected record.
 
-use std::{path::Path, time::Duration};
+use std::{path::Path, slice, time::Duration};
 
 use gpui_kit::{ElementId, TestAppContext, test::TestWindowExt as _};
 use sharer::{clipboard::stand_in, history::HistoryEntry, presentation::by_system};
@@ -17,10 +17,15 @@ use crate::{
         job::{FailureStage, JobSource},
         picture_file::Picture,
         shell::testing::finish_record,
-        state::{ConfirmedAction, Copied, Failure, Page, SettingsSection, UploadWork, Work},
+        state::{
+            ConfirmedAction, Copied, Failure, Page, Preview, SettingsSection, UploadWork, Work,
+        },
         tests::support::take_away,
     },
-    ui::words::on_this_computer,
+    ui::{
+        widgets::verbs::{Subject, Verb},
+        words::on_this_computer,
+    },
 };
 
 const COPY: &str = by_system("cmd-c", "ctrl-c");
@@ -142,6 +147,83 @@ fn a_record_with_the_number_of_another_never_takes_over_the_focus_of_its_upload(
     app.change(Desktop::retry_history);
     app.answer_history();
     rests_on(&mut app, ids[1]);
+}
+
+/// So it is with the result on the Capture page, whose file and link are still there.
+#[gpui_kit::test]
+fn a_result_without_its_record_does_nothing_with_the_next_one_of_its_number(
+    cx: &mut TestAppContext,
+) {
+    const NEEDS_RECORD: [Verb; 3] = [
+        Verb::CopyPath,
+        Verb::RemoveFromHistory,
+        Verb::DeleteLocalFile,
+    ];
+
+    // Whether both still have a file, and whether ShareR itself has removed the record.
+    for (has_file, is_asked) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut app = TestApp::open(cx);
+        // They were made in the same second.
+        let made = |app: &TestApp<'_>, name| {
+            let mut entry = shared(app, name, NOON);
+
+            if !has_file {
+                entry.local_path.clear();
+            }
+
+            entry.id = app.test.archive(slice::from_ref(&entry))[0];
+            entry
+        };
+        let offers =
+            |app: &mut TestApp<'_>, verb| app.state(|state| Subject::latest(state).offers(verb));
+        let entry = made(&app, "chart.png");
+        let id = entry.id;
+
+        app.change(|desktop| finish_record(desktop, entry, None));
+        app.answer_history();
+
+        for verb in NEEDS_RECORD {
+            let needs_file = matches!(verb, Verb::CopyPath | Verb::DeleteLocalFile);
+
+            assert_eq!(offers(&mut app, verb), has_file || !needs_file, "{verb:?}");
+        }
+
+        if is_asked {
+            app.change(|desktop| {
+                Verb::RemoveFromHistory.act(CaptureTarget::Latest, desktop);
+                desktop.answer_confirmation(true);
+            });
+        } else {
+            app.test.take_from_archive(id);
+        }
+
+        assert_eq!(made(&app, "map.png").id, id);
+        app.change(Desktop::retry_history);
+        app.answer_history();
+
+        for verb in NEEDS_RECORD {
+            assert!(!offers(&mut app, verb), "{verb:?}");
+            app.change(|desktop| verb.act(CaptureTarget::Latest, desktop));
+            assert!(app.state(|state| state.confirmation.is_none()), "{verb:?}");
+            assert_eq!(stand_in::read(), None, "{verb:?}");
+        }
+
+        assert!(!offers(&mut app, Verb::ShowInHistory));
+        assert_eq!(offers(&mut app, Verb::CopyFile), has_file);
+        assert!(offers(&mut app, Verb::CopyLink));
+        assert!(offers(&mut app, Verb::CopyDeletionLink));
+
+        // A question about the new record has no picture of this result.
+        app.change(|desktop| {
+            let token = desktop.state.history.rows[0].token;
+
+            desktop.state.latest.preview = Preview::Ready(Picture::sample(64, 40));
+            desktop.ask_remove_history_entry(token);
+        });
+        assert_eq!(app.find("confirmation-picture").label(), None);
+        app.press("escape");
+        app.close();
+    }
 }
 
 /// This record is selected now, and Enter does not upload it.

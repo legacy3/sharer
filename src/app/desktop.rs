@@ -54,6 +54,11 @@ use crate::{
     update::UpdateCheck,
 };
 
+/// How long another program may write before a click fails.
+///
+/// The window does nothing else meanwhile, and the user can click once more.
+pub(super) const LOCK_WAIT: Duration = Duration::from_millis(200);
+
 /// Something that happened outside the interface.
 #[derive(Debug)]
 pub(crate) enum DesktopEvent {
@@ -263,6 +268,9 @@ impl Desktop {
             progress,
             require_proxy,
         } = resources;
+
+        // Only for this connection. The worker has its own, and waits longer to keep a link.
+        storage.set_lock_wait_timeout(LOCK_WAIT)?;
         let history = HistoryController::new(&storage)?;
         let settings = settings::settings_state(&config, 0);
         let mut teller = Teller::default();

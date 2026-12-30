@@ -2,7 +2,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use global_hotkey::hotkey::{Code, Modifiers};
@@ -19,7 +19,7 @@ use sharer::{
 use super::support::Fixture;
 use crate::{
     app::{
-        desktop::{Desktop, DesktopEvent, Effect},
+        desktop::{Desktop, DesktopEvent, Effect, LOCK_WAIT},
         job::{FailureStage, JobResult, ProcessedUpload},
         result::SAVED,
         settings,
@@ -70,6 +70,7 @@ fn finish_upload(desktop: &mut Desktop) {
         refused_folder: None,
         upload_failure: None,
         undecided: None,
+        unsaved: None,
         lost_copy: None,
     };
 
@@ -908,6 +909,7 @@ fn an_obstacle_to_saving_is_told_in_plain_words() {
     let mut fixture = Fixture::new();
     let database = fixture.directory.path().join("sharer.sqlite3");
     let connection = rusqlite::Connection::open(database).unwrap();
+    let saved = fixture.desktop.config().clone();
 
     connection
         .execute_batch(
@@ -935,12 +937,15 @@ fn an_obstacle_to_saving_is_told_in_plain_words() {
     );
 
     connection.execute_batch("DROP TRIGGER full").unwrap();
-    desktop
-        .storage
-        .set_lock_wait_timeout(Duration::ZERO)
-        .unwrap();
     connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let began = Instant::now();
+
     desktop.save_settings();
+    // The window answers nobody meanwhile, but most programs are done in a moment.
+    assert!((LOCK_WAIT / 2..10 * LOCK_WAIT).contains(&began.elapsed()));
+    assert!(desktop.state.settings.dirty);
+    assert_eq!(desktop.state.settings.draft.recording_fps, 24);
+    assert_eq!(*desktop.config(), saved);
     assert_eq!(
         desktop.state.settings.refusal(),
         "Could not save settings: another program is using the ShareR database"

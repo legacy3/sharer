@@ -348,15 +348,15 @@ fn with_record(
 
 /// The row of the history that stands for the result on the Capture page.
 fn latest_row(state: &UiState) -> Option<RowToken> {
-    let entry_id = state.latest.receipt.entry_id;
+    let receipt = &state.latest.receipt;
     let history = &state.history;
 
     history
         .rows
         .iter()
         .chain(&history.recent)
+        .find(|row| receipt.is_recorded_in(row))
         .map(|row| row.token)
-        .find(|token| entry_id != 0 && token.entry_id == entry_id)
 }
 
 /// Whether an upload has nowhere to go.

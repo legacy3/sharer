@@ -119,6 +119,7 @@ fn succeeded(entry: HistoryEntry) -> DesktopEvent {
         refused_folder: None,
         upload_failure: None,
         undecided: None,
+        unsaved: None,
         lost_copy: None,
     })))
 }

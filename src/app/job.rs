@@ -420,6 +420,8 @@ pub(crate) struct ProcessedUpload {
     pub upload_failure: Option<Failure>,
     /// The file, if it waits for a decision after [`FailureStage::Metadata`].
     pub undecided: Option<Box<UploadPayload>>,
+    /// The capture, if it was to be saved and only its host has it.
+    pub unsaved: Option<Box<UploadPayload>>,
 }
 
 pub(super) struct JobCallbacks<'a, P, C, F> {
@@ -688,16 +690,24 @@ where
         Ok(receipt) => {
             let is_unwanted = cancellation.is_cancelled();
 
-            if let Some(mut capture) = only_copy {
+            let unsaved = only_copy.and_then(|mut capture| {
                 if stored.folder.is_some() {
                     stored.keep_late(&mut capture, refuges);
+
+                    // It was to be saved, and a link can end any day.
+                    if stored.local_copy.is_none() {
+                        return Some(Box::new(capture));
+                    }
                 }
 
                 capture.discard();
-            }
+
+                None
+            });
 
             Ok(ProcessedUpload {
                 was_unwanted: is_unwanted,
+                unsaved,
                 ..stored.published(
                     receipt,
                     upload.copy_link && !is_unwanted,
@@ -886,10 +896,11 @@ impl Stored {
             ..HistoryEntry::from_receipt(receipt, self.local_copy.as_deref())
         };
 
+        // Nothing else keeps the link to delete the upload, and a clipboard can take its time.
+        let history_warning = persist_history(&mut entry, self.unfinished());
         // The link takes the place of the image, so it has to come second.
         let image = self.finish_copying();
         let (is_copied, clipboard_warning) = copy_uploaded_link(&entry.link, wants_link);
-        let history_warning = persist_history(&mut entry, self.unfinished());
 
         ProcessedUpload {
             clipboard_warning,
@@ -1000,6 +1011,7 @@ impl Stored {
             lost_copy: None,
             upload_failure: None,
             undecided: None,
+            unsaved: None,
         }
     }
 }
@@ -1027,6 +1039,7 @@ fn retained_artifact_failure(
         refused_folder: None,
         upload_failure: Some(failure.failure),
         undecided: failure.payload,
+        unsaved: None,
     }
 }
 
@@ -1336,6 +1349,8 @@ fn upload_failure_stage(error: &anyhow::Error) -> FailureStage {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use image::RgbaImage;
     use sharer::capture::{CapturedScreen, NormalizedRegion};
 
@@ -1422,6 +1437,69 @@ mod tests {
                 preparation_failure_stage(&error, FailureStage::Capture),
                 stage
             );
+        }
+    }
+
+    /// The record is all that keeps the link to delete the upload.
+    #[test]
+    fn a_link_is_recorded_before_the_clipboard_has_answered() {
+        const LINK: &str = "https://public.example/file";
+
+        // No clipboard takes something that is not a link. That stands for one that is in use.
+        for (link, wants_link, history_warning) in [
+            (LINK, false, None),
+            (LINK, false, Some("History entry could not be saved")),
+            ("file", true, None),
+        ] {
+            let original = HistoryEntry {
+                id: 7,
+                ..HistoryEntry::local("region.png".to_owned(), 7, Path::new("region.png"))
+            };
+            let (recorded, is_recorded) = mpsc::channel();
+            let (done, copying) = mpsc::channel();
+            let clipboard = std::thread::spawn(move || {
+                let answer = is_recorded.recv_timeout(Duration::from_secs(2));
+
+                let _ = done.send(answer.context("nothing was recorded"));
+            });
+            let mut originals = Vec::new();
+            let published = Stored {
+                file: JobFile::default(),
+                local_copy: Some(PathBuf::from(&original.local_path)),
+                record: Some(original.clone()),
+                warning: None,
+                folder: None,
+                refused_folder: None,
+                is_unanswered: false,
+                copy_failure: None,
+                is_rescued: false,
+                copying: Some(copying),
+            }
+            .published(
+                UploadReceipt {
+                    original_name: "region.png".to_owned(),
+                    size_bytes: 7,
+                    link: link.to_owned(),
+                    delete_url: "https://public.example/delete".to_owned(),
+                    expires_at: String::new(),
+                },
+                wants_link,
+                &mut |entry, original| {
+                    assert_eq!(entry.delete_url, "https://public.example/delete");
+                    originals.push(original.cloned());
+                    let _ = recorded.send(());
+
+                    history_warning.map(str::to_owned)
+                },
+            );
+
+            clipboard.join().unwrap();
+            assert_eq!(originals, [Some(original)]);
+            assert_eq!(published.copied, Some(Copied::Image));
+            assert_eq!(published.capture_warnings, [""; 0]);
+            assert_eq!(published.history_warning.as_deref(), history_warning);
+            assert_eq!(published.clipboard_warning.is_some(), wants_link);
+            assert_eq!(published.entry.link, link);
         }
     }
 

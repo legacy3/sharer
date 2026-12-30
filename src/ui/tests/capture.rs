@@ -915,6 +915,7 @@ fn a_warning_is_no_failed_upload(cx: &mut TestAppContext) {
         refused_folder: None,
         upload_failure: None,
         undecided: None,
+        unsaved: None,
         lost_copy: None,
     };
 
@@ -1181,4 +1182,51 @@ fn a_capture_without_a_folder_can_be_saved_from_the_line_below_the_bench(cx: &mu
         JobSource::Prepared { .. }
     ));
     assert!(!app.shows("capture-not-saved"));
+}
+
+/// The host has it, but a link can end any day.
+#[gpui_kit::test]
+fn a_capture_with_a_link_can_still_be_saved_from_the_line_below_the_bench(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+    let result = ProcessedUpload {
+        entry: HistoryEntry {
+            id: 7,
+            link: LINK.to_owned(),
+            ..HistoryEntry::default()
+        },
+        was_unwanted: false,
+        was_rescued: false,
+        history_warning: None,
+        clipboard_warning: None,
+        copied: None,
+        local_copy: None,
+        capture_warnings: Vec::new(),
+        refused_folder: Some(RefusedFolder {
+            path: "/captures".to_owned(),
+            reason: "this drive is full".to_owned(),
+        }),
+        upload_failure: None,
+        undecided: None,
+        unsaved: Some(Box::new(UploadPayload::from_bytes(
+            vec![0; 1024],
+            "capture.png".to_owned(),
+            "image/png".to_owned(),
+        ))),
+        lost_copy: None,
+    };
+
+    app.change(|desktop| {
+        let result = JobResult::Success(Box::new(result));
+
+        desktop.handle(DesktopEvent::Job(result), Instant::now());
+    });
+    assert!(app.offers("copy-link"));
+    assert!(app.shows("result-elsewhere"));
+    assert!(app.shows("capture-not-saved"));
+
+    app.click("strip-action");
+    let job = app.test.jobs.try_recv().unwrap();
+
+    assert_eq!(job.upload, None);
+    assert!(matches!(job.source, JobSource::Prepared { .. }));
 }

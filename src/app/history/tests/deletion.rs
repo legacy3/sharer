@@ -1,7 +1,7 @@
 //! Deferred destructive actions validate the original selection and its database record.
 
 use super::*;
-use crate::app::history::FILE_NOT_FOUND;
+use crate::app::{desktop::LOCK_WAIT, history::FILE_NOT_FOUND};
 
 /// Let the database refuse to forget where a local file was.
 fn refuse_cleanup(fixture: &Fixture) -> rusqlite::Connection {
@@ -321,6 +321,51 @@ fn a_removed_entry_leaves_the_list_at_once() {
     assert_eq!(history.recent, []);
 }
 
+/// Another program can still read the records, or it cannot even do that.
+#[test]
+fn an_entry_that_cannot_be_removed_right_now_stays_with_its_links() {
+    let mut fixture = Fixture::new();
+    let mut entry = HistoryEntry {
+        link: "https://public.example/capture".to_owned(),
+        delete_url: "https://public.example/delete".to_owned(),
+        uploaded_at: 1,
+        ..HistoryEntry::default()
+    };
+
+    entry.id = fixture.open_storage().insert_history(&entry).unwrap();
+    open_history(&mut fixture);
+    let token = first_row(&fixture.desktop).token;
+    let other =
+        rusqlite::Connection::open(fixture.directory.path().join("sharer.sqlite3")).unwrap();
+
+    for lock in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"] {
+        fixture.desktop.ask_remove_history_entry(token);
+        other.execute_batch(lock).unwrap();
+        let began = Instant::now();
+
+        fixture.desktop.answer_confirmation(true);
+        assert!(began.elapsed() < 10 * LOCK_WAIT, "{lock}");
+        other.execute_batch("COMMIT").unwrap();
+        let notice = history_notice(&fixture.desktop);
+
+        assert!(notice.failed);
+        assert!(
+            notice
+                .text
+                .ends_with("another program is using the ShareR database"),
+            "{}",
+            notice.text
+        );
+        assert_eq!(first_row(&fixture.desktop).token, token);
+        assert_eq!(stored(&fixture.open_storage(), entry.id), entry);
+    }
+
+    fixture.desktop.ask_remove_history_entry(token);
+    fixture.desktop.answer_confirmation(true);
+    assert!(!history_notice(&fixture.desktop).failed);
+    assert_eq!(entry_count(&fixture.open_storage()), 0);
+}
+
 #[test]
 fn confirmed_local_delete_of_an_upload_only_clears_local_copy_and_runs_once() {
     let mut fixture = Fixture::new();
@@ -354,6 +399,38 @@ fn confirmed_local_delete_of_an_upload_only_clears_local_copy_and_runs_once() {
             ..entry
         }
     );
+}
+
+/// The file is gone after the first click, so a second one could not forget its record.
+#[test]
+fn a_deleted_file_loses_its_record_although_another_program_is_writing() {
+    let (mut fixture, entry) = with_local_capture();
+    let token = first_row(&fixture.desktop).token;
+    let other =
+        rusqlite::Connection::open(fixture.directory.path().join("sharer.sqlite3")).unwrap();
+
+    fixture.desktop.ask_delete_local_file(token);
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(3 * LOCK_WAIT);
+        other.execute_batch("COMMIT").unwrap();
+
+        other
+    });
+
+    fixture.desktop.answer_confirmation(true);
+    let other = writer.join().unwrap();
+
+    assert!(!Path::new(&entry.local_path).exists());
+    assert_eq!(history_notice(&fixture.desktop).text, "File deleted");
+    assert_eq!(entry_count(&fixture.open_storage()), 0);
+
+    // Everything else can be repeated, and does not hold up the window for so long.
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let began = Instant::now();
+
+    assert!(fixture.desktop.storage.insert_history(&entry).is_err());
+    assert!(began.elapsed() < 10 * LOCK_WAIT);
 }
 
 #[test]

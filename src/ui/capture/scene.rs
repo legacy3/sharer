@@ -213,7 +213,8 @@ fn result(state: &UiState) -> Scene {
         } else if has_file {
             receipt.local_path.clone().into()
         } else {
-            format!("{}/{}", receipt.entry_id, receipt.created_at).into()
+            // Its record can be removed while the result stays.
+            format!("{}/{}", receipt.created_at, receipt.link).into()
         },
         exhibit,
         travel: travel(state),
@@ -244,7 +245,7 @@ mod tests {
     use crate::app::{
         picture_file::Picture,
         shell::testing::LoneDesktop,
-        state::{RecordingWork, UploadWork},
+        state::{Receipt, RecordingWork, UploadWork},
     };
 
     /// The bench before the file of a region is there, and after each of these steps.
@@ -358,5 +359,22 @@ mod tests {
         // The bench keeps the picture of the same capture while its file is read again.
         assert!(matches!(scenes[3].exhibit, Exhibit::Awaited));
         assert!(shows_picture(&scenes[2]) && shows_picture(&scenes[4]));
+    }
+
+    /// Another identity would take the measure once more, and scroll the readout to its start.
+    #[test]
+    fn a_result_without_a_file_stays_as_it_is_when_its_record_is_removed() {
+        let mut lone = LoneDesktop::new();
+
+        lone.desktop().state.latest.receipt = Receipt {
+            entry_id: 7,
+            created_at: 9,
+            link: "https://files.example/region.png".to_owned(),
+            ..Receipt::default()
+        };
+        let before = scene(lone.desktop(), None).identity;
+
+        lone.desktop().state.latest.receipt.entry_id = 0;
+        assert_eq!(scene(lone.desktop(), None).identity, before);
     }
 }

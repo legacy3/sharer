@@ -60,6 +60,7 @@ fn finish_job(fixture: &mut Fixture, entry: HistoryEntry) {
             refused_folder: None,
             upload_failure: None,
             undecided: None,
+            unsaved: None,
             lost_copy: None,
         }))),
         Instant::now(),

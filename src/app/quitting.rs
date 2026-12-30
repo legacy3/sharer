@@ -16,7 +16,7 @@ pub(super) const BLOCKED_BY_ENCODER: &str =
     "ShareR cannot quit yet. Cancel the FFmpeg setup first.";
 
 /// Windows gives a program five seconds at the end of a session.
-const LAST_MOMENTS: Duration = Duration::from_secs(4);
+pub(super) const LAST_MOMENTS: Duration = Duration::from_secs(4);
 
 /// The capture has no file yet. If its upload does not end well, it gets one.
 const ONLY_COPY_IS_SENT: &str = by_system(
@@ -166,6 +166,7 @@ impl Desktop {
     ///
     /// At the end of a session nobody can be asked any more, and nobody would get a link.
     /// The worker writes the file and its record, and this waits for it.
+    /// After that it tries once more to save the captures that are only in memory.
     /// A recording that needs longer is saved at the next start.
     pub(super) fn finish_before_the_end(&mut self) {
         self.cancellation.abandon();
@@ -174,7 +175,9 @@ impl Desktop {
             let _ = stop.send(());
         }
 
-        // Without anybody who could send another job, the worker ends after this one.
+        self.save_held_at_the_end();
+
+        // Without anybody who could send another job, the worker ends after the last one.
         self.jobs = mpsc::channel().0;
         let _ = self.worker_end.recv_timeout(LAST_MOMENTS);
     }
