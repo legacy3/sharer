@@ -891,11 +891,10 @@ fn a_slow_upload_goes_only_to_the_host_that_was_there_when_it_was_asked_for() {
             upload_slowly(&mut fixture, target);
             let desktop = &mut fixture.desktop;
 
-            desktop.restart_setup();
-            desktop.edit_wizard(|wizard| wizard.provider = Some(host));
-            desktop.continue_setup();
-            desktop.finish_setup();
-            assert_eq!(desktop.config().uploader_kind, host);
+            let mut config = desktop.config().clone();
+
+            config.uploader_kind = host;
+            desktop.apply_settings(config).unwrap();
 
             while desktop.is_asking_a_drive() {
                 desktop.hear_drives();

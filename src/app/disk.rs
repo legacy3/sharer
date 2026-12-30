@@ -229,9 +229,7 @@ impl Desktop {
             return false;
         }
 
-        self.state
-            .notice
-            .take_if(|notice| notice.wait.is_some_and(|wait| wait.is_for_drive));
+        self.end_wait();
 
         for (area, answer) in answers {
             match answer {
@@ -243,9 +241,21 @@ impl Desktop {
         true
     }
 
-    fn withdraw_wishes(&mut self) {
+    /// What the user has asked for is not wanted any more.
+    pub(super) fn withdraw_wishes(&mut self) {
         self.questions
             .retain(|question| matches!(question.kind, Kind::Work));
+
+        if self.questions.is_empty() {
+            self.end_wait();
+        }
+    }
+
+    /// Take back that something waits for a drive.
+    fn end_wait(&mut self) {
+        self.state
+            .notice
+            .take_if(|notice| notice.wait.is_some_and(|wait| wait.is_for_drive));
     }
 
     fn send_to_drive<A>(
@@ -363,6 +373,18 @@ mod tests {
         answers.sort();
         assert_eq!(answers, ["deleted", "opened"]);
         assert_eq!(told(desktop), None);
+
+        // A wish that is taken back does not wait any more, but work still does.
+        let (_third, question) = slow_drive();
+
+        desktop.ask_drive(NoticeArea::History, question);
+        desktop.withdraw_wishes();
+        assert_eq!(told(desktop), None);
+        let (_fourth, question) = slow_drive();
+
+        desktop.work_on_drive(NoticeArea::History, question);
+        desktop.withdraw_wishes();
+        assert!(told(desktop).is_some_and(|(_, waits)| waits));
     }
 
     #[test]

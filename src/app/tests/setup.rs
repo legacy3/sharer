@@ -2,7 +2,7 @@
 //!
 //! Nothing that is chosen here reaches the saved configuration before the user finishes.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sharer::{
     config::{AppConfig, HistoryView, ProviderCredentials, SettingsMode, ShortcutConfig},
@@ -17,7 +17,10 @@ use crate::app::{
     desktop::{Desktop, DesktopEvent, Effect},
     job::JobSource,
     settings,
-    state::{NoticeArea, SelectionPurpose, Status, StatusKind, Tone, WizardStep, Work},
+    state::{
+        NoticeArea, Page, RefusedFolder, SelectionPurpose, SettingsSection, Status, StatusKind,
+        Tone, WizardStep, Work,
+    },
 };
 use crate::{cli::Task, tray::TrayAction};
 
@@ -955,6 +958,55 @@ fn wizard_custom_headers_require_explicit_authorization_for_a_new_endpoint() {
 }
 
 #[test]
+fn a_saved_header_without_a_value_is_no_obstacle_in_the_setup() {
+    let mut saved = connected_config();
+
+    saved.upload_header_value.clear();
+    let mut fixture = fixture(saved.clone());
+
+    fixture.desktop.restart_setup();
+    fixture
+        .desktop
+        .edit_wizard(|wizard| wizard.draft.behavior.completion_sound ^= true);
+    fixture.desktop.continue_setup();
+    assert_eq!(fixture.desktop.state.wizard.error, "");
+    fixture.desktop.finish_setup();
+    let finished = fixture.saved_config();
+
+    assert_eq!(finished.upload_header_name, "X-Api-Key");
+    assert_eq!(finished.upload_header_value, "");
+    assert_eq!(finished.upload_header_endpoint.as_deref(), Some(ENDPOINT));
+    assert_ne!(
+        finished.behavior.completion_sound,
+        saved.behavior.completion_sound
+    );
+
+    // Another name needs its value.
+    fixture.desktop.restart_setup();
+    fixture
+        .desktop
+        .edit_wizard_header(|draft| draft.upload_header_name = "X-Other-Key".to_owned());
+    fixture.desktop.continue_setup();
+    assert_ne!(fixture.desktop.state.wizard.error, "");
+
+    // So does the same name at another address, where the header is not the saved one.
+    fixture.desktop.restart_setup();
+    fixture
+        .desktop
+        .edit_wizard_endpoint(OTHER_ENDPOINT.to_owned());
+    fixture
+        .desktop
+        .edit_wizard_header(|draft| draft.upload_header_name = "X-Api-Key".to_owned());
+    fixture.desktop.continue_setup();
+    assert_ne!(fixture.desktop.state.wizard.error, "");
+    fixture
+        .desktop
+        .edit_wizard_header(|draft| draft.upload_header_value = "fake-new-key".to_owned());
+    fixture.desktop.continue_setup();
+    assert_eq!(fixture.desktop.state.wizard.error, "");
+}
+
+#[test]
 fn litterbox_wizard_changes_only_its_own_retention_when_selected() {
     let mut fixture = fixture(AppConfig {
         uploader_kind: UploaderKind::Litterbox,
@@ -1150,4 +1202,208 @@ fn a_folder_that_cannot_be_created_leads_back_to_its_answer() {
         fixture.saved_config().capture_directory,
         other.to_string_lossy()
     );
+}
+
+/// The last step was finished with a shortcut or its button, and the drive has not answered yet.
+fn finished_on_a_slow_drive(
+    config: &AppConfig,
+    folder: &str,
+    finish: impl Fn(&mut Desktop),
+) -> Fixture {
+    for _ in 0..100 {
+        let mut fixture = fixture(config.clone());
+        let saved = fixture.saved_config();
+        let folder = fixture.directory.path().join(folder).display().to_string();
+
+        std::fs::write(fixture.directory.path().join("a-file"), "synthetic").unwrap();
+        fixture.desktop.window_shown();
+
+        if config.behavior.onboarding_complete {
+            fixture.desktop.restart_setup();
+        }
+
+        fixture
+            .desktop
+            .edit_wizard(|wizard| wizard.draft.capture_directory = folder);
+        fixture.desktop.continue_setup();
+        fixture.effects();
+        fixture.desktop.patience = Duration::ZERO;
+        finish(&mut fixture.desktop);
+
+        // Now and then the drive is quick enough even for that.
+        if fixture.desktop.is_asking_a_drive() {
+            assert!(fixture.desktop.state.wizard.visible);
+            assert_eq!(fixture.saved_config(), saved);
+
+            return fixture;
+        }
+    }
+
+    panic!("the window has waited for the drive");
+}
+
+#[test]
+fn a_slow_drive_finishes_the_setup_only_with_the_answers_that_were_agreed_to() {
+    type Change = fn(&mut Desktop);
+
+    let changes: [(Change, bool); 5] = [
+        (|_| {}, true),
+        (
+            |desktop| {
+                desktop.edit_wizard(|wizard| wizard.draft.behavior.completion_sound = false);
+            },
+            false,
+        ),
+        (
+            |desktop| {
+                desktop.return_to_destination();
+                desktop.continue_setup();
+            },
+            false,
+        ),
+        (Desktop::return_to_destination, false),
+        (|desktop| desktop.state.work = Work::Saving, false),
+    ];
+
+    for (index, (change, is_finished)) in changes.into_iter().enumerate() {
+        let mut fixture =
+            finished_on_a_slow_drive(&AppConfig::default(), "other", Desktop::finish_setup);
+
+        change(&mut fixture.desktop);
+        let step = fixture.desktop.state.wizard.step;
+
+        // Nothing says that it waits after the wish was taken back.
+        assert_eq!(
+            fixture.desktop.state.notice.is_some(),
+            fixture.desktop.is_asking_a_drive(),
+            "{index}"
+        );
+
+        fixture.wait_for_drives();
+        let wizard = &fixture.desktop.state.wizard;
+
+        assert_eq!(wizard.visible, !is_finished, "{index}");
+        assert_eq!(
+            fixture.saved_config().behavior.onboarding_complete,
+            is_finished,
+            "{index}"
+        );
+
+        if !is_finished {
+            assert_eq!(wizard.step, step, "{index}");
+            assert_eq!(wizard.folder_error, "", "{index}");
+        }
+    }
+}
+
+#[test]
+fn a_slow_drive_does_not_finish_a_setup_that_was_canceled() {
+    let mut fixture = finished_on_a_slow_drive(&connected_config(), "other", Desktop::finish_setup);
+    let saved = fixture.saved_config();
+
+    fixture.desktop.skip_setup();
+    assert!(!fixture.desktop.state.wizard.visible);
+    fixture.wait_for_drives();
+    assert!(!fixture.desktop.state.wizard.visible);
+    assert_eq!(fixture.saved_config(), saved);
+    assert_eq!(fixture.desktop.config(), &saved);
+}
+
+#[test]
+fn a_shortcut_waits_for_a_slow_drive_and_captures_once() {
+    let shortcut = |desktop: &mut Desktop| desktop.run(TrayAction::Region);
+    let mut fixture = finished_on_a_slow_drive(&AppConfig::default(), "other", shortcut);
+
+    assert_eq!(fixture.desktop.state.work, Work::Idle);
+    assert!(matches!(fixture.effects()[..], [Effect::ShowWindow]));
+    fixture.desktop.run(TrayAction::Region);
+    fixture.effects();
+    fixture.wait_for_drives();
+    assert!(!fixture.desktop.state.wizard.visible);
+    assert_eq!(
+        fixture.desktop.state.work,
+        Work::Selecting(SelectionPurpose::Screenshot)
+    );
+    assert!(matches!(fixture.effects()[..], [Effect::SelectRegion(_)]));
+
+    // The folder has to be chosen first, and nobody waits for a capture after that.
+    let mut fixture = finished_on_a_slow_drive(&AppConfig::default(), "a-file/captures", shortcut);
+
+    fixture.effects();
+    fixture.wait_for_drives();
+    assert_eq!(fixture.desktop.state.wizard.step, WizardStep::Destination);
+    assert_ne!(fixture.desktop.state.wizard.folder_error, "");
+    assert_eq!(fixture.desktop.state.work, Work::Idle);
+    assert!(fixture.effects().is_empty());
+}
+
+#[test]
+fn a_first_setup_that_cannot_use_its_folder_ends_where_another_one_can_be_typed() {
+    for is_default in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("a-file");
+        let blocked = file.join("captures").display().to_string();
+        let other = directory.path().join("other");
+        let mut config = AppConfig {
+            uploader_kind: UploaderKind::Catbox,
+            capture_directory: directory.path().join("captures").display().to_string(),
+            ..AppConfig::default()
+        };
+
+        std::fs::write(&file, "synthetic").unwrap();
+
+        if is_default {
+            config.capture_directory.clone_from(&blocked);
+        }
+
+        let mut fixture = Fixture::in_directory(directory, config, false);
+        let desktop = &mut fixture.desktop;
+
+        desktop.edit_wizard(|wizard| {
+            wizard.provider = Some(UploaderKind::Litterbox);
+            wizard.draft.behavior.auto_upload_captures = true;
+            wizard.draft.capture_directory.clone_from(&blocked);
+        });
+        desktop.continue_setup();
+        desktop.finish_setup();
+        let reason = desktop.state.wizard.folder_error.clone();
+
+        assert_ne!(reason, "");
+        assert!(!reason.contains("os error"), "{reason}");
+        assert!(desktop.type_setup_folder());
+        assert!(!desktop.state.wizard.visible);
+        assert_eq!(desktop.state.page, Page::Settings);
+        let settings = &desktop.state.settings;
+
+        assert_eq!(settings.section, SettingsSection::Capture);
+        assert_eq!(settings.draft.capture_directory, blocked);
+        assert_eq!(settings.dirty, !is_default);
+        let refused = Some(RefusedFolder {
+            path: blocked,
+            reason,
+        });
+
+        assert_eq!(settings.refused_folder, refused);
+
+        // Whoever saves it there reads the same words once more.
+        if !is_default {
+            desktop.save_settings();
+            assert_eq!(desktop.state.settings.refused_folder, refused);
+        }
+
+        desktop.edit_settings(|draft| draft.capture_directory = other.display().to_string());
+        desktop.save_settings();
+        assert!(!desktop.state.settings.dirty);
+        assert!(other.is_dir());
+        assert_eq!(fixture.desktop.state.work, Work::Idle);
+        assert!(fixture.effects().is_empty());
+        let saved = fixture.saved_config();
+
+        // Nobody has agreed to uploads, and the host stays the one that was there.
+        assert!(saved.behavior.onboarding_complete);
+        assert!(!saved.behavior.auto_upload_captures);
+        assert!(saved.behavior.save_captures);
+        assert_eq!(saved.uploader_kind, UploaderKind::Catbox);
+        assert_eq!(saved.capture_directory, other.to_string_lossy());
+    }
 }

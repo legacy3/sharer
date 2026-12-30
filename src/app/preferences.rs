@@ -43,12 +43,23 @@ impl Desktop {
 
             move |desktop: &mut Self| {
                 // A draft that has changed meanwhile has another button to save it.
-                if draft == desktop.state.settings.draft && !desktop.state.work.is_busy() {
-                    desktop.save_checked_settings(refused);
+                if draft != desktop.state.settings.draft {
+                    return;
+                }
 
-                    if !desktop.state.settings.dirty {
-                        then(desktop);
+                // Something else was begun before the drive has answered.
+                if let Some(wait) = desktop.state.work.refusal() {
+                    if desktop.state.settings.dirty {
+                        desktop.show_settings_error(&anyhow::anyhow!("{wait}, then save again"));
                     }
+
+                    return;
+                }
+
+                desktop.save_checked_settings(refused);
+
+                if !desktop.state.settings.dirty {
+                    then(desktop);
                 }
             }
         });

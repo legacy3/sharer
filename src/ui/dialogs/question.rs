@@ -14,15 +14,16 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         dialog::{DialogFooter, DialogId},
         h_flex,
-        scroll::ScrollableElement as _,
+        scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode},
         tooltip::Tooltip,
         v_flex,
     },
-    div,
+    div, point,
     prelude::FluentBuilder as _,
-    px, size,
+    px, relative, rems, size,
 };
-use sharer::presentation::format_size;
+use sharer::{presentation::format_size, upload::UploadPayload};
+use unicode_bidi::{Direction, get_base_direction};
 
 use super::{GAP, frame, scrolled_by_keys};
 use crate::{
@@ -53,6 +54,11 @@ use crate::{
 const BESIDE_THE_TARGET: Pixels = px(250.);
 /// The target never gets higher than this, however long it is.
 const HIGHEST_TARGET: Pixels = px(320.);
+/// Room on both sides of a text, and of the bar that moves it.
+const BESIDE_THE_TEXT: Pixels = px(12.);
+
+/// Nobody may take the beginning of a text for all that goes out.
+const PARTLY_SHOWN: &str = "Only part of the text is shown here, but all of it is uploaded.";
 
 /// The words of a [`Confirmation`], without the action it carries.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,6 +82,7 @@ enum Subject {
     Text {
         excerpt: SharedString,
         /// Where it goes and how large it is, for example "To Litterbox, 1.2 KB".
+        /// Also whether there is more of it than the excerpt.
         facts: SharedString,
     },
     /// A running recording. Its file is kept, so nothing is lost.
@@ -90,6 +97,26 @@ impl Subject {
         let size = captures.map(|file| file.size_bytes).sum();
 
         Self::File(Capture::new(0, target, "Not saved".into(), size))
+    }
+
+    /// A text for this host, as far as there is room for it.
+    fn text(text: &UploadPayload, host: &str) -> Option<Self> {
+        let excerpt = Excerpt::of(text)?;
+        let size = format_size(text.len());
+        let lines = match excerpt.lines() {
+            0 | 1 => "1 line".to_owned(),
+            lines => format!("{lines} lines"),
+        };
+        let facts = format!("To {host}, {size}, {lines}");
+
+        Some(Self::Text {
+            excerpt: excerpt.text(),
+            facts: if excerpt.is_whole() {
+                facts.into()
+            } else {
+                words::sentences([&facts, PARTLY_SHOWN])
+            },
+        })
     }
 
     /// The file it is about, if it is one.
@@ -218,18 +245,7 @@ impl Question {
             }
 
             ConfirmedAction::UploadText { text, options } => {
-                let host = words::host_of(&options.uploader);
-                let excerpt = Excerpt::of(text)?;
-                let size = format_size(text.len());
-                let lines = match excerpt.lines() {
-                    0 | 1 => "1 line".to_owned(),
-                    lines => format!("{lines} lines"),
-                };
-
-                Subject::Text {
-                    excerpt: excerpt.text(),
-                    facts: format!("To {host}, {size}, {lines}").into(),
-                }
+                Subject::text(text, &words::host_of(&options.uploader))?
             }
 
             // The page belongs to the upload, so its link says which one it is.
@@ -312,6 +328,12 @@ impl Question {
         let desktop = desktop.clone();
         let cancel = cancel.clone();
         let scroll = ScrollHandle::new();
+        let across = ScrollHandle::new();
+
+        // The first frame brings this to the right edge, where every line begins that is
+        // longer than the view.
+        across.set_offset(point(Pixels::MIN, px(0.)));
+
         // The dialog fades out after the file and its picture are gone.
         let picture = RefCell::new(None);
 
@@ -327,7 +349,7 @@ impl Question {
                 );
             }
 
-            let target = question.target(picture.borrow().as_ref(), &scroll, window, cx);
+            let target = question.target(picture.borrow().as_ref(), &scroll, &across, window, cx);
             // Some screen readers read the texts of a dialog, and some its description.
             let explanation = div()
                 .id("confirmation-explanation")
@@ -339,7 +361,10 @@ impl Question {
             frame(dialog, question.title, cx)
                 .description(question.description.clone())
                 .child(target.child(explanation))
-                .footer(question.footer(&cancel, &scroll, cx))
+                .footer(moved_by_keys(
+                    question.footer(&cancel, &scroll, cx),
+                    &across,
+                ))
                 .on_cancel(|_, _, cx| answer(false, cx))
                 // Enter outside of the buttons.
                 .on_ok(|_, _, cx| answer(false, cx))
@@ -351,6 +376,7 @@ impl Question {
         &self,
         picture: Option<&Picture>,
         scroll: &ScrollHandle,
+        across: &ScrollHandle,
         window: &Window,
         cx: &App,
     ) -> Div {
@@ -370,7 +396,7 @@ impl Question {
             Subject::Text { excerpt, facts } => v_flex()
                 .items_stretch()
                 .gap(px(6.))
-                .px(px(12.))
+                .px(BESIDE_THE_TEXT)
                 .py(px(10.))
                 .child(
                     div()
@@ -381,14 +407,7 @@ impl Question {
                         .text_color(t.ink_2)
                         .child(facts.clone()),
                 )
-                .child(
-                    div()
-                        .id("confirmation-text")
-                        .test_support()
-                        .spoken(excerpt.clone())
-                        .t_body()
-                        .child(excerpt.clone()),
-                ),
+                .child(text_as_it_reads(excerpt, across)),
 
             Subject::Changes(changes) => div().px(px(12.)).py(px(3.)).child(changes::list(
                 "confirmation-changes",
@@ -425,6 +444,7 @@ impl Question {
                 scroll: scroll.clone(),
             })
             .vertical_scrollbar(scroll)
+            .child(bar_of_the_text(across))
     }
 
     /// The name decides, so it is complete. The path to it is in the tooltip.
@@ -498,6 +518,95 @@ impl Question {
 
         scrolled_by_keys(buttons, scroll)
     }
+}
+
+/// The excerpt, broken into lines as far as that works.
+///
+/// gpui loses most of a line from right to left when it breaks it.
+/// Such a line stays whole, and the text can be moved sideways. All others are broken as usual.
+/// If one of those goes on from right to left, its rows stand in reverse order, but all are there.
+fn text_as_it_reads(excerpt: &SharedString, across: &ScrollHandle) -> Named {
+    let text = div()
+        .id("confirmation-text")
+        .test_support()
+        .spoken(excerpt.clone())
+        .t_body();
+    let is_from_right = |line: &str| get_base_direction(line) == Direction::Rtl;
+    let whole = |line: &str| div().whitespace_nowrap().child(line.to_owned());
+
+    if !excerpt.lines().any(is_from_right) {
+        return text.child(excerpt.clone());
+    }
+
+    // Nobody sees this. It is as wide as the longest line that stays whole, and its margin takes
+    // the width of the view away again. What follows is as wide as the view, so the lines that
+    // are broken fit into it, and those that stay whole have room to reach out to the left.
+    let before = v_flex()
+        .flex_none()
+        .min_w_full()
+        .mr(relative(-1.))
+        .h_0()
+        .overflow_hidden()
+        .children(
+            excerpt
+                .lines()
+                .filter(|line| is_from_right(line))
+                .map(whole),
+        );
+    let lines = excerpt.lines().enumerate().map(|(place, line)| {
+        let line = if is_from_right(line) {
+            whole(line)
+        } else {
+            div().w_full().child(line.to_owned())
+        };
+
+        line.id(("confirmation-line", place))
+            .test_support()
+            .min_h(rems(1.25))
+    });
+
+    text.flex()
+        .items_start()
+        .overflow_x_scroll()
+        .restrict_scroll_to_axis()
+        .track_scroll(across)
+        .child(before)
+        .child(v_flex().flex_none().w_full().items_end().children(lines))
+}
+
+/// How much of the text is out of view, and where.
+///
+/// The usual bar leaves after a moment, and then nothing would say that the text goes on.
+fn bar_of_the_text(across: &ScrollHandle) -> Div {
+    let bar = Scrollbar::horizontal(across)
+        .viewport_from_layout()
+        .mode(ScrollbarMode::Always);
+
+    div()
+        .absolute()
+        .inset_0()
+        .left(BESIDE_THE_TEXT)
+        .right(BESIDE_THE_TEXT)
+        .child(bar)
+}
+
+/// Let the arrow keys move a text sideways that does not fit.
+fn moved_by_keys(footer: Div, across: &ScrollHandle) -> Div {
+    const STEP: Pixels = px(40.);
+
+    let across = across.clone();
+
+    footer.on_key_down(move |event, window, _| {
+        let step = match event.keystroke.key.as_str() {
+            "left" => STEP,
+            "right" => -STEP,
+            _ => return,
+        };
+        let left = (across.offset().x + step).clamp(-across.max_offset().x, px(0.));
+
+        across.set_offset(point(left, px(0.)));
+        window.refresh();
+    })
 }
 
 /// The picture of the file, or the icon of its type.

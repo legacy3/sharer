@@ -856,10 +856,14 @@ impl Desktop {
         let opens_folder =
             action == TrayAction::OpenCaptureFolder && self.config.behavior.onboarding_complete;
 
-        if self.state.wizard.visible && !opens_folder && !self.setup_gives_way_to(action) {
-            self.request(Effect::ShowWindow);
+        if self.state.wizard.visible && !opens_folder {
+            let has_begun = self.setup_gives_way_to(action);
 
-            return false;
+            if !has_begun {
+                self.request(Effect::ShowWindow);
+            }
+
+            return has_begun;
         }
 
         self.close_finished_encoder_setup();

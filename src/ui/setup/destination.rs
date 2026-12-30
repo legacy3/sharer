@@ -41,6 +41,7 @@ use crate::{
             scroll::CLEAR,
             spoken::{Spoken as _, text},
         },
+        window::show_setting,
         words::by_system,
     },
 };
@@ -324,6 +325,10 @@ impl SetupView {
                 .child(words)
         });
 
+        // A setup that was opened again can be canceled, and the settings are there as before.
+        let can_only_choose = folder.error.is_some() && !self.draft.can_cancel();
+        let settings = can_only_choose.then(|| in_settings(cx));
+
         v_flex()
             .relative()
             .items_stretch()
@@ -331,6 +336,7 @@ impl SetupView {
             .px(LINE + INSET)
             .child(row)
             .children(error)
+            .children(settings)
             .child(self.follow_opening(Opening::Folder))
     }
 
@@ -684,6 +690,26 @@ impl SetupView {
             .chain([header.into_any_element()])
             .collect()
     }
+}
+
+/// The way on without a folder dialog, which not every desktop has.
+fn in_settings(cx: &App) -> Div {
+    const LABEL: &str = "Type a folder in Settings";
+    const PRICE: &str = "This ends the setup, and nothing is uploaded unless you ask.";
+
+    let button = quiet_line("setup-type-folder", Lucide::Settings, LABEL)
+        .accessibility_label(format!("{LABEL}. {PRICE}"))
+        .on_click(|_, window, cx| {
+            if shell::act(cx, Desktop::type_setup_folder) {
+                show_setting(Setting::Folder, window, cx);
+            }
+        });
+
+    v_flex()
+        .items_stretch()
+        .pl(MARK + GAP)
+        .child(in_line(button))
+        .child(div().t_small().text_color(cx.tk().ink_2).child(PRICE))
 }
 
 /// How much of a part to show, or nothing while it is closed.

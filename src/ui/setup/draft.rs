@@ -244,12 +244,7 @@ fn upload_on_request(config: &AppConfig) -> SharedString {
 
 fn folder(directory: &str, error: &str) -> Folder {
     let path = storage::capture_directory_or_default(directory).ok();
-    let error = (!error.is_empty()).then(|| {
-        // The number of the error helps nobody here.
-        let error = error.split(" (os error").next().unwrap_or(error);
-
-        words::reason(error)
-    });
+    let error = (!error.is_empty()).then(|| words::reason(error));
 
     Folder {
         name: path
@@ -404,7 +399,7 @@ mod tests {
 
     #[test]
     fn a_folder_that_cannot_be_used_says_why() {
-        let folder = folder("captures", "Permission denied (os error 13)");
+        let folder = folder("captures", "permission denied");
 
         assert_eq!(folder.error.as_deref(), Some("Permission denied."));
     }

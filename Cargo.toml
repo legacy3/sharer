@@ -49,6 +49,7 @@ desktop = [
     "dep:half",
     "dep:hex",
     "dep:ultrahdr",
+    "dep:unicode-bidi",
     "dep:uuid",
     "dep:wayland-client",
     "dep:wayland-protocols",
@@ -95,6 +96,7 @@ tokio = { version = "1", features = ["rt", "time"] }
 tempfile = "3.27"
 thiserror = "2"
 tray-icon = { version = "0.27.0", default-features = false, features = ["libappindicator"], optional = true }
+unicode-bidi = { version = "0.3.18", optional = true }
 url = "2"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 

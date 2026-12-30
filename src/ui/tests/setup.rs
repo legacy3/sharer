@@ -1154,7 +1154,7 @@ fn a_folder_that_cannot_be_used_is_said_at_the_folder(cx: &mut TestAppContext) {
     app.change(|desktop| {
         // As the core answers when the folder cannot be created at the end.
         desktop.state.wizard.step = WizardStep::Destination;
-        desktop.state.wizard.folder_error = "permission denied (os error 13)".to_owned();
+        desktop.state.wizard.folder_error = "permission denied".to_owned();
     });
 
     assert_eq!(
@@ -1171,6 +1171,50 @@ fn a_folder_that_cannot_be_used_is_said_at_the_folder(cx: &mut TestAppContext) {
     app.effects();
     app.click("setup-folder-change");
     assert_eq!(app.effects().len(), 1, "it asks for another folder");
+}
+
+/// Not every desktop has a folder dialog, and without one nothing else could be chosen.
+#[gpui_kit::test]
+fn a_folder_that_cannot_be_used_can_be_typed_in_the_settings(cx: &mut TestAppContext) {
+    let mut app = first_run(cx);
+    let refuse = |app: &mut TestApp<'_>| {
+        app.change(|desktop| {
+            desktop.state.wizard.step = WizardStep::Destination;
+            desktop.state.wizard.folder_error = "permission denied".to_owned();
+        });
+    };
+
+    app.resize((640., 460.));
+    choose(&mut app, "setup-upload");
+    app.click("setup-continue");
+    assert!(!app.shows("setup-type-folder"));
+    refuse(&mut app);
+
+    let page = app.find("setup-destination-page").bounds();
+    let button = app.find("setup-type-folder").bounds();
+
+    assert!(page.top() <= button.top() && button.bottom() <= page.bottom());
+    app.press("tab");
+    assert!(app.is_focused("setup-type-folder"));
+    app.effects();
+    app.press("enter");
+
+    assert!(!app.shows("setup"));
+    assert_eq!(app.state(|state| state.page), Page::Settings);
+    assert!(app.is_focused("folder"));
+    assert!(app.says("Permission denied"));
+    assert!(app.effects().is_empty(), "nothing is captured");
+    assert!(app.config(|config| {
+        config.behavior.onboarding_complete && !config.behavior.auto_upload_captures
+    }));
+
+    // Whoever opens the setup again can cancel it, and is in the settings then.
+    app.change(Desktop::restart_setup);
+    refuse(&mut app);
+    assert!(app.shows("setup-folder-error"));
+    assert!(!app.shows("setup-type-folder"));
+    app.click("setup-cancel");
+    assert!(!app.shows("setup"));
 }
 
 #[gpui_kit::test]

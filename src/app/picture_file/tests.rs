@@ -347,6 +347,44 @@ fn huge_pictures_are_refused_by_their_head_which_still_tells_their_size() {
 }
 
 #[test]
+fn only_the_head_of_a_large_jpeg_is_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("large.jpg");
+    let mut plain = Vec::new();
+
+    image::codecs::jpeg::JpegEncoder::new(&mut plain)
+        .encode_image(&RgbImage::new(4, 3))
+        .unwrap();
+    // More comments in front of the size than anybody looks through.
+    let comment = [&[0xff, 0xfe, 0xff, 0xff], " ".repeat(0xfffd).as_bytes()].concat();
+    let distant = [&plain[..2], &comment.repeat(17), &plain[2..]].concat::<u8>();
+
+    for (bytes, extent) in [(plain, Some((4, 3))), (distant, None)] {
+        std::fs::write(&path, bytes).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_SOURCE_BYTES + 1)
+            .unwrap();
+        let allocations = allocation_counter::measure(|| {
+            let head = measure(&path).ok().flatten();
+
+            assert_eq!(head.map(|head| head.extent), extent);
+            assert!(matches!(
+                load(&path, SMALL),
+                Ok(Contents::TooLarge { natural, .. }) if natural == extent
+            ));
+        });
+
+        assert!(
+            allocations.bytes_max < 4 * JPEG_HEAD_BYTES,
+            "{allocations:?}"
+        );
+    }
+}
+
+#[test]
 fn a_capture_of_an_8k_display_has_a_picture() {
     const EIGHT_K: (u32, u32) = (7680, 4320);
 

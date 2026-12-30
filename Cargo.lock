@@ -8229,6 +8229,7 @@ dependencies = [
  "tokio",
  "tray-icon",
  "ultrahdr",
+ "unicode-bidi",
  "url",
  "uuid",
  "wayland-client",

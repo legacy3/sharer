@@ -3,7 +3,9 @@
 use std::{path::Path, time::Duration};
 
 use gpui_kit::{
-    InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Role, TestAppContext,
+    Bounds, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Role,
+    TestAppContext,
+    base::Theme,
     point, px,
     test::{ElementSnapshot, TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
@@ -18,7 +20,7 @@ use crate::{
         capture::upload_options,
         desktop::Desktop,
         history::HistoryRow,
-        job::JobSource,
+        job::{FailureStage, JobSource},
         picture_file::Picture,
         state::{
             Confirmation, ConfirmedAction, EncoderPhase, EncoderSetup, HistorySelection,
@@ -735,19 +737,17 @@ fn a_second_click_does_not_stop_the_download_it_started(cx: &mut TestAppContext)
     ));
 }
 
-#[gpui_kit::test]
-fn a_copied_text_can_be_read_before_it_goes_out(cx: &mut TestAppContext) {
-    let mut app = TestApp::open(cx);
+/// The question before a text from the clipboard goes to a host.
+fn ask_about_text(app: &mut TestApp<'_>, text: &str) {
     let text = UploadPayload::from_bytes(
-        b"Meeting notes\n1. Costs".to_vec(),
+        text.as_bytes().to_vec(),
         "clipboard.txt".to_owned(),
         "text/plain; charset=utf-8".to_owned(),
     );
-
     let options = app.config(upload_options).unwrap();
 
     ask(
-        &mut app,
+        app,
         Confirmation {
             title: "Upload this text?",
             description: "Anyone with the link can read it.".into(),
@@ -759,18 +759,225 @@ fn a_copied_text_can_be_read_before_it_goes_out(cx: &mut TestAppContext) {
             },
         },
     );
-    assert!(app.says("Meeting notes\n1. Costs"));
+}
+
+/// The text that goes to the host. The question is answered with yes for it.
+fn agreed_text(app: &mut TestApp<'_>) -> String {
+    app.click("confirmation-accept");
+    assert!(!is_open(app));
+
+    match app.test.jobs.try_recv().unwrap().source {
+        JobSource::AsItIs { payload, .. } => payload.text().unwrap().to_owned(),
+        _ => panic!("a text goes out as it is"),
+    }
+}
+
+#[gpui_kit::test]
+fn a_copied_text_can_be_read_before_it_goes_out(cx: &mut TestAppContext) {
+    const TEXT: &str = "Meeting notes\n1. Costs";
+
+    let mut app = TestApp::open(cx);
+
+    ask_about_text(&mut app, TEXT);
+    assert!(app.says(TEXT));
     assert!(app.says("To Litterbox, 22 B, 2 lines"));
     assert!(app.is_focused("confirmation-cancel"));
-
-    app.click("confirmation-accept");
-    assert!(!is_open(&mut app));
-    assert!(matches!(
-        app.test.jobs.try_recv().unwrap().source,
-        JobSource::AsItIs { .. }
-    ));
+    assert_eq!(agreed_text(&mut app), TEXT);
     // It stays in sight while it travels.
     assert!(app.state(|state| state.job_file.as_ref().unwrap().excerpt.is_some()));
+}
+
+/// Whoever sees the beginning has to know that more than this goes out.
+#[gpui_kit::test]
+fn a_text_that_is_shown_in_part_goes_out_as_a_whole(cx: &mut TestAppContext) {
+    let text = "\u{4f60}\u{597d}\u{202e}\t\r\n".repeat(5_000);
+    let facts = format!(
+        "To Litterbox, {}, 5000 lines. Only part of the text is shown here, but all of it is \
+         uploaded.",
+        format_size(text.len() as u64)
+    );
+    let mut app = TestApp::open(cx);
+
+    ask_about_text(&mut app, &text);
+    assert_eq!(app.value("confirmation-facts"), facts);
+    assert!(app.find("confirmation-facts").visible());
+    assert!(app.value("confirmation-text").chars().count() < 2_100);
+    assert!(app.is_focused("confirmation-cancel"));
+    app.press("enter");
+    assert!(!is_open(&mut app));
+    assert!(app.test.jobs.try_recv().is_err(), "nobody has agreed");
+
+    ask_about_text(&mut app, &text);
+    assert_eq!(agreed_text(&mut app), text);
+}
+
+const ARABIC: &str = "\u{0627}\u{062c}\u{062a}\u{0645}\u{0627}\u{0639} ";
+const HEBREW: &str = "\u{05e4}\u{05d2}\u{05d9}\u{05e9}\u{05d4} ";
+const LATIN: &str = "Meeting ";
+
+/// A line that is longer than the view of the question.
+fn long_line(words: [&str; 3]) -> String {
+    words.concat().repeat(6).trim_end().to_owned()
+}
+
+/// Where such a paragraph would be broken, most of it would not be painted.
+#[gpui_kit::test]
+fn a_text_from_right_to_left_can_be_read_from_end_to_end(cx: &mut TestAppContext) {
+    let latin = (long_line([LATIN; 3]), false);
+    let arabic = (long_line([ARABIC; 3]), true);
+    let hebrew = (long_line([HEBREW; 3]), true);
+    let from_right = (long_line([HEBREW, LATIN, "12 "]), true);
+    let mut app = TestApp::open(cx);
+
+    for lines in [
+        vec![arabic, (String::new(), false), latin.clone()],
+        vec![hebrew],
+        vec![from_right.clone()],
+        vec![latin, from_right, ("x".to_owned(), false)],
+    ] {
+        let text = lines.iter().map(|(line, _)| line.as_str());
+        let text = text.collect::<Vec<_>>().join("\n");
+
+        for (size, scale) in [
+            ((640., 460.), 1.),
+            ((800., 575.), 1.25),
+            ((960., 690.), 1.5),
+        ] {
+            app.prefer(Legibility {
+                text: scale,
+                ..Legibility::default()
+            });
+            app.resize(size);
+            ask_about_text(&mut app, &text);
+            app.settle();
+            assert_eq!(app.value("confirmation-text"), text);
+
+            let window = app.find("confirmation-text").bounds();
+            let is_at = |line: Bounds<Pixels>, at_the_right| {
+                let gap = if at_the_right {
+                    line.right() - window.right()
+                } else {
+                    line.left() - window.left()
+                };
+
+                gap.abs() < px(1.)
+            };
+
+            // Every line is in view where it is read first, and all others as a whole.
+            for (place, (line, is_from_right)) in lines.iter().enumerate() {
+                let area = app.find(("confirmation-line", place)).bounds();
+                let is_broken = area.size.height > px(30. * scale);
+
+                assert!(is_at(area, true), "{area:?} in {window:?}");
+                assert_eq!(is_broken, line.len() > 1 && !is_from_right, "{area:?}");
+                assert_eq!(is_at(area, false), !is_from_right, "{area:?}");
+                assert_eq!(area.size.width > window.size.width, *is_from_right);
+            }
+
+            // The keys lead from one end to the other.
+            let long = lines.iter().position(|(_, is_from_right)| *is_from_right);
+            let long = ("confirmation-line", long.unwrap());
+
+            for (key, at_the_right) in [("left", false), ("right", true)] {
+                for _ in 0..40 {
+                    app.with(|window, cx| window.press(key, cx));
+                }
+
+                app.settle();
+                assert!(is_at(app.find(long).bounds(), at_the_right), "{key}");
+            }
+
+            assert!(app.is_focused("confirmation-cancel"));
+            app.press("escape");
+            assert!(app.test.jobs.try_recv().is_err());
+        }
+
+        ask_about_text(&mut app, &text);
+        assert_eq!(agreed_text(&mut app), text);
+        app.fail(FailureStage::Upload, "nothing is sent");
+    }
+}
+
+/// The bar that moves a text sideways, if one is painted.
+fn bar_of_the_text(app: &mut TestApp<'_>) -> Option<Bounds<Pixels>> {
+    let target = app.find("confirmation-target").bounds();
+
+    app.with(|window, _| {
+        let scale = window.scale_factor();
+
+        window
+            .painted_quads()
+            .iter()
+            .map(|quad| quad.bounds.map(|length| px(length.as_f32() / scale)))
+            .find(|quad| target.contains(&quad.center()) && quad.size.height < px(10.))
+    })
+}
+
+/// Without a bar nobody would know that there is more of the text than what is in view.
+#[gpui_kit::test]
+fn a_text_that_goes_on_out_of_view_always_says_so(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+
+    // Every other bar is gone at once, and not only after a moment.
+    app.cx.update(|cx| {
+        let bars = &mut Theme::global_mut(cx).scrollbar;
+        let motion = bars.motion().with_idle(Duration::ZERO);
+
+        *bars = bars.clone().with_motion(motion);
+    });
+
+    for text in [ARABIC.to_owned(), long_line([LATIN; 3])] {
+        ask_about_text(&mut app, &text);
+        assert_eq!(bar_of_the_text(&mut app), None, "{text}");
+        app.press("escape");
+    }
+
+    ask_about_text(&mut app, &long_line([ARABIC; 3]));
+    app.settle();
+    let window = app.find("confirmation-text").bounds();
+    let line = ("confirmation-line", 0_usize);
+    let start = app.find(line).bounds();
+
+    // It leads to both ends.
+    for way in [-1., 1.] {
+        let from = bar_of_the_text(&mut app).unwrap().center();
+        let to = from + point(window.size.width * way, px(0.));
+
+        app.with(|window, cx| window.pointer_move(from, None, cx));
+        app.with(|window, cx| window.pointer_down(from, MouseButton::Left, cx));
+        app.with(|window, cx| window.pointer_move(to, Some(MouseButton::Left), cx));
+        app.with(|window, cx| window.pointer_up(to, MouseButton::Left, cx));
+        app.settle();
+
+        if way < 0. {
+            let line = app.find(line).bounds();
+
+            assert!((line.left() - window.left()).abs() < px(1.), "{line:?}");
+        }
+    }
+
+    assert_eq!(app.find(line).bounds(), start);
+}
+
+/// Everybody else reads long lines without moving anything.
+#[gpui_kit::test]
+fn a_text_from_left_to_right_is_broken_into_lines(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+
+    for text in [
+        "Meeting notes ".repeat(40),
+        "Meeting \u{05e4}\u{05d2}\u{05d9}\u{05e9}\u{05d4} ".repeat(20),
+    ] {
+        ask_about_text(&mut app, &text);
+        assert!(!app.shows(("confirmation-line", 0_usize)));
+
+        let area = app.find("confirmation-text").bounds();
+
+        assert!(area.size.height > px(60.), "{area:?}");
+        app.press("right");
+        assert_eq!(app.find("confirmation-text").bounds(), area);
+        app.press("escape");
+    }
 }
 
 /// Their labels are the choice between losing and keeping something.

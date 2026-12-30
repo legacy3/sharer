@@ -49,6 +49,8 @@ const DECODER_ALLOCATION_BUDGET: u64 = 2 * MAX_DECODED_BYTES;
 const SHARED_DECODED_BYTES: u64 = 64 * 1024 * 1024;
 /// Enough to recognize every format that is decoded.
 const SIGNATURE_BYTES: u64 = 16;
+/// The pixels of a JPEG begin within this, unless it is very unusual.
+const JPEG_HEAD_BYTES: u64 = 1024 * 1024;
 
 /// A level that is not longer than this has no smaller one.
 const SMALLEST_LEVEL: u32 = 64;
@@ -405,11 +407,11 @@ fn load_with(path: &Path, decode: impl FnOnce(&[u8]) -> Result<Contents>) -> Res
     };
 
     if file_bytes > MAX_SOURCE_BYTES {
-        let natural = contained(|| dimensions(BufReader::new(file), format));
+        let head = contained(|| head(file, format));
 
         return Ok(Contents::TooLarge {
             file_bytes,
-            natural: natural.and_then(Result::ok),
+            natural: head.and_then(Result::ok).map(|head| head.extent),
         });
     }
 
@@ -450,30 +452,38 @@ pub(super) fn measure(path: &Path) -> Result<Option<Head>> {
             format: VIDEO,
         }));
     };
-    let mut source = BufReader::new(file);
 
     // The thread that asks also reads the archive, and has more to do after a broken file.
-    contained(|| {
-        let name = format_name(format, &mut source);
-
-        source.rewind()?;
-
-        Ok(Some(Head {
-            extent: dimensions(source, format)?,
-            format: name,
-        }))
-    })
-    .context(DECODER_FAULT)?
+    contained(|| head(file, format).map(Some)).context(DECODER_FAULT)?
 }
 
-fn dimensions(source: impl BufRead + Seek, format: ImageFormat) -> Result<(u32, u32)> {
+fn head(file: impl Read + Seek, format: ImageFormat) -> Result<Head> {
+    if format != ImageFormat::Jpeg {
+        return head_in(BufReader::new(file), format);
+    }
+
+    let mut bytes = Vec::new();
+
+    // The decoder of a JPEG reads whatever it gets to the end, even if only its size is asked.
+    file.take(JPEG_HEAD_BYTES).read_to_end(&mut bytes)?;
+
+    head_in(Cursor::new(bytes), format)
+}
+
+fn head_in(mut source: impl BufRead + Seek, format: ImageFormat) -> Result<Head> {
+    let name = format_name(format, &mut source);
+
+    source.rewind()?;
     let mut reader = ImageReader::with_format(source, format);
 
     reader.limits(limits());
     let mut decoder = reader.into_decoder()?;
     let orientation = decoder.orientation()?;
 
-    Ok(upright(decoder.dimensions(), orientation))
+    Ok(Head {
+        extent: upright(decoder.dimensions(), orientation),
+        format: name,
+    })
 }
 
 /// Open a regular file and tell its size.

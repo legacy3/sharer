@@ -1,6 +1,9 @@
 //! The hosts, what they have to be told, and what the page says about an upload.
 
-use gpui_kit::{ClipboardItem, Role, TestAppContext, test::TestWindowExt as _};
+use gpui_kit::{
+    ClipboardItem, Role, TestAppContext,
+    test::{TestQueryExt as _, TestWindowExt as _},
+};
 use sharer::{
     clipboard::stand_in,
     config::{CaptureNameMode, SettingsMode},
@@ -11,8 +14,11 @@ use super::{
     A_WHILE, SAVE, bar, click, click_label, configured, draft, explanation, is_dirty, on, one,
 };
 use crate::{
-    app::{desktop::Desktop, state::SettingsSection},
-    ui::tests::harness::{PASTE, SELECT_ALL, TestApp, UNDO, words},
+    app::{
+        desktop::Desktop,
+        state::{SettingsSection, Work},
+    },
+    ui::tests::harness::{PASTE, SELECT_ALL, TestApp, UNDO, uploading, words},
 };
 
 #[gpui_kit::test]
@@ -202,6 +208,130 @@ fn an_address_that_was_revealed_stays_readable_while_it_is_typed(cx: &mut TestAp
     assert!(address(&mut app).ends_with("fake-keys"));
     assert!(app.tells_screen_reader("Hide Server address"));
     assert!(!says_key(&mut app), "it is never read out");
+}
+
+/// Until an input method is done, the field has a text that the draft does not know yet.
+#[gpui_kit::test]
+fn an_unfinished_word_survives_everything_that_has_nothing_to_do_with_it(cx: &mut TestAppContext) {
+    let mut app = configured(cx, SettingsSection::Upload, |config| {
+        config.uploader_kind = UploaderKind::Pixeldrain;
+        config.uploader_credentials.pixeldrain = "saved".to_owned();
+        config.uploader_credentials.sul = "other".to_owned();
+    });
+    let key =
+        |app: &mut TestApp<'_>| draft(app, |draft| draft.uploader_credentials.pixeldrain.clone());
+    let unrelated = |desktop: &mut Desktop| desktop.state.work = uploading();
+    let done = |desktop: &mut Desktop| desktop.state.work = Work::Idle;
+
+    app.simulate_screen_reader();
+    click(&mut app, "pixeldrain-key");
+    app.press("end");
+    app.compose("ni");
+    app.change(unrelated);
+    app.change(done);
+    assert!(app.is_composing());
+    assert_eq!(key(&mut app), "saved");
+    app.compose("nihao");
+    app.commit("\u{4f60}\u{597d}");
+    assert!(!app.is_composing());
+    assert_eq!(key(&mut app), "saved\u{4f60}\u{597d}");
+    assert!(
+        app.tells_screen_reader("Show Pixeldrain API key"),
+        "it is still hidden"
+    );
+
+    // The saved key comes back, whatever was about to be written.
+    app.compose("ni");
+    app.change(Desktop::discard_settings);
+    assert!(!app.is_composing());
+    app.press("end");
+    app.write("+");
+    assert_eq!(key(&mut app), "saved+");
+
+    // Another host gets nothing of it.
+    app.compose("ni");
+    app.change(|desktop| {
+        desktop.edit_settings(|draft| draft.uploader_kind = UploaderKind::Sul);
+    });
+    assert_eq!(key(&mut app), "saved+");
+    click(&mut app, "sul-key");
+    app.press("end");
+    app.write("+");
+    assert_eq!(
+        draft(&mut app, |draft| draft.uploader_credentials.sul.clone()),
+        "other+"
+    );
+}
+
+/// The button to show a key would disappear while the address is still being written.
+#[gpui_kit::test]
+fn an_address_that_loses_its_key_stays_hidden_while_a_word_is_composed(cx: &mut TestAppContext) {
+    let mut app = configured(cx, SettingsSection::Upload, |config| {
+        config.uploader_kind = UploaderKind::Custom;
+        "https://files.example/upload?key=fake-key".clone_into(&mut config.uploader_url);
+    });
+
+    app.simulate_screen_reader();
+    click(&mut app, "server-address");
+    app.retype("https://files.example/");
+    app.compose("ni");
+    app.change(|desktop| desktop.state.work = uploading());
+    assert!(app.is_composing());
+    assert!(app.tells_screen_reader("Show Server address"));
+    app.commit("up");
+    assert_eq!(address(&mut app), "https://files.example/up");
+}
+
+/// Nobody thinks of twelve hours as 43200 seconds.
+#[gpui_kit::test]
+fn a_time_that_was_not_typed_is_shown_in_its_largest_unit(cx: &mut TestAppContext) {
+    const NUMBER: &str = "Delete after, up to one week";
+    const TIME: &str = "Ask the server to delete after";
+
+    let shown = |app: &mut TestApp<'_>| {
+        let number = app.with(|window, _| window.find_by_label(NUMBER).numeric_value());
+
+        (number, app.value("unit-lifetime"))
+    };
+    let seconds = |app: &mut TestApp<'_>| draft(app, |draft| draft.lifetime_seconds);
+    let choose = |app: &mut TestApp<'_>, name: &str| {
+        click_label(app, &format!("{TIME}: {name}"));
+        app.wait(A_WHILE);
+    };
+
+    // The page was built with a time that has no unit.
+    for (before, hours, unit, second) in [
+        (None, 12, "hours", "seconds"),
+        (Some("1 hour"), 1, "hour", "second"),
+    ] {
+        let mut app = configured(cx, SettingsSection::Upload, |config| {
+            config.uploader_kind = UploaderKind::Custom;
+            "https://files.example/upload".clone_into(&mut config.uploader_url);
+            config.lifetime_seconds = 0;
+        });
+
+        if let Some(before) = before {
+            choose(&mut app, before);
+        }
+
+        choose(&mut app, "Custom");
+        assert_eq!(shown(&mut app), (Some(f64::from(hours)), unit.to_owned()));
+        assert_eq!(seconds(&mut app), hours * 3_600);
+
+        // Whoever counts in seconds goes on with them.
+        click(&mut app, "unit-lifetime");
+        app.click_label(second);
+        click_label(&mut app, NUMBER);
+        app.retype("7200");
+        assert_eq!(shown(&mut app), (Some(7_200.), "seconds".to_owned()));
+        app.retype("5001");
+        click(&mut app, "settings-upload");
+        assert_eq!(shown(&mut app), (Some(5_001.), "seconds".to_owned()));
+        assert_eq!(seconds(&mut app), 5_001);
+        app.press(SAVE);
+        assert_eq!(app.config(|config| config.lifetime_seconds), 5_001);
+        assert_eq!(shown(&mut app), (Some(5_001.), "seconds".to_owned()));
+    }
 }
 
 /// The address in the draft. A field that hides it does not tell it.

@@ -313,6 +313,52 @@ fn an_untouched_field_is_not_called_a_mistake(cx: &mut TestAppContext) {
     );
 }
 
+/// Until an input method is done, the field has a text that the draft does not know yet.
+#[gpui_kit::test]
+fn a_name_and_a_folder_can_be_composed_while_a_job_begins_and_ends(cx: &mut TestAppContext) {
+    type Read = fn(&AppConfig) -> &String;
+
+    let mut app = configured(cx, SettingsSection::Privacy, |config| {
+        config.capture_naming.mode = CaptureNameMode::Custom;
+        config.capture_naming.custom_name = "saved".to_owned();
+        config.capture_directory = "/saved".to_owned();
+    });
+
+    for (section, id, read) in [
+        (
+            SettingsSection::Privacy,
+            "custom-name",
+            (|config| &config.capture_naming.custom_name) as Read,
+        ),
+        (SettingsSection::Capture, "folder", |config| {
+            &config.capture_directory
+        }),
+    ] {
+        let saved = app.config(|config| read(config).clone());
+
+        app.change(|desktop| desktop.show_settings(section));
+        click(&mut app, id);
+        app.press("end");
+        app.compose("ni");
+
+        for work in [uploading(), Work::Idle] {
+            app.change(|desktop| desktop.state.work = work);
+            assert!(app.is_composing(), "{id}");
+            assert_eq!(app.value(id), format!("{saved}ni"));
+        }
+
+        app.commit("\u{4f60}");
+        assert_eq!(
+            draft(&mut app, |draft| read(draft).clone()),
+            format!("{saved}\u{4f60}")
+        );
+        app.compose("ni");
+        app.change(Desktop::discard_settings);
+        assert_eq!(app.value(id), saved);
+        assert!(!app.is_composing());
+    }
+}
+
 #[gpui_kit::test]
 fn the_title_of_a_window_is_only_shown_to_others_if_that_is_wanted(cx: &mut TestAppContext) {
     let mut app = on(cx, SettingsSection::Privacy);

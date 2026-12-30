@@ -243,6 +243,14 @@ impl Fixture {
         self.desktop.handle(opened, Instant::now());
     }
 
+    /// Every drive that still had something to say has answered.
+    pub(in crate::app) fn wait_for_drives(&mut self) {
+        while self.desktop.is_asking_a_drive() {
+            self.desktop.tick(Instant::now());
+            thread::yield_now();
+        }
+    }
+
     /// Let the real decoder finish the preview of the latest file.
     pub(in crate::app) fn wait_for_preview(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(10);

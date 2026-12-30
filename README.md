@@ -206,7 +206,7 @@ Opening a deletion page may remove the uploaded copy, not the local file. If you
 | Capture full screen | `PrintScreen`               | `Command+Shift+1` |
 | Upload clipboard    | None                        | None              |
 
-Every shortcut can be changed under **Settings → General**. Upload the clipboard from the app or the tray menu, or give it a shortcut of its own. A copied text can be anything, also a password, so ShareR shows it with the host and uploads it only after you agree. If the upload settings change while the question is open, nothing is uploaded until you start it again. Images and files go out at once, and so does everything that `ShareR --clipboard` uploads on the command line.
+Every shortcut can be changed under **Settings → General**. Upload the clipboard from the app or the tray menu, or give it a shortcut of its own. A copied text can be anything, also a password, so ShareR shows it, or the beginning of a long one, together with the host, and uploads it only after you agree. If the upload settings change while the question is open, nothing is uploaded until you start it again. Images and files go out at once, and so does everything that `ShareR --clipboard` uploads on the command line.
 
 Windows 11 opens its Snipping Tool with the Print screen key by default, and then ShareR does not get `PrintScreen`. ShareR says so on the Capture page and in Settings, and leads to **Settings → Accessibility → Keyboard** in Windows, where **Use the Print screen key to open screen capture** can be turned off. If it is off already, another program has the key, and ShareR asks for another one.
 

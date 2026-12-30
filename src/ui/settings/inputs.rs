@@ -158,7 +158,11 @@ impl Inputs {
 
         for input in [&mut self.folder, &mut self.custom_name] {
             input.is_checked &= !was_replaced;
-            set_text(&input.state, (input.read)(draft), window, cx);
+
+            // The draft hears of a composed text only when the input method is done.
+            if was_replaced || !input.state.read(cx).is_composing() {
+                set_text(&input.state, (input.read)(draft), window, cx);
+            }
         }
 
         self.custom_name.is_checked &= draft.capture_naming.mode == CaptureNameMode::Custom;
