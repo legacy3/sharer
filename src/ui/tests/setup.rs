@@ -270,19 +270,20 @@ fn uploads_have_to_be_chosen(cx: &mut TestAppContext) {
             wizard.provider,
             wizard.draft.behavior.auto_upload_captures
         )),
-        (Some(UploaderKind::Uguu), true)
+        (Some(UploaderKind::Litterbox), true)
     );
-    assert!(summary(&mut app).contains("Public for 3 hours"));
+    assert!(summary(&mut app).contains("Public for 3 days"));
 
-    choose(&mut app, "Litterbox");
+    choose(&mut app, "Catbox");
     assert_eq!(
         wizard(&mut app, |wizard| (
             wizard.provider,
             wizard.draft.behavior.auto_upload_captures
         )),
-        (Some(UploaderKind::Litterbox), true)
+        (Some(UploaderKind::Catbox), true)
     );
-    assert!(summary(&mut app).contains("Public for 3 days"));
+    assert!(!summary(&mut app).contains("Public for"));
+    assert!(summary(&mut app).contains("Public"));
 
     app.click("setup-local");
     assert_eq!(
@@ -310,8 +311,6 @@ fn everything_can_be_chosen_with_the_keyboard(cx: &mut TestAppContext) {
     app.press("tab");
     assert!(app.is_focused("setup-folder-change"));
     app.press("tab");
-    assert!(app.is_focused("Uguu"));
-    app.press("down");
     assert!(app.is_focused("Litterbox"));
     app.press("down");
     assert!(app.is_focused("Catbox"));
@@ -627,28 +626,110 @@ fn every_end_of_a_setup_that_was_opened_again_is_told(cx: &mut TestAppContext) {
     }
 }
 
+/// Whether the setup says that the host has closed, and has no other one chosen.
+fn waits_for_another_host(app: &mut TestApp<'_>, closed: UploaderKind) -> bool {
+    let reason = format!("{}: Its ", closed.name());
+
+    wizard(app, |wizard| wizard.provider) == Some(closed)
+        && says(app, &reason)
+        && ["Litterbox", "Catbox"]
+            .iter()
+            .all(|host| app.find(*host).checked() == Some(false))
+}
+
+/// No press on what is chosen already picks a host for somebody.
 #[gpui_kit::test]
 fn a_host_that_closed_has_to_be_replaced(cx: &mut TestAppContext) {
     let mut app = TestApp::open(cx);
 
-    app.change(Desktop::restart_setup);
-    // An old configuration brings it along. It cannot be saved any more.
-    app.change(|desktop| {
-        desktop.edit_wizard(|wizard| {
-            wizard.provider = Some(UploaderKind::Vgy);
-            wizard.draft.behavior.auto_upload_captures = true;
-        });
+    for closed in [UploaderKind::Vgy, UploaderKind::Uguu] {
+        let test = &app.test;
+
+        app.cx.update(|cx| test.retire_host(closed, cx));
+
+        for open in [Desktop::restart_setup, Desktop::reset_settings] {
+            app.change(open);
+            assert!(app.is_focused("setup-upload"));
+            assert!(summary(&mut app).contains("Not public"));
+            assert!(waits_for_another_host(&mut app, closed));
+
+            for answer in ["enter", "space", "click", "up down", "setup-continue"] {
+                match answer {
+                    "click" => app.click("setup-upload"),
+                    "setup-continue" => app.click(answer),
+                    keys => keys.split(' ').for_each(|key| app.press(key)),
+                }
+
+                assert_eq!(step(&mut app), WizardStep::Destination, "{answer}");
+                assert!(waits_for_another_host(&mut app, closed), "{answer}");
+                // Going on is refused, and a press on the same answer takes no reason away.
+                assert_eq!(app.shows("setup-error"), answer != "up down", "{answer}");
+            }
+
+            choose(&mut app, "Catbox");
+            assert!(!app.shows("setup-error"));
+            app.click("setup-continue");
+            assert_eq!(step(&mut app), WizardStep::Review);
+            app.press("escape");
+        }
+
+        assert_eq!(app.config(|config| config.uploader_kind), closed);
+    }
+}
+
+/// Uploads that are only chosen now ask for a host as well, and the way back stays open.
+#[gpui_kit::test]
+fn uploads_suggest_no_other_host_for_one_that_closed(cx: &mut TestAppContext) {
+    let mut app = TestApp::open_with(cx, |config| {
+        config.behavior.auto_upload_captures = false;
+        config.uploader_kind = UploaderKind::Uguu;
     });
-    assert!(summary(&mut app).contains("Not public"));
+
+    app.change(Desktop::restart_setup);
+    assert_eq!(wizard(&mut app, |wizard| wizard.provider), None);
+
+    app.click("setup-upload");
+    assert!(waits_for_another_host(&mut app, UploaderKind::Uguu));
+    app.press("enter");
+    assert_eq!(step(&mut app), WizardStep::Destination);
+
+    choose(&mut app, "setup-local");
+    app.press("enter");
+    app.press("enter");
+    assert!(!app.shows("setup"));
+    assert_eq!(
+        app.config(|config| (config.uploader_kind, config.behavior.auto_upload_captures)),
+        (UploaderKind::Uguu, false)
+    );
+}
+
+#[gpui_kit::test]
+fn the_button_gets_no_other_host_for_one_that_closed(cx: &mut TestAppContext) {
+    let mut app = TestApp::open_with(cx, |config| {
+        config.behavior.auto_upload_captures = false;
+        config.uploader_kind = UploaderKind::Uguu;
+    });
+
+    app.change(Desktop::restart_setup);
+    app.press("enter");
+    app.click("setup-host-change");
+    assert!(waits_for_another_host(&mut app, UploaderKind::Uguu));
+    assert!(app.is_focused("Litterbox"), "the choice begins here");
 
     app.click("setup-continue");
     assert_eq!(step(&mut app), WizardStep::Destination);
-    assert!(app.shows("setup-error"));
+    assert!(waits_for_another_host(&mut app, UploaderKind::Uguu));
 
-    choose(&mut app, "Catbox");
-    assert!(!app.shows("setup-error"));
-    app.click("setup-continue");
-    assert_eq!(step(&mut app), WizardStep::Review);
+    // The arrow keys choose, and only then Enter goes on.
+    app.tab_to("Litterbox");
+    app.press("down");
+    app.press("enter");
+    app.press("enter");
+    assert!(!app.shows("setup"));
+    assert_eq!(
+        app.config(|config| (config.uploader_kind, config.behavior.auto_upload_captures)),
+        (UploaderKind::Catbox, false)
+    );
 }
 
 #[gpui_kit::test]
@@ -674,7 +755,7 @@ fn the_switches_are_saved(cx: &mut TestAppContext) {
             config.behavior.completion_sound,
             config.uploader_kind,
         )),
-        (false, true, UploaderKind::Uguu)
+        (false, true, UploaderKind::Litterbox)
     );
 }
 
@@ -754,7 +835,7 @@ fn the_chosen_answer_gives_up_a_host_that_lacks_something(cx: &mut TestAppContex
 
     app.press("enter");
     assert_eq!(step(&mut app), WizardStep::Review);
-    assert!(says(&mut app, "Creates a link on Uguu, 3\u{a0}hours"));
+    assert!(says(&mut app, "Creates a link on Litterbox, 3\u{a0}days"));
 }
 
 /// Somebody looks at the hosts for all captures, and then keeps the captures here.
@@ -763,25 +844,25 @@ fn the_last_step_names_the_host_that_is_saved(cx: &mut TestAppContext) {
     let mut app = first_run(cx);
 
     app.click("setup-upload");
-    choose(&mut app, "Litterbox");
+    choose(&mut app, "Catbox");
     app.click("setup-local");
     app.press("enter");
     assert_eq!(step(&mut app), WizardStep::Review);
-    assert!(says(&mut app, "Creates a link on Uguu, 3\u{a0}hours"));
-    assert!(!says(&mut app, "Litterbox"));
+    assert!(says(&mut app, "Creates a link on Litterbox, 3\u{a0}days"));
+    assert!(!says(&mut app, "Catbox"));
 
     // Another host is chosen from there on, and that one counts.
     app.click("setup-host-change");
     assert_eq!(
         wizard(&mut app, |wizard| wizard.provider),
-        Some(UploaderKind::Uguu)
+        Some(UploaderKind::Litterbox)
     );
     app.press("enter");
     app.press("enter");
     assert!(!app.shows("setup"));
     assert_eq!(
         app.config(|config| (config.uploader_kind, config.behavior.auto_upload_captures)),
-        (UploaderKind::Uguu, false)
+        (UploaderKind::Litterbox, false)
     );
 }
 
@@ -799,6 +880,7 @@ fn the_last_step_of_a_replay_names_what_stays(cx: &mut TestAppContext) {
             "Creates a link on Litterbox, 12\u{a0}hours",
         ),
         (UploaderKind::Vgy, "vgy.me no longer works"),
+        (UploaderKind::Uguu, "Uguu no longer works"),
     ] {
         app.change(|desktop| {
             desktop.edit_settings(|draft| draft.uploader_kind = saved);
@@ -984,15 +1066,14 @@ fn what_the_keyboard_reaches_is_clear_of_the_edge(cx: &mut TestAppContext) {
     app.press("down");
     app.press("tab");
 
-    for id in ["Uguu", "setup-more-hosts"] {
-        app.press("tab");
-        assert!(app.is_focused(id));
+    for id in ["Litterbox", "setup-more-hosts"] {
+        app.tab_to(id);
 
         let list = app.find("setup-destination-page").bounds();
         let target = app.find(id).bounds();
 
         // The list fades out there, unless this is its end.
-        let room = if id == "Uguu" { px(20.) } else { px(12.) };
+        let room = if id == "Litterbox" { px(20.) } else { px(12.) };
 
         assert!(target.bottom() + room <= list.bottom(), "{id}");
     }
@@ -1004,8 +1085,7 @@ fn what_the_keyboard_reaches_is_clear_of_the_edge(cx: &mut TestAppContext) {
         ("tab", "setup-continue"),
         ("tab", "setup-upload"),
         ("tab", "setup-folder-change"),
-        ("tab", "Uguu"),
-        ("down", "Litterbox"),
+        ("tab", "Litterbox"),
         ("down", "Catbox"),
         ("down", "Imgur"),
         ("down", "Pixeldrain"),
@@ -1014,7 +1094,6 @@ fn what_the_keyboard_reaches_is_clear_of_the_edge(cx: &mut TestAppContext) {
         ("up", "Imgur"),
         ("up", "Catbox"),
         ("up", "Litterbox"),
-        ("up", "Uguu"),
     ] {
         app.press(key);
         assert!(app.is_focused(id), "{id}");
@@ -1176,7 +1255,7 @@ fn the_hosts_come_into_view_when_uploads_are_chosen(cx: &mut TestAppContext) {
         list.top() <= part.top() && part.bottom() <= list.bottom()
     };
 
-    for part in ["setup-hosts-title", "Uguu", "Litterbox", "Catbox"] {
+    for part in ["setup-hosts-title", "Litterbox", "Catbox"] {
         assert!(is_in_view(&mut app, part), "{part}");
     }
 
@@ -1239,7 +1318,7 @@ fn the_arrow_keys_stay_among_the_hosts(cx: &mut TestAppContext) {
     wait(&mut app);
     choose(&mut app, "setup-more-hosts");
     wait(&mut app);
-    app.tab_to("Uguu");
+    app.tab_to("Litterbox");
 
     for host in ["Your own server", "s-ul", "Pixeldrain", "Imgur", "Catbox"] {
         app.press("up");

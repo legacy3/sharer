@@ -495,18 +495,22 @@ impl AppConfig {
 
     /// Read stored settings, and bring those of an older version up to date.
     fn decoded(contents: &[u8]) -> Result<Self> {
-        let stored = serde_json::from_slice::<Value>(contents).ok();
-        let onboarding_key_present = stored
-            .as_ref()
-            .and_then(|value| value.get("onboarding_complete"))
-            .is_some();
+        let stored = serde_json::from_slice::<Value>(contents).unwrap_or_default();
         let mut config =
             serde_json::from_slice::<Self>(contents).context("failed to decode configuration")?;
 
         // Configurations written before first-run setup existed belong to users
         // who already chose their settings; do not show the wizard to them.
-        if !onboarding_key_present {
+        if stored.get("onboarding_complete").is_none() {
             config.behavior.onboarding_complete = true;
+        } else if stored.get("settings_mode").is_none()
+            && stored["capture_directory"] == ""
+            && config.behavior.auto_upload_captures
+        {
+            // `ShareR --init` of version 0.1.3 finished the setup with uploads of every capture,
+            // and asked nobody. The desktop app of that version always stored a folder, and
+            // newer versions store the settings mode, so without both the setup is still open.
+            config.behavior.onboarding_complete = false;
         }
 
         if config.upload_header_endpoint.is_none() {
@@ -702,7 +706,7 @@ impl Default for AppConfig {
             settings_mode: SettingsMode::Simple,
             appearance: Appearance::System,
             history_view: HistoryView::List,
-            uploader_kind: UploaderKind::Uguu,
+            uploader_kind: UploaderKind::Litterbox,
             uploader_url: String::new(),
             uploader_credentials: ProviderCredentials::default(),
             upload_header_name: String::new(),

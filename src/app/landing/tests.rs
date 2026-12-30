@@ -61,7 +61,7 @@ fn chosen() -> Fixture {
 /// Every capture gets a public link, and a copy stays on this computer if somebody wants one.
 fn chosen_for_upload(keeps_copy: bool) -> Fixture {
     chosen_with(|config| {
-        config.uploader_kind = UploaderKind::Uguu;
+        config.uploader_kind = UploaderKind::Litterbox;
         config.behavior.auto_upload_captures = true;
         config.behavior.save_captures = keeps_copy;
     })

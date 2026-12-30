@@ -1042,9 +1042,7 @@ impl UploadClient {
             return Err(UploadCancelled.into());
         }
 
-        self.target
-            .kind
-            .validate_payload(&payload.mime, payload.len())?;
+        self.target.kind.validate_payload(&payload.mime)?;
         let filename = payload.filename.clone();
         let size_bytes = payload.len();
         let url = self.target.kind.endpoint(&self.target, lifetime_seconds)?;

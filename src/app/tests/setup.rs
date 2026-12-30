@@ -2,6 +2,8 @@
 //!
 //! Nothing that is chosen here reaches the saved configuration before the user finishes.
 
+use std::time::Instant;
+
 use sharer::{
     config::{AppConfig, HistoryView, ProviderCredentials, SettingsMode, ShortcutConfig},
     history::HistoryEntry,
@@ -12,12 +14,12 @@ use sharer::{
 
 use super::support::{Fixture, entry_count, local_history_capture};
 use crate::app::{
-    desktop::{Desktop, Effect},
+    desktop::{Desktop, DesktopEvent, Effect},
     job::JobSource,
     settings,
     state::{NoticeArea, SelectionPurpose, Status, StatusKind, Tone, WizardStep, Work},
 };
-use crate::tray::TrayAction;
+use crate::{cli::Task, tray::TrayAction};
 
 const ENDPOINT: &str = "https://uploads.example.test/upload";
 const OTHER_ENDPOINT: &str = "https://other.example.test/upload";
@@ -287,28 +289,30 @@ fn finished_reset_restores_the_defaults_and_keeps_connections() {
 
 #[test]
 fn retired_provider_has_to_be_replaced_before_the_review() {
-    let mut saved = AppConfig {
-        uploader_kind: UploaderKind::Vgy,
-        ..connected_config()
-    };
+    for retired in [UploaderKind::Vgy, UploaderKind::Uguu] {
+        let mut saved = AppConfig {
+            uploader_kind: retired,
+            ..connected_config()
+        };
 
-    saved.behavior.auto_upload_captures = false;
-    let mut fixture = fixture(saved);
+        saved.behavior.auto_upload_captures = false;
+        let mut fixture = fixture(saved);
 
-    // The saved destination no longer accepts any uploads.
-    fixture.desktop.reset_settings();
-    fixture.desktop.edit_wizard(|wizard| {
-        wizard.provider = Some(UploaderKind::Vgy);
-        wizard.draft.behavior.auto_upload_captures = true;
-    });
-    fixture.desktop.continue_setup();
-    assert_eq!(fixture.desktop.state.wizard.step, WizardStep::Destination);
-    assert_ne!(fixture.desktop.state.wizard.error, "");
-    fixture
-        .desktop
-        .edit_wizard(|wizard| wizard.provider = Some(UploaderKind::Catbox));
-    fixture.desktop.continue_setup();
-    assert_eq!(fixture.desktop.state.wizard.step, WizardStep::Review);
+        // The saved destination no longer accepts any uploads.
+        fixture.desktop.reset_settings();
+        fixture.desktop.edit_wizard(|wizard| {
+            wizard.provider = Some(retired);
+            wizard.draft.behavior.auto_upload_captures = true;
+        });
+        fixture.desktop.continue_setup();
+        assert_eq!(fixture.desktop.state.wizard.step, WizardStep::Destination);
+        assert_ne!(fixture.desktop.state.wizard.error, "");
+        fixture
+            .desktop
+            .edit_wizard(|wizard| wizard.provider = Some(UploaderKind::Catbox));
+        fixture.desktop.continue_setup();
+        assert_eq!(fixture.desktop.state.wizard.step, WizardStep::Review);
+    }
 }
 
 #[test]
@@ -537,6 +541,39 @@ fn first_launch_continue_and_finish_keep_captures_local_by_default() {
     assert!(!fixture.desktop.state.wizard.visible);
 }
 
+#[test]
+fn an_upgrade_after_nothing_but_an_old_init_asks_before_it_captures() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = PlatformStorage::open_in(directory.path()).unwrap();
+
+    storage
+        .write(
+            "application",
+            include_bytes!("../../../tests/fixtures/settings-0.1.3-init.json"),
+        )
+        .unwrap();
+    let config = AppConfig::load(&storage).unwrap();
+    let mut fixture = Fixture::in_directory(directory, config, false);
+
+    fixture
+        .desktop
+        .handle(DesktopEvent::Started(Task::Screen), Instant::now());
+    assert!(matches!(fixture.effects()[..], [Effect::ShowWindow]));
+    assert!(fixture.jobs.try_recv().is_err());
+    let wizard = &fixture.desktop.state.wizard;
+
+    assert!(wizard.visible);
+    assert!(!wizard.draft.behavior.auto_upload_captures);
+
+    fixture.desktop.skip_setup();
+    let saved = fixture.saved_config();
+
+    assert!(saved.behavior.onboarding_complete);
+    assert!(!saved.behavior.auto_upload_captures);
+    assert_eq!(saved.uploader_kind, UploaderKind::Custom);
+    assert_eq!(saved.uploader_url, ENDPOINT);
+}
+
 /// The setup shows that captures are saved, so it has to mean it.
 #[test]
 fn a_first_setup_with_uploads_saves_captures_whatever_was_configured_before() {
@@ -546,7 +583,7 @@ fn a_first_setup_with_uploads_saves_captures_whatever_was_configured_before() {
     let mut fixture = fixture(configured);
 
     fixture.desktop.edit_wizard(|wizard| {
-        wizard.provider = Some(UploaderKind::Uguu);
+        wizard.provider = Some(UploaderKind::Litterbox);
         wizard.draft.behavior.auto_upload_captures = true;
     });
     assert!(fixture.desktop.state.wizard.draft.behavior.save_captures);
@@ -630,12 +667,15 @@ fn a_setup_that_keeps_its_host_keeps_a_newer_key_of_it() {
 /// The first setup suggests the host that it already knows, and `ShareR --init` may store another.
 #[test]
 fn a_host_that_was_chosen_for_the_button_is_stored_even_if_it_was_known_before() {
-    for chosen in [Some(UploaderKind::Uguu), None] {
+    for chosen in [Some(UploaderKind::Litterbox), None] {
         let mut fixture = fixture(AppConfig::default());
         let mut other = fixture.saved_config();
 
-        assert_eq!(fixture.desktop.config().uploader_kind, UploaderKind::Uguu);
-        other.uploader_kind = UploaderKind::Litterbox;
+        assert_eq!(
+            fixture.desktop.config().uploader_kind,
+            UploaderKind::Litterbox
+        );
+        other.uploader_kind = UploaderKind::Catbox;
         other.behavior.onboarding_complete = true;
         other.behavior.auto_upload_captures = false;
         other.save(&fixture.open_storage()).unwrap();
@@ -645,7 +685,7 @@ fn a_host_that_was_chosen_for_the_button_is_stored_even_if_it_was_known_before()
         fixture.desktop.continue_setup();
         fixture.desktop.finish_setup();
         // Whoever has chosen none has nothing against the other one.
-        other.uploader_kind = chosen.unwrap_or(UploaderKind::Litterbox);
+        other.uploader_kind = chosen.unwrap_or(UploaderKind::Catbox);
 
         assert!(!fixture.desktop.state.wizard.visible);
         assert_eq!(fixture.saved_config(), other);

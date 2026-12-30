@@ -11,7 +11,7 @@ use sharer::{
     clipboard::stand_in,
     config::AppConfig,
     history::HistoryEntry,
-    presentation::by_system,
+    presentation::{COMPUTER, by_system},
     upload::{UploadPayload, UploaderKind},
 };
 
@@ -320,7 +320,7 @@ fn unsaved_settings_are_named_but_stop_nothing(cx: &mut TestAppContext) {
 /// One place, one action: the focus never falls back to the frame of the window.
 #[gpui_kit::test]
 fn the_focus_stays_where_the_upload_was_started(cx: &mut TestAppContext) {
-    let mut app = TestApp::open_with(cx, |config| config.uploader_kind = UploaderKind::Uguu);
+    let mut app = TestApp::open_with(cx, |config| config.uploader_kind = UploaderKind::Litterbox);
 
     app.show_saved_capture();
     app.tab_to("upload-result");
@@ -618,7 +618,7 @@ fn the_size_beside_a_capture_is_that_of_its_file(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_screen_reader_finds_what_stands_beside_a_capture(cx: &mut TestAppContext) {
     let mut app = TestApp::open_with(cx, |config| {
-        config.uploader_kind = UploaderKind::Uguu;
+        config.uploader_kind = UploaderKind::Litterbox;
     });
 
     app.show_saved_capture();
@@ -629,7 +629,7 @@ fn a_screen_reader_finds_what_stands_beside_a_capture(cx: &mut TestAppContext) {
     for words in [
         "PNG, 640 \u{d7} 400",
         &folder,
-        "Creates a link that anyone can open for 3\u{a0}hours.",
+        "Creates a link that anyone can open for 3\u{a0}days.",
     ] {
         assert!(app.tells_screen_reader(words), "{words}");
     }
@@ -640,7 +640,7 @@ fn a_screen_reader_finds_what_stands_beside_a_capture(cx: &mut TestAppContext) {
     let progress = app.find("upload-progress");
 
     assert_eq!(progress.role(), Some(Role::ProgressIndicator));
-    assert_eq!(progress.label(), Some("Uploading to Uguu"));
+    assert_eq!(progress.label(), Some("Uploading to Litterbox"));
     assert_eq!(progress.numeric_value(), Some(40.));
     assert!(progress.value().unwrap().starts_with("40%, "));
 
@@ -697,16 +697,13 @@ fn a_failed_upload_of_the_result_stays_failed_until_the_host_changes(cx: &mut Te
     save_another_setting(&mut app);
     assert_eq!(app.find("result-public").label(), Some("Upload failed"));
 
-    // What Uguu has refused says nothing about another host.
+    // What Litterbox has refused says nothing about another host.
     app.change(|desktop| {
-        desktop.edit_settings(|draft| draft.uploader_kind = UploaderKind::Litterbox);
+        desktop.edit_settings(|draft| draft.uploader_kind = UploaderKind::Catbox);
         desktop.save_settings();
     });
     assert_eq!(app.find("result-public").label(), Some("Not public"));
-    assert_eq!(
-        app.find("upload-result").label(),
-        Some("Upload to Litterbox")
-    );
+    assert_eq!(app.find("upload-result").label(), Some("Upload to Catbox"));
     assert!(!app.shows("upload-failure"));
 }
 
@@ -830,7 +827,7 @@ fn a_dropped_file_that_did_not_arrive_can_be_sent_again(cx: &mut TestAppContext)
 
     // The file waits for the host that somebody chooses then.
     app.change(|desktop| {
-        desktop.edit_settings(|draft| draft.uploader_kind = UploaderKind::Litterbox);
+        desktop.edit_settings(|draft| draft.uploader_kind = UploaderKind::Catbox);
         desktop.save_settings();
     });
     assert_eq!(
@@ -839,7 +836,7 @@ fn a_dropped_file_that_did_not_arrive_can_be_sent_again(cx: &mut TestAppContext)
     );
     assert_eq!(
         app.find("ended-attempt-action").label(),
-        Some("Upload to Litterbox")
+        Some("Upload to Catbox")
     );
     assert!(!app.shows("remedy"));
 
@@ -952,17 +949,17 @@ fn waiting_for_the_host_shows_that_it_goes_on(cx: &mut TestAppContext) {
 
     // The file is not on the bench, so no line leads from there to the host.
     app.change(|desktop| desktop.state.work = sent(0));
-    assert!(app.says("Sent. Waiting for Uguu."));
+    assert!(app.says("Sent. Waiting for Litterbox."));
     app.change(|desktop| desktop.state.work = sent(4));
-    assert!(app.says("Sent. Waiting for Uguu, 4 s"));
+    assert!(app.says("Sent. Waiting for Litterbox, 4 s"));
 
     // On the line a light moves, which not everybody wants to see.
     app.show_saved_capture();
     app.change(|desktop| desktop.state.latest.is_source = true);
-    assert!(app.says("Sent. Waiting for Uguu, 4 s"));
+    assert!(app.says("Sent. Waiting for Litterbox, 4 s"));
     app.with(|_, cx| cx.set_reduce_motion(false));
     app.change(|desktop| desktop.state.work = sent(5));
-    assert!(app.says("Sent. Waiting for Uguu."));
+    assert!(app.says("Sent. Waiting for Litterbox."));
 }
 
 #[gpui_kit::test]
@@ -1080,6 +1077,29 @@ fn a_menu_tells_the_keys(cx: &mut TestAppContext) {
 
         assert!(painted.contains(&key), "{key}");
     }
+}
+
+/// Nothing can be captured then, so the bench asks for no click and promises no place.
+#[gpui_kit::test]
+fn the_empty_bench_says_why_nothing_can_be_captured(cx: &mut TestAppContext) {
+    const MISSING: &str = "Choose a host, or keep new captures here";
+
+    let here = format!("Click here to start. Captures stay on this {COMPUTER}.");
+    let mut app = TestApp::open(cx);
+
+    assert!(app.says("Click here, or drop a file to upload it to Litterbox"));
+    assert!(!app.says(MISSING));
+
+    let test = &app.test;
+
+    app.cx.update(|cx| test.retire_host(UploaderKind::Uguu, cx));
+    app.settle();
+    assert!(app.says(MISSING));
+    assert!(!app.says(&here));
+
+    // Keeping them here is the other way out, and then a click starts one again.
+    app.change(|desktop| desktop.upload_new_captures(false));
+    assert!(app.says(&here));
 }
 
 /// No folder takes a new capture.

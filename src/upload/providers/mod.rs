@@ -14,7 +14,6 @@ mod imgur;
 mod litterbox;
 mod pixeldrain;
 mod sul;
-mod uguu;
 
 pub(super) struct ResponseMetadata {
     pub filename: String,
@@ -64,11 +63,10 @@ pub enum UploaderKind {
 
 impl UploaderKind {
     /// Providers offered for new configurations, in the desktop selector order.
-    pub const AVAILABLE: [Self; 7] = [
+    pub const AVAILABLE: [Self; 6] = [
         Self::Custom,
-        Self::Uguu,
-        Self::Catbox,
         Self::Litterbox,
+        Self::Catbox,
         Self::Imgur,
         Self::Pixeldrain,
         Self::Sul,
@@ -89,6 +87,10 @@ impl UploaderKind {
                  another host in Settings.",
             ),
 
+            Self::Uguu => {
+                Some("Uguu was shut down by its operator. Choose another host in Settings.")
+            }
+
             Self::TransferSh => Some(
                 "The public transfer.sh service is unavailable. Choose another host in Settings, \
                  or configure your own server.",
@@ -108,7 +110,7 @@ impl UploaderKind {
             Self::Pixeldrain => pixeldrain::Pixeldrain::NAME,
             Self::Imgur => imgur::Imgur::NAME,
             Self::Vgy => "vgy.me",
-            Self::Uguu => uguu::Uguu::NAME,
+            Self::Uguu => "Uguu",
             Self::TransferSh => "transfer.sh",
             Self::Sul => sul::Sul::NAME,
         }
@@ -123,8 +125,7 @@ impl UploaderKind {
             Self::Litterbox => litterbox::Litterbox::NEEDS_CREDENTIAL,
             Self::Pixeldrain => pixeldrain::Pixeldrain::NEEDS_CREDENTIAL,
             Self::Imgur => imgur::Imgur::NEEDS_CREDENTIAL,
-            Self::Uguu => uguu::Uguu::NEEDS_CREDENTIAL,
-            Self::Vgy | Self::TransferSh => false,
+            Self::Vgy | Self::Uguu | Self::TransferSh => false,
             Self::Sul => sul::Sul::NEEDS_CREDENTIAL,
         }
     }
@@ -138,8 +139,7 @@ impl UploaderKind {
             Self::Litterbox => litterbox::Litterbox::SUPPORTS_LIFETIME,
             Self::Pixeldrain => pixeldrain::Pixeldrain::SUPPORTS_LIFETIME,
             Self::Imgur => imgur::Imgur::SUPPORTS_LIFETIME,
-            Self::Uguu => uguu::Uguu::SUPPORTS_LIFETIME,
-            Self::Vgy | Self::TransferSh => false,
+            Self::Vgy | Self::Uguu | Self::TransferSh => false,
             Self::Sul => sul::Sul::SUPPORTS_LIFETIME,
         }
     }
@@ -151,13 +151,12 @@ impl UploaderKind {
             Self::Litterbox => litterbox::Litterbox::IMAGES_ONLY,
             Self::Pixeldrain => pixeldrain::Pixeldrain::IMAGES_ONLY,
             Self::Imgur => imgur::Imgur::IMAGES_ONLY,
-            Self::Uguu => uguu::Uguu::IMAGES_ONLY,
-            Self::Vgy | Self::TransferSh => false,
+            Self::Vgy | Self::Uguu | Self::TransferSh => false,
             Self::Sul => sul::Sul::IMAGES_ONLY,
         }
     }
 
-    pub(super) fn validate_payload(self, mime: &str, size_bytes: u64) -> Result<()> {
+    pub(super) fn validate_payload(self, mime: &str) -> Result<()> {
         anyhow::ensure!(
             !self.images_only() || mime.starts_with("image/"),
             "{} only accepts images",
@@ -180,27 +179,26 @@ impl UploaderKind {
             );
         }
 
-        // Uguu publishes its exact limit in MiB. Other services have plan-specific
-        // or ambiguous MB limits; their API remains authoritative for those sizes.
-        if self == Self::Uguu {
-            anyhow::ensure!(
-                size_bytes <= 128 * 1024 * 1024,
-                "Uguu accepts files up to 128 MiB"
-            );
-        }
-
+        // The size limits depend on a plan or are ambiguous, so the host decides about them.
         Ok(())
     }
 
     pub(super) fn endpoint(self, target: &UploadTarget, lifetime_seconds: u32) -> Result<Url> {
         match self {
             Self::Custom => custom::Custom::endpoint(target, lifetime_seconds),
+
             Self::Catbox => catbox::Catbox::endpoint(target, lifetime_seconds),
+
             Self::Litterbox => litterbox::Litterbox::endpoint(target, lifetime_seconds),
+
             Self::Pixeldrain => pixeldrain::Pixeldrain::endpoint(target, lifetime_seconds),
+
             Self::Imgur => imgur::Imgur::endpoint(target, lifetime_seconds),
-            Self::Uguu => uguu::Uguu::endpoint(target, lifetime_seconds),
-            Self::Vgy | Self::TransferSh => bail!("{} takes no more uploads", self.name()),
+
+            Self::Vgy | Self::Uguu | Self::TransferSh => {
+                bail!("{} takes no more uploads", self.name())
+            }
+
             Self::Sul => sul::Sul::endpoint(target, lifetime_seconds),
         }
     }
@@ -212,8 +210,7 @@ impl UploaderKind {
             Self::Litterbox => litterbox::Litterbox::headers(target),
             Self::Pixeldrain => pixeldrain::Pixeldrain::headers(target),
             Self::Imgur => imgur::Imgur::headers(target),
-            Self::Uguu => uguu::Uguu::headers(target),
-            Self::Vgy | Self::TransferSh => Ok(HeaderMap::new()),
+            Self::Vgy | Self::Uguu | Self::TransferSh => Ok(HeaderMap::new()),
             Self::Sul => sul::Sul::headers(target),
         }
     }
@@ -225,8 +222,7 @@ impl UploaderKind {
             Self::Litterbox => litterbox::Litterbox::form(part, target),
             Self::Pixeldrain => pixeldrain::Pixeldrain::form(part, target),
             Self::Imgur => imgur::Imgur::form(part, target),
-            Self::Uguu => uguu::Uguu::form(part, target),
-            Self::Vgy | Self::TransferSh => multipart::Form::new().part("file", part),
+            Self::Vgy | Self::Uguu | Self::TransferSh => multipart::Form::new().part("file", part),
             Self::Sul => sul::Sul::form(part, target),
         }
     }
@@ -239,12 +235,19 @@ impl UploaderKind {
     ) -> Result<UploadReceipt> {
         match self {
             Self::Custom => custom::Custom::parse(body, target, metadata),
+
             Self::Catbox => catbox::Catbox::parse(body, target, metadata),
+
             Self::Litterbox => litterbox::Litterbox::parse(body, target, metadata),
+
             Self::Pixeldrain => pixeldrain::Pixeldrain::parse(body, target, metadata),
+
             Self::Imgur => imgur::Imgur::parse(body, target, metadata),
-            Self::Uguu => uguu::Uguu::parse(body, target, metadata),
-            Self::Vgy | Self::TransferSh => bail!("{} takes no more uploads", self.name()),
+
+            Self::Vgy | Self::Uguu | Self::TransferSh => {
+                bail!("{} takes no more uploads", self.name())
+            }
+
             Self::Sul => sul::Sul::parse(body, target, metadata),
         }
     }
@@ -306,7 +309,11 @@ mod tests {
                 .all(UploaderKind::is_available)
         );
 
-        for kind in [UploaderKind::Vgy, UploaderKind::TransferSh] {
+        for kind in [
+            UploaderKind::Vgy,
+            UploaderKind::Uguu,
+            UploaderKind::TransferSh,
+        ] {
             assert!(!kind.is_available());
             assert!(!UploaderKind::AVAILABLE.contains(&kind));
         }
@@ -314,10 +321,11 @@ mod tests {
 
     #[test]
     fn saved_provider_names_round_trip_without_migration() {
-        for kind in UploaderKind::AVAILABLE
-            .into_iter()
-            .chain([UploaderKind::Vgy, UploaderKind::TransferSh])
-        {
+        for kind in UploaderKind::AVAILABLE.into_iter().chain([
+            UploaderKind::Vgy,
+            UploaderKind::Uguu,
+            UploaderKind::TransferSh,
+        ]) {
             let encoded = serde_json::to_string(&kind).unwrap();
 
             assert_eq!(
@@ -331,29 +339,13 @@ mod tests {
             UploaderKind::Vgy
         );
         assert_eq!(
+            serde_json::from_str::<UploaderKind>("\"uguu\"").unwrap(),
+            UploaderKind::Uguu
+        );
+        assert_eq!(
             serde_json::from_str::<UploaderKind>("\"transfer_sh\"").unwrap(),
             UploaderKind::TransferSh
         );
-    }
-
-    #[test]
-    fn validates_documented_file_size_and_image_only_restrictions() {
-        assert!(
-            UploaderKind::Uguu
-                .validate_payload("image/png", 128 * 1024 * 1024)
-                .is_ok()
-        );
-        assert!(
-            UploaderKind::Uguu
-                .validate_payload("image/png", 128 * 1024 * 1024 + 1)
-                .is_err()
-        );
-        assert!(
-            UploaderKind::Imgur
-                .validate_payload("video/mp4", 1)
-                .is_err()
-        );
-        assert!(UploaderKind::Imgur.validate_payload("image/png", 1).is_ok());
     }
 
     #[test]
@@ -366,10 +358,7 @@ mod tests {
             "image/apng",
             "image/tiff",
         ] {
-            assert!(
-                UploaderKind::Imgur.validate_payload(mime, 42).is_ok(),
-                "{mime}"
-            );
+            assert!(UploaderKind::Imgur.validate_payload(mime).is_ok(), "{mime}");
         }
 
         for mime in [
@@ -381,7 +370,7 @@ mod tests {
             "application/octet-stream",
         ] {
             assert!(
-                UploaderKind::Imgur.validate_payload(mime, 42).is_err(),
+                UploaderKind::Imgur.validate_payload(mime).is_err(),
                 "{mime}"
             );
         }
@@ -390,6 +379,7 @@ mod tests {
     #[test]
     fn cli_names_accept_common_spellings() {
         assert_eq!("vgy.me".parse::<UploaderKind>().unwrap(), UploaderKind::Vgy);
+        assert_eq!("uguu".parse::<UploaderKind>().unwrap(), UploaderKind::Uguu);
         assert_eq!(
             "transfer-sh".parse::<UploaderKind>().unwrap(),
             UploaderKind::TransferSh

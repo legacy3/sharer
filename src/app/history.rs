@@ -477,7 +477,13 @@ impl Desktop {
     /// A job has changed this record. Its row tells that before the page is loaded again.
     ///
     /// Otherwise it would offer for a moment what has just been done.
+    /// An older row would offer a new capture that has got the name of its lost file.
     pub(super) fn renew_row(&mut self, entry: &HistoryEntry) {
+        let has_lost_path = |id| {
+            let stored = self.storage.history_entry(id);
+
+            matches!(stored, Ok(Some(stored)) if stored.local_path.is_empty())
+        };
         let history = &mut self.state.history;
         let stamp = history.stamps.get(&entry.id);
 
@@ -487,6 +493,12 @@ impl Desktop {
                     file: row.file,
                     ..row_from_entry(entry, stamp, row.token.generation)
                 };
+            } else if !row.local_path.is_empty()
+                && row.local_path == entry.local_path
+                && has_lost_path(row.token.entry_id)
+            {
+                row.local_path.clear();
+                row.file = LocalFile::default();
             }
         }
     }

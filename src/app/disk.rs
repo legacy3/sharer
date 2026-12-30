@@ -405,7 +405,8 @@ mod tests {
 
     #[test]
     fn everything_about_a_saved_file_also_works_on_a_slow_drive() {
-        let mut fixture = Fixture::with_config(|config| config.uploader_kind = UploaderKind::Uguu);
+        let mut fixture =
+            Fixture::with_config(|config| config.uploader_kind = UploaderKind::Litterbox);
         let storage = fixture.open_storage();
         let image = png(4, 4, [9, 9, 9, 255]);
         let entry = local_history_file(fixture.directory.path(), &storage, "a.png", &image);

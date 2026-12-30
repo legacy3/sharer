@@ -141,7 +141,10 @@ fn provider_credentials_never_cross_provider_boundaries() {
         config.upload_target_for(UploaderKind::Custom).credential,
         ""
     );
-    assert_eq!(config.upload_target_for(UploaderKind::Uguu).credential, "");
+    assert_eq!(
+        config.upload_target_for(UploaderKind::Litterbox).credential,
+        ""
+    );
 }
 
 #[test]
@@ -187,7 +190,7 @@ fn new_configs_enable_uploads_and_sound_with_a_usable_provider() {
 
     assert!(config.behavior.save_captures);
     assert!(config.behavior.auto_upload_captures);
-    assert_eq!(config.uploader_kind, UploaderKind::Uguu);
+    assert_eq!(config.uploader_kind, UploaderKind::Litterbox);
     assert!(config.upload_target().validate().is_ok());
     assert!(config.behavior.completion_sound);
     assert!(config.behavior.copy_link_after_upload);
@@ -246,6 +249,50 @@ fn existing_configs_are_not_shown_the_first_run_setup_again() {
     assert!(!config.behavior.auto_upload_captures);
     assert_eq!(config.uploader_kind, UploaderKind::Custom);
     assert!(config.behavior.copy_link_after_upload);
+}
+
+/// Version 0.1.3 stored uploads of every capture for somebody who was never asked.
+#[test]
+fn a_setup_that_only_an_old_init_has_finished_is_open_again() {
+    let init: Value =
+        serde_json::from_str(include_str!("../tests/fixtures/settings-0.1.3-init.json")).unwrap();
+    let loaded = |stored: &Value| AppConfig::decoded(stored.to_string().as_bytes()).unwrap();
+    let mut expected: AppConfig = serde_json::from_value(init.clone()).unwrap();
+
+    assert!(expected.behavior.onboarding_complete);
+    expected.behavior.onboarding_complete = false;
+    assert_eq!(loaded(&init), expected);
+
+    for (name, value, why) in [
+        (
+            "capture_directory",
+            Some("/captures".into()),
+            "the old desktop app was used",
+        ),
+        (
+            "settings_mode",
+            Some("simple".into()),
+            "a newer version has saved it",
+        ),
+        (
+            "auto_upload_captures",
+            Some(false.into()),
+            "nothing is uploaded unasked",
+        ),
+        (
+            "onboarding_complete",
+            None,
+            "it is older than the first setup",
+        ),
+        ("capture_directory", None, "that version stores every key"),
+    ] {
+        let mut stored = init.clone();
+        let fields = stored.as_object_mut().unwrap();
+
+        fields.remove(name);
+        fields.extend(value.map(|value| (name.to_owned(), value)));
+        assert!(loaded(&stored).behavior.onboarding_complete, "{why}");
+    }
 }
 
 #[test]
@@ -542,14 +589,14 @@ fn a_host_that_is_changed_here_is_the_one_that_is_stored() {
         ),
         // Another host, whose address was entered before.
         (
-            chosen(UploaderKind::Uguu),
+            chosen(UploaderKind::Litterbox),
             other.clone(),
             chosen(UploaderKind::Custom),
             mine.clone(),
         ),
         // The server of the other process stays, because this is not about it.
         (
-            chosen(UploaderKind::Uguu),
+            chosen(UploaderKind::Litterbox),
             other.clone(),
             chosen(UploaderKind::Imgur),
             with_imgur(UploaderKind::Imgur, other.clone()),

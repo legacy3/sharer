@@ -112,6 +112,18 @@ impl JobSource {
         }
     }
 
+    /// Whether `ShareR` makes the file itself, so that no record can mean it yet.
+    pub(super) const fn is_new_capture(&self) -> bool {
+        match self {
+            Self::Prepared { .. } | Self::RegionCapture { .. } | Self::Recording { .. } => true,
+            Self::File(_)
+            | Self::ExistingLocal(_)
+            | Self::History(_)
+            | Self::Clipboard
+            | Self::AsItIs { .. } => false,
+        }
+    }
+
     /// Whether an earlier upload of a new capture got no answer.
     pub(super) const fn is_unanswered(&self) -> bool {
         matches!(
@@ -531,12 +543,14 @@ fn process_job(
     reports: &Reports<'_>,
     refuges: &[PathBuf],
 ) -> std::result::Result<ProcessedUpload, JobFailure> {
+    let persist_history = history_writer(&job.source, PlatformStorage::open);
+
     process_job_with_history(
         job,
         upload_progress,
         JobCallbacks {
             refuges,
-            persist_history: persist_history_entry,
+            persist_history,
             capture_complete: || reports.capture_complete(),
             file_ready: |file, saved: Option<HistoryEntry>| {
                 reports.send(JobResult::FileReady {
@@ -1049,15 +1063,10 @@ fn copy_uploaded_link(link: &str, requested: bool) -> (bool, Option<String>) {
 }
 
 const fn job_source_stage(source: &JobSource) -> FailureStage {
-    match source {
-        JobSource::File(_)
-        | JobSource::ExistingLocal(_)
-        | JobSource::History(_)
-        | JobSource::Clipboard
-        | JobSource::AsItIs { .. } => FailureStage::Source,
-        JobSource::Prepared { .. }
-        | JobSource::RegionCapture { .. }
-        | JobSource::Recording { .. } => FailureStage::Capture,
+    if source.is_new_capture() {
+        FailureStage::Capture
+    } else {
+        FailureStage::Source
     }
 }
 
@@ -1271,25 +1280,41 @@ fn prepare_job_source(source: JobSource) -> Result<PreparedSource> {
     }
 }
 
-fn persist_history_entry(
-    entry: &mut HistoryEntry,
-    original: Option<&HistoryEntry>,
-) -> Option<String> {
-    PlatformStorage::open()
-        .and_then(|storage| record(&storage, entry, original))
-        .err()
-        .map(|error| format!("History entry could not be saved: {error:#}"))
+/// How a job writes its records, see [`JobCallbacks::persist_history`].
+///
+/// The first record of a new capture follows its file at once, however late that was saved.
+/// If it could not be stored, the next one comes after the upload.
+/// Another capture can have the name of the file by then, so that one takes the path from nobody.
+pub(super) fn history_writer<S>(
+    source: &JobSource,
+    mut open: S,
+) -> impl FnMut(&mut HistoryEntry, Option<&HistoryEntry>) -> Option<String> + use<S>
+where
+    S: FnMut() -> Result<PlatformStorage>,
+{
+    let mut is_new = source.is_new_capture();
+
+    move |entry, original| {
+        let is_new = std::mem::take(&mut is_new);
+
+        open()
+            .and_then(|storage| record(&storage, entry, original, is_new))
+            .err()
+            .map(|error| format!("History entry could not be saved: {error:#}"))
+    }
 }
 
 /// Add a record, or change the one that the job began with.
-pub(super) fn record(
+fn record(
     storage: &PlatformStorage,
     entry: &mut HistoryEntry,
     original: Option<&HistoryEntry>,
+    is_new: bool,
 ) -> Result<()> {
     match original {
         Some(_) if entry.is_unanswered() => storage.mark_unanswered(entry),
         Some(original) => storage.complete_history_upload(original, entry),
+        None if is_new => storage.insert_new_capture(entry).map(|id| entry.id = id),
         None => storage.insert_history(entry).map(|id| entry.id = id),
     }
 }

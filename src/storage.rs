@@ -241,31 +241,36 @@ impl PlatformStorage {
     ///
     /// Returns an error when the entry cannot be represented or committed.
     pub fn insert_history(&self, entry: &HistoryEntry) -> Result<i64> {
-        let size_bytes = i64::try_from(entry.size_bytes)
-            .context("upload size exceeds SQLite's integer range")?;
+        insert_record(&self.connection.borrow(), entry)
+    }
 
-        self.connection
-            .borrow()
-            .execute(
-                "INSERT INTO upload_history
-                 (created_at, original_name, size_bytes, link, delete_url, expires_at, local_path,
-                  uploaded_at, link_ends_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    entry.created_at,
-                    entry.filename,
-                    size_bytes,
-                    entry.link,
-                    entry.delete_url,
-                    entry.expires_at,
-                    entry.local_path,
-                    entry.uploaded_at,
-                    entry.link_ends_at()
-                ],
-            )
-            .or_locked("failed to append upload history")?;
+    /// Insert the first record of a file that `ShareR` has just created.
+    ///
+    /// Its name was free, so the file of every record with this path is gone.
+    /// These records lose the path, or they would offer and delete the new file as their own.
+    /// So nothing slow may come in between: later, the path can belong to a newer capture.
+    /// Everything else about them stays, above all the deletion link.
+    /// A second upload of a file is no new capture, and shares the path with the first one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the entry cannot be represented or committed. Nothing changes then.
+    pub fn insert_new_capture(&self, entry: &HistoryEntry) -> Result<i64> {
+        const FAILURE: &str = "failed to append upload history";
 
-        Ok(self.connection.borrow().last_insert_rowid())
+        let connection = self.connection.borrow();
+        let transaction = connection.unchecked_transaction().or_locked(FAILURE)?;
+
+        // A capture that was only uploaded has no path, like many other records.
+        if !entry.local_path.is_empty() {
+            forget_path(&transaction, &entry.local_path).or_locked(FAILURE)?;
+        }
+
+        let id = insert_record(&transaction, entry)?;
+
+        transaction.commit().or_locked(FAILURE)?;
+
+        Ok(id)
     }
 
     /// Read a history record before starting an action on its local file.
@@ -291,6 +296,7 @@ impl PlatformStorage {
     /// This avoids overwriting another row or losing returned deletion links.
     /// A record whose file disappeared during the upload is still the same record.
     /// It gets its path back, because only a look at the disk tells whether the file is gone.
+    /// If another record has the path by now, the file there is a newer capture.
     /// Files on disk are never changed.
     ///
     /// # Errors
@@ -319,7 +325,11 @@ impl PlatformStorage {
             .execute(
                 "UPDATE upload_history
              SET original_name = ?1, size_bytes = ?2, link = ?3, delete_url = ?4, expires_at = ?5,
-                 uploaded_at = ?13, local_path = ?12, link_ends_at = ?14
+                 uploaded_at = ?13, link_ends_at = ?14,
+                 local_path = CASE
+                     WHEN local_path = ''
+                         AND EXISTS (SELECT 1 FROM upload_history WHERE local_path = ?12)
+                     THEN '' ELSE ?12 END
              WHERE id = ?6 AND created_at = ?7 AND original_name = ?8 AND size_bytes = ?9
                AND link = '' AND delete_url = ?10 AND expires_at = ?11
                AND local_path IN (?12, '')",
@@ -347,6 +357,11 @@ impl PlatformStorage {
         } else {
             uploaded.id = original.id;
             uploaded.created_at = original.created_at;
+
+            // The link is stored, so it does not matter if this cannot be read.
+            if let Ok(Some(stored)) = self.history_entry(original.id) {
+                uploaded.local_path = stored.local_path;
+            }
         }
 
         Ok(())
@@ -517,6 +532,7 @@ impl PlatformStorage {
     ///
     /// A record that knows an upload loses the path and keeps everything else.
     /// Nothing is left of the others, see [`HistoryEntry::knows_an_upload`].
+    /// Only [`Self::insert_new_capture`] takes a path away as well, because its file is there now.
     /// Nothing else may do this: a file that cannot be found can come back with its drive.
     ///
     /// # Errors
@@ -540,12 +556,7 @@ impl PlatformStorage {
             })
             .or_locked(FAILURE)?;
 
-        transaction
-            .execute(
-                "UPDATE upload_history SET local_path = '' WHERE local_path = ?1",
-                [local_path],
-            )
-            .or_locked(FAILURE)?;
+        forget_path(&transaction, local_path).or_locked(FAILURE)?;
         transaction.commit().or_locked(FAILURE)?;
 
         Ok(removed)
@@ -586,6 +597,41 @@ impl PlatformStorage {
 
         Ok(())
     }
+}
+
+fn insert_record(connection: &Connection, entry: &HistoryEntry) -> Result<i64> {
+    let size_bytes =
+        i64::try_from(entry.size_bytes).context("upload size exceeds SQLite's integer range")?;
+
+    connection
+        .execute(
+            "INSERT INTO upload_history
+             (created_at, original_name, size_bytes, link, delete_url, expires_at, local_path,
+              uploaded_at, link_ends_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                entry.created_at,
+                entry.filename,
+                size_bytes,
+                entry.link,
+                entry.delete_url,
+                entry.expires_at,
+                entry.local_path,
+                entry.uploaded_at,
+                entry.link_ends_at()
+            ],
+        )
+        .or_locked("failed to append upload history")?;
+
+    Ok(connection.last_insert_rowid())
+}
+
+/// Take a path away from every record that has it. Everything else about them stays.
+fn forget_path(connection: &Connection, local_path: &str) -> rusqlite::Result<usize> {
+    connection.execute(
+        "UPDATE upload_history SET local_path = '' WHERE local_path = ?1",
+        [local_path],
+    )
 }
 
 /// The moments from the first to the last day that a search names. Mostly there are none.

@@ -57,12 +57,12 @@ impl Promise {
         }
     }
 
-    /// The consequence on one short line: "Public on Uguu, 3 hours".
+    /// The consequence on one short line: "Public on Litterbox, 3 days".
     pub(crate) fn consequence(&self, host: &str) -> SharedString {
         format!("Public on {}", self.host_and_time(host)).into()
     }
 
-    /// The same as part of a sentence: "Uguu, 3 hours".
+    /// The same as part of a sentence: "Litterbox, 3 days".
     pub(crate) fn host_and_time(&self, host: &str) -> String {
         match self {
             Self::After(time) => format!("{host}, {time}"),
@@ -504,8 +504,8 @@ mod tests {
             |kind, seconds| Promise::of_uploader(kind, seconds, LitterboxRetention::TwelveHours);
 
         assert_eq!(
-            promise(UploaderKind::Uguu, 0).consequence("Uguu"),
-            "Public on Uguu, 3 hours"
+            promise(UploaderKind::Litterbox, 0).consequence("Litterbox"),
+            "Public on Litterbox, 12 hours"
         );
         assert_eq!(
             promise(UploaderKind::Litterbox, 0).sentence(),
@@ -516,8 +516,8 @@ mod tests {
         // Before the upload there is no link, so no sentence may speak as if somebody had it.
         for (promise, audience) in [
             (
-                promise(UploaderKind::Uguu, 0),
-                "Creates a link that anyone can open for 3\u{a0}hours.",
+                promise(UploaderKind::Litterbox, 0),
+                "Creates a link that anyone can open for 12\u{a0}hours.",
             ),
             (
                 promise(UploaderKind::Pixeldrain, 0),

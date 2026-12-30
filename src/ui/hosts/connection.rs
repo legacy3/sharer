@@ -656,13 +656,20 @@ mod tests {
     #[test]
     fn a_retired_host_can_only_be_replaced() {
         let credentials = ProviderCredentials::default();
-        let retired = Connection {
-            kind: Some(UploaderKind::Vgy),
-            ..connection(&credentials)
-        };
 
-        assert_eq!(field(&retired), None);
-        assert!(retired.problem().unwrap().words.contains("another host"));
+        for kind in [
+            UploaderKind::Vgy,
+            UploaderKind::Uguu,
+            UploaderKind::TransferSh,
+        ] {
+            let retired = Connection {
+                kind: Some(kind),
+                ..connection(&credentials)
+            };
+
+            assert_eq!(field(&retired), None);
+            assert!(retired.problem().unwrap().words.contains("another host"));
+        }
     }
 
     #[test]

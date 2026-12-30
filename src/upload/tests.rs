@@ -128,7 +128,11 @@ fn small_payload() -> UploadPayload {
 
 #[test]
 fn retired_providers_report_the_removal_reason_before_credentials_or_network_setup() {
-    for kind in [UploaderKind::Vgy, UploaderKind::TransferSh] {
+    for kind in [
+        UploaderKind::Vgy,
+        UploaderKind::Uguu,
+        UploaderKind::TransferSh,
+    ] {
         let target = UploadTarget {
             kind,
             ..UploadTarget::default()
@@ -1271,7 +1275,6 @@ fn generated_reader_is_rewound_after_each_local_copy() {
 #[test]
 fn a_receipt_without_an_end_says_what_the_host_promises() {
     for (kind, words) in [
-        (UploaderKind::Uguu, "3 hours (host policy)"),
         (UploaderKind::Litterbox, "12 hours (requested)"),
         (UploaderKind::Catbox, "2 years without access"),
     ] {

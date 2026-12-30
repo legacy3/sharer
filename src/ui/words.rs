@@ -474,7 +474,7 @@ mod tests {
 
     #[test]
     fn numbers_stay_beside_their_units() {
-        assert_eq!(together("Uguu, 3 hours"), "Uguu, 3\u{a0}hours");
+        assert_eq!(together("Litterbox, 3 days"), "Litterbox, 3\u{a0}days");
         assert_eq!(together("for 1 min 30 s"), "for 1\u{a0}min 30\u{a0}s");
     }
 

@@ -325,11 +325,11 @@ fn the_destination_can_be_changed_while_a_job_runs(cx: &mut TestAppContext) {
 
     app.change(|desktop| desktop.state.work = uploading());
     app.click("destination");
-    app.click_label("Upload right away: public on Uguu, 3 hours");
+    app.click_label("Upload right away: public on Litterbox, 3 days");
 
     let label = app.find("destination").label().map(ToOwned::to_owned);
 
-    assert_eq!(label.as_deref(), Some("New captures: public on Uguu"));
+    assert_eq!(label.as_deref(), Some("New captures: public on Litterbox"));
 }
 
 #[gpui_kit::test]
@@ -375,7 +375,7 @@ fn a_host_that_is_not_set_up_is_not_called_public(cx: &mut TestAppContext) {
     let mut app = TestApp::open(cx);
     let test = &app.test;
 
-    app.cx.update(|cx| test.retire_host(cx));
+    app.cx.update(|cx| test.retire_host(UploaderKind::Uguu, cx));
 
     // A small window shows less of the name, and a screen reader says all of it.
     for width in [1000., 640.] {
@@ -452,7 +452,7 @@ fn files_above_the_page_learn_what_dropping_them_does(cx: &mut TestAppContext) {
 
     assert!(!app.shows(CURTAIN));
     enter(&mut app, on_page, 1);
-    assert!(curtain(&mut app).starts_with("Drop to upload to Uguu."));
+    assert!(curtain(&mut app).starts_with("Drop to upload to Litterbox."));
 
     // Several at once are refused, and that is said before somebody lets go of them.
     leave(&mut app);

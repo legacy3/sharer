@@ -516,7 +516,7 @@ mod tests {
 
     fn with_link(expires_at: &str) -> (Fixture, HistoryEntry) {
         let mut fixture = Fixture::with_config(|config| {
-            config.uploader_kind = UploaderKind::Uguu;
+            config.uploader_kind = UploaderKind::Litterbox;
         });
         let path = fixture.directory.path().join("invoice.png");
 

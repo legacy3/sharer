@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use sharer::presentation::by_system;
+use sharer::{presentation::by_system, storage::monthly_capture_directory};
 
 use super::*;
 use crate::{
@@ -200,6 +200,77 @@ fn a_recording_that_cannot_be_copied_is_moved_once_its_upload_is_over() {
         assert_eq!(result.refused_folder, None);
         assert!(!result.was_rescued, "it was to be saved in any case");
         assert!(!draft.exists());
+    }
+}
+
+/// The earlier file was taken away outside of `ShareR`, so its name was free again.
+#[test]
+fn a_new_capture_is_the_only_one_with_its_path_however_late_it_is_saved() {
+    const REFUSED: (&str, &str) = ("500 Internal Server Error", "sorry");
+
+    // A recording with such a name is only moved once its upload is over, see above.
+    let draft = format!("{}.recording.webp", "a".repeat(235));
+
+    for (name, is_saved, answer) in [
+        ("capture.png", true, None),
+        ("capture.png", true, Some(("200 OK", LINK))),
+        ("capture.png", false, Some(REFUSED)),
+        ("recording.webp", true, Some(("200 OK", LINK))),
+        ("recording.webp", true, Some(REFUSED)),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = PlatformStorage::open_in(directory.path()).unwrap();
+        let folder = directory.path().join("captures");
+        let path = monthly_capture_directory(&folder).join(name);
+        let mut earlier = HistoryEntry {
+            uploaded_at: 1,
+            link: "https://public.example/earlier".to_owned(),
+            delete_url: "https://public.example/delete/earlier".to_owned(),
+            ..HistoryEntry::local(name.to_owned(), 7, &path)
+        };
+
+        earlier.id = storage.insert_history(&earlier).unwrap();
+        let (endpoint, server) = answer
+            .map(|(status, body)| fake_upload_server(status, body))
+            .unzip();
+        let job = if name == "recording.webp" {
+            recorded(
+                &directory.path().join(&draft),
+                &folder,
+                endpoint.as_deref().unwrap(),
+            )
+        } else {
+            capture(is_saved.then_some(folder.as_path()), endpoint.as_deref())
+        };
+        let persist_history =
+            history_writer(&job.source, || PlatformStorage::open_in(directory.path()));
+        let result = process_job_with_history(
+            job,
+            &Arc::new(UploadProgress::new()),
+            JobCallbacks {
+                refuges: std::slice::from_ref(&folder),
+                ..callbacks(persist_history)
+            },
+        )
+        .unwrap();
+
+        if let Some(server) = server {
+            server.join().unwrap();
+        }
+
+        assert_eq!(result.history_warning, None);
+        assert_eq!(result.local_copy, Some(path));
+        assert_eq!(
+            storage.history_entry(result.entry.id).unwrap(),
+            Some(result.entry)
+        );
+        assert_eq!(
+            storage.history_entry(earlier.id).unwrap(),
+            Some(HistoryEntry {
+                local_path: String::new(),
+                ..earlier
+            })
+        );
     }
 }
 

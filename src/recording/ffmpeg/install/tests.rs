@@ -19,7 +19,11 @@ fn archive(entries: &[(&str, &[u8])]) -> Cursor<Vec<u8>> {
 fn download_source_matches_each_shipped_platform_and_architecture() {
     let windows = source_for("windows", "x86_64").unwrap();
 
-    assert!(windows.archive_url.starts_with("https://www.gyan.dev/"));
+    assert!(
+        windows
+            .archive_url
+            .starts_with("https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/")
+    );
 
     for (os, architecture, path) in [
         ("linux", "x86_64", "/linux/amd64/"),

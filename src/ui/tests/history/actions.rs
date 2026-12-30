@@ -609,7 +609,10 @@ fn a_failed_upload_is_seen_in_the_row_until_it_is_tried_again(cx: &mut TestAppCo
     let ids = open(&mut app, &records);
     let row = at("history-row", ids[0]);
 
-    assert_eq!(app.find("upload-result").label(), Some("Upload to Uguu"));
+    assert_eq!(
+        app.find("upload-result").label(),
+        Some("Upload to Litterbox")
+    );
 
     app.change(|desktop| {
         let failure = Failure::new(FailureStage::Upload, "the host is asleep");

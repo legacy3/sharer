@@ -32,7 +32,7 @@ const PREVIOUS_DELETION: &str = "https://delete.example/previous-private-capabil
 
 /// The latest capture was saved on this computer and is listed in the history.
 fn local_capture(bytes: &[u8]) -> (Fixture, HistoryEntry) {
-    let mut fixture = Fixture::with_config(|config| config.uploader_kind = UploaderKind::Uguu);
+    let mut fixture = Fixture::with_config(|config| config.uploader_kind = UploaderKind::Litterbox);
     let entry = local_history_file(
         fixture.directory.path(),
         &fixture.open_storage(),
@@ -137,7 +137,7 @@ fn latest_upload_reuses_history_and_honors_busy_onboarding_and_invalid_settings(
     assert!(refusal(&fixture).contains("Finish setting up the upload host in Settings"));
     assert_eq!(fixture.desktop.state.latest.outcome.headline, SAVED);
 
-    choose_uploader(&mut fixture, UploaderKind::Uguu);
+    choose_uploader(&mut fixture, UploaderKind::Litterbox);
     fixture.desktop.upload(CaptureTarget::Latest);
     let job = fixture.jobs.try_recv().unwrap();
     let JobSource::History(uploading) = job.source else {
@@ -145,7 +145,7 @@ fn latest_upload_reuses_history_and_honors_busy_onboarding_and_invalid_settings(
     };
 
     assert_eq!(uploading, entry);
-    assert_eq!(job.upload.unwrap().uploader.kind, UploaderKind::Uguu);
+    assert_eq!(job.upload.unwrap().uploader.kind, UploaderKind::Litterbox);
     assert!(fixture.desktop.state.work.is_uploading());
     assert_eq!(fixture.desktop.state.notice, None);
     assert_eq!(entry_count(&fixture.desktop.storage), 1);
@@ -562,7 +562,7 @@ fn failed_new_attempt_preserves_unsaved_previous_receipt() {
     assert_eq!(fixture.desktop.state.work, Work::Idle);
     assert_unsaved_upload_is_previous(&fixture, &entry);
 
-    choose_uploader(&mut fixture, UploaderKind::Uguu);
+    choose_uploader(&mut fixture, UploaderKind::Litterbox);
     fixture.desktop.upload_clipboard();
     fixture.fail_job(FailureStage::UploadCancelled, "New upload canceled");
     assert_eq!(fixture.desktop.state.status.headline, "Upload canceled");

@@ -332,7 +332,7 @@ if [[ ! -e "$work_dir/tray-ready" ]]; then
 fi
 
 export SHARER_CONFIG_DIR="$XDG_CONFIG_HOME/sharer"
-"$binary" --init uguu >/dev/null
+"$binary" --init litterbox >/dev/null
 database="$SHARER_CONFIG_DIR/sharer.sqlite3"
 capture_directory="$HOME/Pictures/ShareR"
 sample_directory="$capture_directory/$(date +%Y-%m)"
@@ -372,7 +372,7 @@ DELETE FROM upload_history;
 -- An ended link, one without a known end, one that still works, and a local file.
 INSERT INTO upload_history (created_at, uploaded_at, original_name, size_bytes, link, delete_url, expires_at, local_path)
 VALUES
-    (strftime('%s', 'now') - 180000, strftime('%s', 'now') - 180000, 'capture-hdr.jpg', 7340032, 'https://files.example/capture-hdr.jpg', '', '3 hours (host policy)', ''),
+    (strftime('%s', 'now') - 180000, strftime('%s', 'now') - 180000, 'capture-hdr.jpg', 7340032, 'https://files.example/capture-hdr.jpg', '', '1 hour (requested)', ''),
     (strftime('%s', 'now') - 93600, strftime('%s', 'now') - 93600, 'release-notes.pdf', 2411725, 'https://files.example/release-notes.pdf', 'https://files.example/private-delete/fixture-only', 'managed by Custom', ''),
     (strftime('%s', 'now') - 7200, strftime('%s', 'now') - 7200, 'color-study.png', $(stat -c %s "$sample_directory/color-study.png"), 'https://files.example/color-study.png', '', '72 hours (requested)', '$sample_directory_sql/color-study.png'),
     (strftime('%s', 'now') - 3600, 0, 'route-map.png', $(stat -c %s "$sample_directory/route-map.png"), '', '', '', '$sample_directory_sql/route-map.png');

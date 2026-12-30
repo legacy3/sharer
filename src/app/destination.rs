@@ -90,7 +90,7 @@ mod tests {
     #[test]
     fn switching_the_destination_is_saved_and_never_leaves_captures_without_a_place() {
         let mut fixture = Fixture::with_config(|config| {
-            config.uploader_kind = UploaderKind::Uguu;
+            config.uploader_kind = UploaderKind::Litterbox;
             config.behavior.auto_upload_captures = true;
             config.behavior.save_captures = false;
         });
@@ -110,7 +110,7 @@ mod tests {
     #[test]
     fn an_unsaved_draft_is_neither_saved_nor_lost_by_switching_the_destination() {
         let mut fixture = Fixture::with_config(|config| {
-            config.uploader_kind = UploaderKind::Uguu;
+            config.uploader_kind = UploaderKind::Litterbox;
         });
 
         fixture
@@ -141,7 +141,7 @@ mod tests {
     #[test]
     fn the_next_destination_can_be_chosen_while_a_job_runs() {
         let mut fixture = Fixture::with_config(|config| {
-            config.uploader_kind = UploaderKind::Uguu;
+            config.uploader_kind = UploaderKind::Litterbox;
         });
 
         fixture.desktop.capture_screen();
@@ -158,7 +158,7 @@ mod tests {
     #[test]
     fn a_choice_that_cannot_be_saved_leaves_the_status_to_the_running_job() {
         let mut fixture = Fixture::with_config(|config| {
-            config.uploader_kind = UploaderKind::Uguu;
+            config.uploader_kind = UploaderKind::Litterbox;
         });
 
         fixture.desktop.capture_screen();
@@ -198,7 +198,7 @@ mod tests {
     #[test]
     fn several_dropped_files_are_refused_with_a_reason() {
         let mut fixture = Fixture::with_config(|config| {
-            config.uploader_kind = UploaderKind::Uguu;
+            config.uploader_kind = UploaderKind::Litterbox;
         });
         let files = ["a.txt", "b.txt"].map(PathBuf::from);
 

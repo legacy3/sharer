@@ -70,6 +70,8 @@ pub(super) struct Answers {
     /// The fields for a header are open although it is empty.
     shows_header: bool,
     /// The host that "Upload every capture" stands for.
+    ///
+    /// One that has closed stays here. No other host is suggested for it, so one has to be chosen.
     pub suggested: UploaderKind,
     /// What opens at the moment. It is cleared as soon as all of it is in view.
     pursuit: Rc<Cell<Option<Pursuit>>>,
@@ -101,7 +103,6 @@ pub(super) enum Opening {
 }
 
 impl Answers {
-    /// `suggested` is the host of the saved configuration, which may have closed since.
     pub(super) fn new(suggested: UploaderKind, cx: &mut Context<SetupView>) -> Self {
         Self {
             cards: [cx.focus_handle(), cx.focus_handle()],
@@ -110,13 +111,13 @@ impl Answers {
             shows_all: false,
             shows_header: false,
             pursuit: Rc::default(),
-            suggested: or_default(suggested),
+            suggested,
         }
     }
 
     /// The controller has filled its draft anew. Nothing of the last one is suggested or open.
     pub(super) fn begin(&mut self, suggested: UploaderKind) {
-        self.suggested = or_default(suggested);
+        self.suggested = suggested;
         self.shows_all = false;
         self.shows_header = false;
         self.pursuit.set(None);
@@ -244,7 +245,7 @@ impl SetupView {
             .aria_size_of_set(self.answers.cards.len())
             .on_key_down(cx.listener(Self::walk_cards))
             .items_stretch()
-            .mt(px(18.))
+            .mt(px(16.))
             .gap(px(8.))
             .child(here)
             .child(upload)
@@ -326,7 +327,7 @@ impl SetupView {
         v_flex()
             .relative()
             .items_stretch()
-            .mt(px(12.))
+            .mt(px(10.))
             .px(LINE + INSET)
             .child(row)
             .children(error)
@@ -373,7 +374,7 @@ impl SetupView {
             .aria_size_of_set(listed.len())
             .on_key_down(cx.listener(Self::walk_hosts))
             .items_stretch()
-            .mt(px(6.))
+            .mt(px(4.))
             .children(first)
             .children(others);
         let button = (!shows_all).then(|| {
@@ -395,7 +396,7 @@ impl SetupView {
 
         v_flex()
             .items_stretch()
-            .pt(px(20.))
+            .pt(px(16.))
             .child(heading)
             .child(div().t_small().text_color(t.ink_2).child(remark))
             .children(self.closed_host(cx))
@@ -532,7 +533,7 @@ impl SetupView {
                 .pl(INSET + MARK + GAP)
                 .pr(INSET)
                 .pt(px(2.))
-                .pb(px(12.))
+                .pb(px(10.))
                 .child(self.host_details(kind, &connection, window, cx))
                 .into_any_element();
 
@@ -583,8 +584,12 @@ impl SetupView {
     ) -> Div {
         let host = facts(kind);
         // What the own server accepts is known to its owner.
-        let limits = (kind != UploaderKind::Custom)
-            .then(|| text(host.limits()).t_small().text_color(cx.tk().ink_2));
+        let limits = (kind != UploaderKind::Custom).then(|| {
+            text(host.limits())
+                .mb(px(-4.))
+                .t_small()
+                .text_color(cx.tk().ink_2)
+        });
         let fields = match kind {
             UploaderKind::Litterbox => {
                 let times = choices::litterbox_time(
@@ -700,16 +705,19 @@ fn revealed(is_open: bool, share: f32) -> Option<f32> {
 /// To upload them is the consent. A host that is chosen later changes nothing about it.
 fn decide(uploads: bool, suggested: UploaderKind, cx: &mut App) {
     shell::act(cx, |desktop| {
-        let is_answered = desktop.state.wizard.draft.behavior.auto_upload_captures == uploads;
+        let wizard = &desktop.state.wizard;
+        let is_answered = wizard.draft.behavior.auto_upload_captures == uploads;
+        let provider = uploads.then_some(suggested);
 
         // It is no new answer, so the host that was chosen for the button "Upload" stays.
         // One that still lacks something is given up, because this is the way on without it.
-        if is_answered && desktop.setup_result().is_some() {
+        // Where nothing would change, what was just said about the host stays as well.
+        if is_answered && (wizard.provider == provider || desktop.setup_result().is_some()) {
             return;
         }
 
         desktop.edit_wizard(|wizard| {
-            wizard.provider = uploads.then_some(suggested);
+            wizard.provider = provider;
             wizard.draft.behavior.auto_upload_captures = uploads;
         });
     });
@@ -724,15 +732,6 @@ fn choose_host(kind: UploaderKind, cx: &mut App) {
 /// A quiet line whose icon stands on the edge of the fields.
 fn in_line(button: Button) -> Div {
     div().flex().child(button.ml(-layout::OUTSET))
-}
-
-/// A host that has closed since is not suggested any more.
-pub(super) fn or_default(host: UploaderKind) -> UploaderKind {
-    if host.is_available() {
-        host
-    } else {
-        UploaderKind::default()
-    }
 }
 
 /// One of the two large answers, on a surface that shows whether it is chosen.

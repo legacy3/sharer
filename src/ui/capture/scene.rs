@@ -50,7 +50,10 @@ pub(in crate::ui) fn idle(desktop: &Desktop, aim: Option<Aim>) -> Scene {
     let invitation = Invitation {
         title: invitation(desktop.state.abilities).into(),
         shortcut: words::shortcut(desktop, ShortcutSlot::Region),
-        detail: if can_upload {
+        detail: if let Some(missing) = super::deck::missing_destination(desktop) {
+            // A click would do nothing either.
+            missing
+        } else if can_upload {
             let host = words::host(desktop.config());
 
             format!("Click here, or drop a file to upload it to {host}").into()

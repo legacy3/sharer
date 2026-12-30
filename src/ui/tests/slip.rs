@@ -57,7 +57,7 @@ fn slip(app: &mut TestApp<'_>) -> Option<Slip> {
 #[gpui_kit::test]
 fn a_saved_capture_offers_what_people_do_next(cx: &mut TestAppContext) {
     let mut app = TestApp::open_with(cx, |config| {
-        config.uploader_kind = UploaderKind::Uguu;
+        config.uploader_kind = UploaderKind::Litterbox;
     });
 
     app.slip(saved);
@@ -68,7 +68,7 @@ fn a_saved_capture_offers_what_people_do_next(cx: &mut TestAppContext) {
     );
     assert_eq!(app.find("slip-copy").label(), Some("Copy image"));
     assert_eq!(app.find("slip-open").label(), Some("Open"));
-    assert_eq!(app.find("slip-upload").label(), Some("Upload to Uguu"));
+    assert_eq!(app.find("slip-upload").label(), Some("Upload to Litterbox"));
 
     app.click("slip-body");
     assert_eq!(slip(&mut app), None);
@@ -424,7 +424,7 @@ fn spoken(app: &mut TestApp<'_>) -> String {
 #[gpui_kit::test]
 fn a_failed_upload_stays_until_somebody_has_seen_it(cx: &mut TestAppContext) {
     let mut app = TestApp::open_with(cx, |config| {
-        config.uploader_kind = UploaderKind::Uguu;
+        config.uploader_kind = UploaderKind::Litterbox;
     });
 
     app.slip(|desktop| {

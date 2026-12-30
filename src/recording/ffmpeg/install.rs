@@ -42,9 +42,10 @@ fn source_for(os: &str, architecture: &str) -> Result<DownloadSource> {
     // Release URLs and vendor checksums are pinned together. Updating ShareR can
     // update this manifest without trusting a mutable upstream download alias.
     let (provider, archive_url, sha256) = match (os, architecture) {
+        // The site of Gyan only has the latest builds. The archive on GitHub keeps them all.
         ("windows", "x86_64") => (
-            "gyan.dev",
-            "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essentials_build.zip",
+            "Gyan on GitHub",
+            "https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-essentials_build.zip",
             "60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba",
         ),
 

@@ -10,7 +10,7 @@ use gpui_kit::{
 
 use sharer::config::AppConfig;
 
-use super::{SetupView, Wish, choice::INSET, destination::or_default, draft::Occasion};
+use super::{SetupView, Wish, choice::INSET, draft::Occasion};
 use crate::{
     app::shell,
     ui::{
@@ -173,12 +173,14 @@ impl SetupView {
     }
 
     /// Choose the host of the button "Upload" without asking for uploads.
+    ///
+    /// One that has closed is not replaced here. The list says so and has nothing chosen.
     fn change_host(&mut self, cx: &mut Context<Self>) {
         if self.is_turning {
             return;
         }
 
-        let host = or_default(self.draft.button);
+        let host = self.draft.button;
 
         self.wish = Some(Wish::OtherHost);
         shell::act(cx, |desktop| {

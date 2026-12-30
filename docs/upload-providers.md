@@ -1,6 +1,6 @@
 # Upload providers
 
-Research reviewed on **22 October 2026**. Limits below describe the services' published policies, not a promise of availability or permanent storage. No user files were uploaded during this review. An anonymous upload means no account is attached to the upload; the host can still receive the uploader's IP address.
+Research reviewed on **22 October 2026**. Limits below describe the services' published policies, not a promise of availability or permanent storage. No user files were uploaded during this review. On **29 December 2026**, only the shutdown of Uguu and the answers of Litterbox and Catbox were looked at again. An anonymous upload means no account is attached to the upload; the host can still receive the uploader's IP address.
 
 ## Choosing a destination
 
@@ -8,30 +8,27 @@ Setup asks first whether captures stay on the PC or are uploaded. Hosts that nee
 
 | Destination | Setup               | File limit                                                          | Retention                                            |
 | ----------- | ------------------- | ------------------------------------------------------------------- | ---------------------------------------------------- |
-| Uguu        | No account or key   | 128 MiB                                                             | 3 hours                                              |
-| Catbox      | No account or key   | 200 MB; GIFs 20 MB                                                  | Anonymous files removed after 2 years without access |
 | Litterbox   | No account or key   | 1 GB, documented by its API client; see verification note below     | Choose 1, 12, 24 or 72 hours                         |
+| Catbox      | No account or key   | 200 MB; GIFs 20 MB                                                  | Anonymous files removed after 2 years without access |
 | Imgur       | Client ID           | Provider help: 50 MB still / 200 MB animated; API limits may differ | Host-managed; no lifetime requested                  |
 | Pixeldrain  | Account and API key | Free plan: 10 GB; paid plans: 100 GB                                | Free plan: 60 days without qualifying access         |
 | s-ul        | Account and API key | No current public numeric limit verified                            | Host-managed; no lifetime requested                  |
 
 For Litterbox, **Delete after** offers 1 hour, 12 hours, 1 day, or 3 days. The default is 3 days. This choice is saved independently of the custom-server lifetime, so switching destinations preserves exact custom values, including zero.
 
-**Ask the server to delete after** applies to your own server. **Never** leaves the lifetime unspecified; the server can still enforce its own retention. It cannot override Uguu's expiry, Catbox's inactivity policy, or another public host's rules.
+**Ask the server to delete after** applies to your own server. **Never** leaves the lifetime unspecified; the server can still enforce its own retention. It cannot override Litterbox's expiry, Catbox's inactivity policy, or another public host's rules.
 
 ## No-account services
 
-**Uguu** publishes a 128 MiB maximum and three-hour retention. Its documented upload API accepts multipart `files[]` at `https://uguu.se/upload`, with optional `output=text`. It accepts general files subject to its content rules. Its FAQ says the upload record includes the IP address until expiry. [Homepage](https://uguu.se/), [API](https://uguu.se/api), [FAQ](https://uguu.se/faq).
+**Litterbox** is Catbox's temporary service. The documented client sends multipart `reqtype=fileupload`, `time=1h`, `12h`, `24h`, or `72h`, and `fileToUpload` to `https://litterbox.catbox.moe/resources/internals/api.php`, then reads a plain URL. ShareR exposes these four durations in both setup and Settings; there is no unlimited option. The client documents a 1 GB limit. [Client source](https://savolae.github.io/catbox/src/catbox/litter.rs.html), [provider tools page](https://litterbox.catbox.moe/tools.php).
 
 **Catbox** publishes a 200 MB limit and a separate 20 MB GIF limit. Its FAQ excludes `.exe`, `.scr`, `.cpl`, `.doc*`, and `.jar`; it also restricts commercial hosting. Anonymous uploads omit `userhash` and submit `reqtype=fileupload` and `fileToUpload` to `https://catbox.moe/user/api.php`. The response is a plain URL. File deletion through the API requires an account hash, so anonymous uploads do not provide a self-service deletion capability in ShareR. [Homepage](https://catbox.moe/), [FAQ](https://catbox.moe/faq.php), [API](https://catbox.moe/tools.php).
 
 Catbox's older FAQ and third-party integrations sometimes still say “forever.” The operator changed this policy effective **6 July 2026**: anonymous files with no access for more than two years are removed. ShareR therefore must not describe anonymous Catbox uploads as unlimited or permanent. [Operator's policy announcement](https://blog.catbox.moe/post/821058172332769280/removing-idle-uploads).
 
-**Litterbox** is Catbox's temporary service. The documented client sends multipart `reqtype=fileupload`, `time=1h`, `12h`, `24h`, or `72h`, and `fileToUpload` to `https://litterbox.catbox.moe/resources/internals/api.php`, then reads a plain URL. ShareR exposes these four durations in both setup and Settings; there is no unlimited option. The client documents a 1 GB limit. [Client source](https://savolae.github.io/catbox/src/catbox/litter.rs.html), [provider tools page](https://litterbox.catbox.moe/tools.php).
+**Verification limits:** Litterbox's pages returned HTTP 403 through the research browser or timed out directly. Its protocol and size limit were checked against the published client implementation, not a successful live upload. Catbox's official FAQ and API documentation were readable through the research browser, although direct requests still timed out. On 29 December 2026, Litterbox answered uploads from one address with HTTP 412 and “No file!” or with an error of its firewall, and the pages of Catbox answered with HTTP 502. Others report the same answers of Litterbox: [on 16 October](https://github.com/terukusu/auto-trading-support-tools/issues/117), when uploads worked again after some hours and one failed the next morning, [on 19 December](https://github.com/pearmini/face-facet/pull/31), and [on 26 December](https://github.com/monkut/hakoake-backend/pull/174), after some days with HTTP 500 since November. None of them knows the cause. Two of them were answered only with HTTP 403 after a few more attempts. These results do not establish global availability or a shutdown.
 
-**Verification limits:** Litterbox's pages returned HTTP 403 through the research browser or timed out directly. Its protocol and size limit were checked against the published client implementation, not a successful live upload. Catbox's official FAQ and API documentation were readable through the research browser, although direct requests still timed out. These results do not establish global availability or a shutdown.
-
-Litterbox returns a URL without an expiry timestamp. ShareR therefore stores the selected duration as requested, and Uguu's three hours as the policy of the host. The end of a link that History shows for them is the time of the upload plus this duration. Catbox and Pixeldrain count from the last access, so ShareR stores that duration without an end; a paid Pixeldrain plan can keep files longer. The numbers are in `src/upload/retention.rs`, and every text takes them from there. A time that your own server returns is shown as it is. None of these is proof that the host deletes every copy at that time.
+Litterbox returns a URL without an expiry timestamp. ShareR therefore stores the selected duration as requested. Older records of Uguu contain its three hours as the policy of the host. The end of a link that History shows for them is the time of the upload plus this duration. Catbox and Pixeldrain count from the last access, so ShareR stores that duration without an end; a paid Pixeldrain plan can keep files longer. The numbers are in `src/upload/retention.rs`, and every text takes them from there. A time that your own server returns is shown as it is. None of these is proof that the host deletes every copy at that time.
 
 ## Services requiring setup
 
@@ -44,6 +41,8 @@ Litterbox returns a URL without an expiry timestamp. ShareR therefore stores the
 **s-ul** remains reachable and asks users to register or log in. It is retained for existing users in the smaller credential-based selection. Current public pages did not establish an upload-size or retention guarantee, so the UI must not invent one. [Service homepage](https://s-ul.eu/), [terms](https://s-ul.eu/terms).
 
 ## Retired choices and compatibility
+
+**Uguu** was shut down by its operator, who wrote on 10 December 2026 that all servers had been shut down and wiped the week before. On 29 December 2026, its domain did not resolve. The operator also warned not to trust the domain if it comes back without an announcement, so ShareR must not send files there again, even if the address answers one day. Uguu kept files for three hours, so all of its links have ended, and History still shows when. [Operator's announcement](https://github.com/nokonoko/Uguu/issues/129).
 
 **transfer.sh's public instance** is unsuitable as a default destination. The maintainer stated that uploads were disabled during an abuse investigation, and the hosted endpoint remained unreachable during this review. This is about the public instance, not the continued existence of the open-source server. [Maintainer's explanation](https://github.com/dutchcoders/transfer.sh/issues/594).
 

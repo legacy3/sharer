@@ -1,3 +1,7 @@
+use std::io;
+
+use sharer::storage::monthly_capture_directory;
+
 use super::*;
 
 fn saved_custom_header() -> AppConfig {
@@ -39,6 +43,34 @@ fn an_address_that_lacks_its_beginning_does_not_bring_its_keys_into_the_error() 
 }
 
 #[test]
+fn a_host_that_closed_is_refused_wherever_it_is_named() {
+    for (name, kind) in [
+        ("vgy", UploaderKind::Vgy),
+        ("uguu", UploaderKind::Uguu),
+        ("transfer.sh", UploaderKind::TransferSh),
+    ] {
+        let saved = AppConfig {
+            uploader_kind: kind,
+            ..AppConfig::default()
+        };
+        let init = Cli::try_parse_from(["ShareR", "--init", name]).unwrap();
+        let once = Cli::try_parse_from(["ShareR", "--uploader", name]).unwrap();
+        let plain = Cli::try_parse_from(["ShareR"]).unwrap();
+
+        for refused in [
+            initialized_upload_target(name, &init, &AppConfig::default()),
+            upload_target_for_command(&once, &AppConfig::default()),
+            upload_target_for_command(&plain, &saved),
+        ] {
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                kind.retirement_message().unwrap()
+            );
+        }
+    }
+}
+
+#[test]
 fn cli_explicit_header_authorizes_the_new_endpoint() {
     let config = saved_custom_header();
     let cli = Cli::try_parse_from([
@@ -72,4 +104,125 @@ fn cli_equivalent_endpoint_keeps_its_authorized_header() {
             .header_value,
         "fake-saved-secret"
     );
+}
+
+/// Take the request of an upload, and do something before the host answers.
+fn answer_after(listener: &std::net::TcpListener, answer: &str, act: impl FnOnce()) {
+    let (mut stream, _) = listener.accept().unwrap();
+    let mut request = Vec::new();
+    let mut chunk = [0_u8; 4_096];
+
+    while !request.ends_with(b"--\r\n") {
+        let read = io::Read::read(&mut stream, &mut chunk).unwrap();
+
+        assert_ne!(read, 0, "the upload ended too early");
+        request.extend_from_slice(&chunk[..read]);
+    }
+
+    act();
+    io::Write::write_all(&mut stream, answer.as_bytes()).unwrap();
+}
+
+/// The file of an earlier one with the same name was taken away outside of `ShareR`.
+#[test]
+fn a_screenshot_is_recorded_before_it_travels_and_learns_how_that_ended() {
+    const LINK: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n\
+        {\"data\":{\"originalName\":\"a\",\"size\":3,\"link\":\"https://files.example/new\",\
+        \"deleteLink\":\"https://files.example/delete/new\",\"expiresAt\":\"\"}}";
+    const REFUSED: &str = "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n";
+
+    for (case, answer) in [
+        ("uploaded", LINK),
+        ("taken away during the upload", LINK),
+        ("not recorded at first", LINK),
+        ("refused by the host", REFUSED),
+        ("not answered", ""),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = PlatformStorage::open_in(directory.path()).unwrap();
+        let folder = directory.path().join("captures");
+        let path = monthly_capture_directory(&folder).join("screenshot.png");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = AppConfig {
+            uploader_kind: UploaderKind::Custom,
+            uploader_url: format!("http://{}/upload", listener.local_addr().unwrap()),
+            capture_directory: folder.to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        };
+        let local = HistoryEntry::local("screenshot.png".to_owned(), 3, &path);
+        let mut earlier = HistoryEntry {
+            uploaded_at: 1,
+            link: "https://files.example/earlier".to_owned(),
+            delete_url: "https://files.example/delete/earlier".to_owned(),
+            ..local.clone()
+        };
+
+        earlier.id = storage.insert_history(&earlier).unwrap();
+
+        if case == "not recorded at first" {
+            rusqlite::Connection::open(directory.path().join("sharer.sqlite3"))
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER refuse_entry BEFORE INSERT ON upload_history
+                     WHEN NEW.link = ''
+                     BEGIN SELECT RAISE(ABORT, 'injected database failure'); END;",
+                )
+                .unwrap();
+        }
+
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                answer_after(&listener, answer, || {
+                    if case == "taken away during the upload" {
+                        PlatformStorage::open_in(directory.path())
+                            .unwrap()
+                            .insert_new_capture(&local)
+                            .unwrap();
+                    }
+                });
+            });
+
+            send(
+                &Cli::try_parse_from(["ShareR", "--screenshot", "--no-copy"]).unwrap(),
+                &storage,
+                &config,
+                &config.upload_target(),
+                UploadPayload::from_bytes(
+                    vec![1, 2, 3],
+                    local.filename.clone(),
+                    "image/png".to_owned(),
+                ),
+                &mut Vec::new(),
+            )
+        });
+        let mut records = storage.history_page(0, 10).unwrap();
+
+        records.sort_by_key(|record| record.id);
+        let paths: Vec<_> = records.iter().map(|record| &*record.local_path).collect();
+        let path = &*local.local_path;
+        let expected = match case {
+            "taken away during the upload" => &["", "", path][..],
+            // Nobody knows any more whose file it is.
+            "not recorded at first" => &[path, path],
+            _ => &["", path],
+        };
+
+        assert_eq!(paths, expected, "{case}");
+        assert_eq!(records[0].link, earlier.link, "{case}");
+        assert_eq!(records[0].delete_url, earlier.delete_url, "{case}");
+        assert_eq!(result.is_ok(), answer == LINK, "{case}: {result:?}");
+        assert_eq!(
+            (&*records[1].link, &*records[1].delete_url),
+            if answer == LINK {
+                (
+                    "https://files.example/new",
+                    "https://files.example/delete/new",
+                )
+            } else {
+                ("", "")
+            },
+            "{case}"
+        );
+        assert_eq!(records[1].is_unanswered(), answer.is_empty(), "{case}");
+    }
 }

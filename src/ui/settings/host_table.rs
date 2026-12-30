@@ -43,7 +43,6 @@ use crate::ui::{
 
 /// In the order of the table.
 pub(super) const HOSTS: [UploaderKind; WITHOUT_ACCOUNT.len() + WITH_CONNECTION.len()] = [
-    UploaderKind::Uguu,
     UploaderKind::Litterbox,
     UploaderKind::Catbox,
     UploaderKind::Imgur,
@@ -362,7 +361,7 @@ fn note(kind: UploaderKind, host: &Facts, connection: &Connection<'_>) -> &'stat
 ///
 /// The own server only gets a wish, and the others count from the last view.
 pub(super) const fn has_fixed_time(kind: UploaderKind) -> bool {
-    matches!(kind, UploaderKind::Uguu | UploaderKind::Litterbox)
+    matches!(kind, UploaderKind::Litterbox)
 }
 
 /// When a link of this length would end: "until 15:06 if uploaded now".

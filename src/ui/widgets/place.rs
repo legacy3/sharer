@@ -111,8 +111,8 @@ mod tests {
             Place::of_new_captures(&config)
         };
 
-        assert_eq!(place(false, UploaderKind::Uguu), Place::Here);
-        assert_eq!(place(true, UploaderKind::Uguu), Place::Public);
+        assert_eq!(place(false, UploaderKind::Litterbox), Place::Here);
+        assert_eq!(place(true, UploaderKind::Litterbox), Place::Public);
         // Its address is missing.
         assert_eq!(place(true, UploaderKind::Custom), Place::NotPublic);
 

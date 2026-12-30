@@ -74,7 +74,7 @@ enum Subject {
     /// A text that goes to a host if the answer is yes.
     Text {
         excerpt: SharedString,
-        /// Where it goes and how large it is, for example "To Uguu, 1.2 KB".
+        /// Where it goes and how large it is, for example "To Litterbox, 1.2 KB".
         facts: SharedString,
     },
     /// A running recording. Its file is kept, so nothing is lost.

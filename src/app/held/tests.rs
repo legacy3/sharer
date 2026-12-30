@@ -14,7 +14,7 @@ use crate::{
         ffmpeg_setup::EncoderEvent,
         job::{
             FailureStage, JobCallbacks, JobResult, JobSource, ProcessedUpload, UploadProgress,
-            process_job_with_history, record,
+            history_writer, process_job_with_history,
         },
         quitting::Quitting,
         region::RegionRequest,
@@ -139,16 +139,13 @@ fn destination(fixture: &Fixture) -> (Option<String>, Option<PathBuf>) {
 fn work_off(fixture: &mut Fixture) -> HistoryEntry {
     let job = fixture.jobs.try_recv().unwrap();
     let storage = fixture.open_storage();
+    let persist_history = history_writer(&job.source, || Ok(fixture.open_storage()));
     let result = process_job_with_history(
         job,
         &Arc::new(UploadProgress::new()),
         JobCallbacks {
             refuges: &[],
-            persist_history: |entry: &mut HistoryEntry, original: Option<&HistoryEntry>| {
-                record(&storage, entry, original)
-                    .err()
-                    .map(|error| format!("{error:#}"))
-            },
+            persist_history,
             capture_complete: || {},
             file_ready: |_, _| {},
         },
@@ -223,7 +220,10 @@ fn a_second_attempt_uploads_only_what_still_goes_to_the_same_host() {
             true,
         ),
         (|config| config.behavior.auto_upload_captures = false, false),
-        (|config| config.uploader_kind = UploaderKind::Uguu, false),
+        (
+            |config| config.uploader_kind = UploaderKind::Litterbox,
+            false,
+        ),
     ];
 
     for (index, (change, is_uploaded)) in changes.into_iter().enumerate() {
@@ -790,7 +790,7 @@ fn a_held_capture_that_the_host_may_have_is_recorded_as_perhaps_public() {
         },
         // Uploads go somewhere else by now, so a click only saves it as well.
         |fixture| {
-            fixture.desktop.config.uploader_kind = UploaderKind::Uguu;
+            fixture.desktop.config.uploader_kind = UploaderKind::Litterbox;
             fixture.desktop.retry_held();
         },
     ];

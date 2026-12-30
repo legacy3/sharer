@@ -26,24 +26,24 @@ fn saved_capture(fixture: &Fixture) -> JobResult {
     }
 }
 
-/// Do the job that the interface has sent, as the worker does it, with the real history.
-fn work_off(fixture: &mut Fixture) {
-    let storage = fixture.open_storage();
+/// Do a job as the worker does it, with the real history.
+fn worked_off(fixture: &Fixture, job: Job) -> ProcessedUpload {
+    let persist_history = history_writer(&job.source, || Ok(fixture.open_storage()));
     let result = process_job_with_history(
-        receive_job(&fixture.jobs, false).unwrap(),
+        job,
         &Arc::new(UploadProgress::new()),
-        JobCallbacks {
-            refuges: &[],
-            persist_history: |entry: &mut HistoryEntry, original: Option<&HistoryEntry>| {
-                record(&storage, entry, original).unwrap();
-
-                None
-            },
-            capture_complete: || {},
-            file_ready: |_, _| {},
-        },
+        callbacks(persist_history),
     )
     .unwrap();
+
+    assert_eq!(result.history_warning, None);
+    result
+}
+
+/// Do the job that the interface has sent, and show its result.
+fn work_off(fixture: &mut Fixture) {
+    let job = receive_job(&fixture.jobs, false).unwrap();
+    let result = worked_off(fixture, job);
 
     finish_upload(&mut fixture.desktop, result);
     fixture.desktop.wait_for_history();
@@ -211,6 +211,109 @@ fn a_new_capture_is_in_the_history_before_it_travels() {
     assert_eq!(result.entry.local_path, announced.local_path);
     assert_eq!(result.entry.link, "https://public.example/capture");
     assert_eq!(entry_count(&storage), 1);
+}
+
+/// Somebody took the first file away outside of `ShareR`, so its name was free again.
+#[test]
+fn an_old_record_does_not_offer_a_new_capture_with_the_same_name() {
+    for travels in [false, true] {
+        let mut fixture = Fixture::new();
+        let storage = fixture.open_storage();
+        let folder = fixture.directory.path().join("captures");
+        let capture = || Job {
+            upload: None,
+            ..prepared_capture(
+                &folder,
+                custom_upload(String::new()),
+                Arc::new(UploadCancellation::new()),
+            )
+        };
+        let first = worked_off(&fixture, capture()).entry;
+        let mut old = HistoryEntry {
+            link: PREVIOUS_LINK.to_owned(),
+            delete_url: "https://public.example/delete/previous".to_owned(),
+            uploaded_at: 1,
+            ..first.clone()
+        };
+
+        storage.complete_history_upload(&first, &mut old).unwrap();
+        show_history(&mut fixture.desktop);
+        take_away(&old.local_path);
+        let result = worked_off(&fixture, capture());
+        let new = result.entry.clone();
+
+        assert_eq!(new.local_path, old.local_path);
+        finish_job(
+            &mut fixture.desktop,
+            if travels {
+                JobResult::FileReady {
+                    file: JobFile::default(),
+                    saved: Some(Box::new(new.clone())),
+                }
+            } else {
+                JobResult::Success(Box::new(result))
+            },
+        );
+
+        let desktop = &mut fixture.desktop;
+
+        assert!(desktop.state.history.is_checking());
+
+        for moment in ["before the page is loaded again", "after that"] {
+            let row = row(desktop, &old);
+
+            assert!(!row.has_local_file(), "{moment}");
+            assert_eq!(row.link, old.link);
+            assert_eq!(row.delete_link, old.delete_url);
+            desktop.ask_delete_local_file(row.token);
+            assert!(desktop.state.confirmation.is_none(), "{moment}");
+            desktop.wait_for_history();
+        }
+
+        assert!(row(desktop, &new).has_local_file());
+        assert_eq!(storage.history_entry(new.id).unwrap(), Some(new));
+        assert_eq!(
+            storage.history_entry(old.id).unwrap(),
+            Some(HistoryEntry {
+                local_path: String::new(),
+                ..old
+            })
+        );
+    }
+}
+
+/// The database refuses the first record. During the upload somebody takes the file away, and
+/// another capture gets its name.
+#[test]
+fn a_record_that_comes_late_takes_no_file_from_a_newer_capture() {
+    let fixture = Fixture::new();
+    let storage = fixture.open_storage();
+    let job = prepared_capture(
+        fixture.directory.path(),
+        custom_upload(String::new()),
+        Arc::new(UploadCancellation::new()),
+    );
+    let mut is_locked = true;
+    let mut persist_history = history_writer(&job.source, || {
+        anyhow::ensure!(!std::mem::take(&mut is_locked), "locked");
+
+        Ok(fixture.open_storage())
+    });
+    let mut entry = HistoryEntry::local("capture.png".to_owned(), 3, Path::new("/x/capture.png"));
+
+    assert_eq!(
+        persist_history(&mut entry, None).as_deref(),
+        Some("History entry could not be saved: locked")
+    );
+    let newer = storage.insert_new_capture(&entry).unwrap();
+
+    entry.link = PREVIOUS_LINK.to_owned();
+    assert_eq!(persist_history(&mut entry, None), None);
+    assert_eq!(
+        storage.history_entry(newer).unwrap().unwrap().local_path,
+        entry.local_path
+    );
+    assert_eq!(storage.history_entry(entry.id).unwrap(), Some(entry));
 }
 
 #[test]

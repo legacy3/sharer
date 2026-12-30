@@ -736,7 +736,7 @@ fn a_copied_text_can_be_read_before_it_goes_out(cx: &mut TestAppContext) {
         },
     );
     assert!(app.says("Meeting notes\n1. Costs"));
-    assert!(app.says("To Uguu, 22 B, 2 lines"));
+    assert!(app.says("To Litterbox, 22 B, 2 lines"));
     assert!(app.is_focused("confirmation-cancel"));
 
     app.click("confirmation-accept");

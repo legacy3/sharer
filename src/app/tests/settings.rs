@@ -536,11 +536,52 @@ fn uploader_readiness_rejects_whitespace_credentials_and_accepts_accountless_pro
         assert!(desktop.state.settings.uploader_ready, "{kind:?}");
     }
 
-    for kind in [UploaderKind::Vgy, UploaderKind::TransferSh] {
+    for kind in [
+        UploaderKind::Vgy,
+        UploaderKind::Uguu,
+        UploaderKind::TransferSh,
+    ] {
         let fixture = Fixture::with_config(|config| config.uploader_kind = kind);
 
         assert!(!fixture.desktop.state.settings.uploader_ready, "{kind:?}");
     }
+}
+
+/// The host of a saved profile can close between two versions. Its captures go nowhere else.
+#[test]
+fn a_host_that_closed_is_told_at_the_start_and_never_replaced() {
+    let mut fixture = Fixture::with_config(|config| config.uploader_kind = UploaderKind::Uguu);
+    let desktop = &mut fixture.desktop;
+
+    // An older version could still save both together.
+    desktop.config.behavior.auto_upload_captures = true;
+    let first = desktop.initial_status();
+
+    desktop.tell(first);
+    assert_eq!(desktop.state.page, Page::Settings);
+    assert_eq!(desktop.state.settings.section, SettingsSection::Upload);
+    assert_eq!(
+        status(desktop),
+        (
+            "Setup required",
+            "Choose a host, or turn off automatic uploads."
+        )
+    );
+
+    desktop.take_effects();
+    desktop.capture_screen();
+    assert!(
+        !desktop
+            .take_effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::CaptureScreen(_)))
+    );
+    assert_eq!(status(desktop).0, "Settings incomplete");
+    assert_eq!(
+        desktop.state.latest.outcome.detail,
+        "Uguu was shut down by its operator. Choose another host in Settings."
+    );
+    assert_eq!(fixture.saved_config().uploader_kind, UploaderKind::Uguu);
 }
 
 #[test]

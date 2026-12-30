@@ -405,9 +405,16 @@ pub(super) fn capture_upload_options(config: &AppConfig) -> Result<Option<Upload
 pub(crate) fn upload_options(config: &AppConfig) -> Result<UploadOptions> {
     validate_lifetime(config.lifetime_seconds)?;
 
+    let uploader = settings::upload_target(config);
+    let uploader = if config.uploader_kind.is_available() {
+        uploader.context("Finish setting up the upload host in Settings")?
+    } else {
+        // There is nothing to finish for a host that has closed, and the error names the way on.
+        uploader?
+    };
+
     Ok(UploadOptions {
-        uploader: settings::upload_target(config)
-            .context("Finish setting up the upload host in Settings")?,
+        uploader,
         lifetime_seconds: config.lifetime_seconds,
         require_tor: config.privacy.require_tor,
         copy_link: config.behavior.copy_link_after_upload,

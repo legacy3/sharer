@@ -9,7 +9,7 @@ use reqwest::StatusCode;
 use serde_json::Value;
 
 use super::{
-    MetadataStays, UploadTarget,
+    MetadataStays, UploadTarget, UploaderKind,
     secrets::{HIDDEN, hide_deletions},
     transfer::{Unanswered, error_chain},
 };
@@ -143,13 +143,18 @@ impl UploadTarget {
                 "the host takes no more uploads right now, try again later"
             }
 
-            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::GONE => {
+            _ if status.is_redirection() || matches!(status.as_u16(), 404 | 405 | 410) => {
                 "the host does not take uploads at this address"
             }
 
-            status if status.is_redirection() => "the host does not take uploads at this address",
-
             status if status.is_server_error() => "the host has a problem, try again later",
+
+            // Litterbox says this about whole files too, and ShareR would seem to have sent none.
+            StatusCode::PRECONDITION_FAILED
+                if self.kind == UploaderKind::Litterbox && answer == "No file!" =>
+            {
+                "Litterbox did not accept the file, try again later"
+            }
 
             _ if is_sentence(answer) => {
                 return (
@@ -262,7 +267,6 @@ fn without_markup(answer: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::upload::UploaderKind;
 
     fn target() -> UploadTarget {
         let mut target = UploadTarget {
@@ -350,6 +354,49 @@ mod tests {
             "the host refused the upload: Only pictures are allowed."
         );
         assert_eq!(told(r#"{"code":17}"#), "the host refused the upload");
+    }
+
+    #[test]
+    fn litterbox_gets_the_blame_for_a_file_that_it_misses() {
+        let own_words = "Litterbox did not accept the file, try again later";
+        let missed = StatusCode::PRECONDITION_FAILED;
+
+        for (kind, status, answer, words) in [
+            (UploaderKind::Litterbox, missed, "No file!", own_words),
+            (UploaderKind::Litterbox, missed, " No  file!\r\n", own_words),
+            (
+                UploaderKind::Litterbox,
+                missed,
+                "Wrong album!",
+                "the host refused the upload: Wrong album!",
+            ),
+            (
+                UploaderKind::Litterbox,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "No file!",
+                "the host has a problem, try again later",
+            ),
+            (
+                UploaderKind::Custom,
+                missed,
+                "No file!",
+                "the host refused the upload: No file!",
+            ),
+        ] {
+            let target = UploadTarget {
+                kind,
+                ..UploadTarget::default()
+            };
+            let answered = answer.split_whitespace().collect::<Vec<_>>().join(" ");
+
+            assert_eq!(
+                explained(&target, status, answer),
+                Explanation {
+                    words: words.to_owned(),
+                    details: Some(format!("HTTP {}: {answered}", status.as_u16())),
+                }
+            );
+        }
     }
 
     #[test]

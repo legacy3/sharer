@@ -32,7 +32,7 @@ use crate::app::{
     history::{HistoryRow, RowToken},
     job::{
         FailureStage, Job, JobCallbacks, JobResult, JobSource, ProcessedUpload, UploadProgress,
-        process_job_with_history, receive_job, record, without_lost_copy,
+        history_writer, process_job_with_history, receive_job, without_lost_copy,
     },
     result::{SAVED, result_status},
     state::{Failure, JobFile, Notice, NoticeArea, Page, Tone, UploadWork, Work},
@@ -832,10 +832,13 @@ fn upload_slowly(fixture: &mut Fixture, target: CaptureTarget) {
 
 #[test]
 fn a_slow_upload_goes_only_to_the_host_that_was_there_when_it_was_asked_for() {
-    for (host, is_uploaded) in [(UploaderKind::Uguu, true), (UploaderKind::Catbox, false)] {
+    for (host, is_uploaded) in [
+        (UploaderKind::Litterbox, true),
+        (UploaderKind::Catbox, false),
+    ] {
         for is_latest in [true, false] {
             let mut fixture =
-                Fixture::with_config(|config| config.uploader_kind = UploaderKind::Uguu);
+                Fixture::with_config(|config| config.uploader_kind = UploaderKind::Litterbox);
             let entry = local_history_capture(fixture.directory.path(), &fixture.open_storage());
 
             fixture.finish_job(processed(entry.clone()));
@@ -1321,17 +1324,14 @@ fn an_upload_without_an_answer_is_remembered_as_perhaps_public() {
     let directory = tempfile::tempdir().unwrap();
     let storage = PlatformStorage::open_in(directory.path()).unwrap();
     let original = local_history_capture(directory.path(), &storage);
-    let run = |job| {
+    let run = |job: Job| {
+        let persist_history =
+            history_writer(&job.source, || PlatformStorage::open_in(directory.path()));
+
         process_job_with_history(
             job,
             &Arc::new(UploadProgress::new()),
-            callbacks(
-                |entry: &mut HistoryEntry, original: Option<&HistoryEntry>| {
-                    record(&storage, entry, original)
-                        .err()
-                        .map(|error| format!("{error:#}"))
-                },
-            ),
+            callbacks(persist_history),
         )
         .unwrap()
     };

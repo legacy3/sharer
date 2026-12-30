@@ -27,7 +27,10 @@ mod ui;
 #[cfg(feature = "desktop")]
 mod update;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser as _;
@@ -195,8 +198,7 @@ fn run_headless(cli: &Cli, output: &mut impl std::io::Write) -> Result<()> {
         "--time is only supported by the Custom uploader"
     );
 
-    let lifetime = cli.time.unwrap_or(config.lifetime_seconds);
-    let mut payload = if let Some(path) = &cli.file {
+    let payload = if let Some(path) = &cli.file {
         UploadPayload::from_path(path)?
     } else if cli.clipboard {
         clipboard::read_payload()?
@@ -206,8 +208,21 @@ fn run_headless(cli: &Cli, output: &mut impl std::io::Write) -> Result<()> {
         bail!("no headless upload source was selected");
     };
 
+    send(cli, &storage, &config, &target, payload, output)
+}
+
+/// Upload what a command has captured or found, and record it.
+fn send(
+    cli: &Cli,
+    storage: &PlatformStorage,
+    config: &AppConfig,
+    target: &UploadTarget,
+    mut payload: UploadPayload,
+    output: &mut impl std::io::Write,
+) -> Result<()> {
+    let lifetime = cli.time.unwrap_or(config.lifetime_seconds);
     let refuges = refuges(&config_directory()?);
-    let mut saved = if cli.screenshot && config.behavior.save_captures {
+    let saved = if cli.screenshot && config.behavior.save_captures {
         save_screenshot(&mut payload, &config.capture_directory, &refuges)
     } else {
         None
@@ -219,8 +234,17 @@ fn run_headless(cli: &Cli, output: &mut impl std::io::Write) -> Result<()> {
         )?;
     }
 
-    let mut filename = payload.filename.clone();
+    let filename = payload.filename.clone();
     let size_bytes = payload.len();
+    // The first record follows the file at once: later, another capture can have its name.
+    // The upload goes on without it, and is recorded at its end then.
+    let first_record = |filename: &str, path: &Path| {
+        let mut entry = HistoryEntry::local(filename.to_owned(), size_bytes, path);
+
+        entry.id = storage.insert_new_capture(&entry).unwrap_or_default();
+        entry
+    };
+    let mut screenshot = saved.as_deref().map(|path| first_record(&filename, path));
     // Nothing on this computer has it, so it has to outlive an upload that fails.
     let only_copy = (cli.screenshot && saved.is_none())
         .then(|| payload.share())
@@ -235,9 +259,8 @@ fn run_headless(cli: &Cli, output: &mut impl std::io::Write) -> Result<()> {
     let receipt = (|| -> Result<_> {
         let route = preferred_upload_route(cli.require_tor || config.privacy.require_tor)?;
 
-        UploadClient::for_target(&target, &route)?.upload(payload, lifetime)
+        UploadClient::for_target(target, &route)?.upload(payload, lifetime)
     })();
-    let record = |entry: &HistoryEntry| storage.insert_history(entry).map(|_id| ());
     let entry = match receipt {
         Ok(receipt) => HistoryEntry {
             filename,
@@ -245,18 +268,28 @@ fn run_headless(cli: &Cli, output: &mut impl std::io::Write) -> Result<()> {
         },
 
         Err(error) => {
-            if let Some(mut screenshot) = only_copy {
-                saved = keep(&mut screenshot, &refuges, UploadPayload::move_generated).path;
-                filename = screenshot.filename;
+            if let Some(mut capture) = only_copy {
+                screenshot = keep(&mut capture, &refuges, UploadPayload::move_generated)
+                    .path
+                    .map(|path| first_record(&capture.filename, &path));
             }
 
-            let entry = saved.map(|path| HistoryEntry::local(filename, size_bytes, &path));
-
-            return Err(failed_upload(error, entry, record));
+            return Err(failed_upload(error, screenshot, |entry| {
+                if entry.id == 0 {
+                    storage.insert_history(entry).map(drop)
+                } else if entry.is_unanswered() {
+                    storage.mark_unanswered(entry)
+                } else {
+                    Ok(())
+                }
+            }));
         }
     };
 
-    persist_and_write_upload_result(output, &entry, record)?;
+    persist_and_write_upload_result(output, &entry, |entry| match &screenshot {
+        Some(first) if first.id != 0 => storage.complete_history_upload(first, &mut entry.clone()),
+        _ => storage.insert_history(entry).map(drop),
+    })?;
 
     if !cli.no_copy {
         let _ = clipboard::copy_link(&entry.link);
@@ -532,7 +565,7 @@ mod tests {
             ..AppConfig::default()
         };
         let imgur = Cli::try_parse_from(["ShareR", "--uploader", "imgur"]).unwrap();
-        let uguu = Cli::try_parse_from(["ShareR", "--uploader", "uguu"]).unwrap();
+        let litterbox = Cli::try_parse_from(["ShareR", "--uploader", "litterbox"]).unwrap();
 
         assert_eq!(
             upload_target_for_command(&imgur, &config)
@@ -541,7 +574,7 @@ mod tests {
             "imgur-secret"
         );
         assert_eq!(
-            upload_target_for_command(&uguu, &config)
+            upload_target_for_command(&litterbox, &config)
                 .unwrap()
                 .credential,
             ""

@@ -97,6 +97,40 @@ fn initialization_leaves_uploads_of_every_capture_to_the_desktop_app() {
     }
 }
 
+/// Version 0.1.3 left them on, although nobody was asked.
+#[test]
+fn initialization_turns_off_the_uploads_of_an_older_one() {
+    let profile = tempfile::tempdir().unwrap();
+    let storage = PlatformStorage::open_in(profile.path()).unwrap();
+
+    storage
+        .write(
+            "application",
+            include_bytes!("fixtures/settings-0.1.3-init.json"),
+        )
+        .unwrap();
+    let before = AppConfig::load(&storage).unwrap();
+    let mut expected = AppConfig {
+        uploader_kind: UploaderKind::Catbox,
+        ..before
+    };
+
+    assert!(expected.behavior.auto_upload_captures);
+    expected.behavior.auto_upload_captures = false;
+    expected.behavior.onboarding_complete = true;
+
+    // Nothing is left to turn off the second time.
+    for _ in 0..2 {
+        assert_success(
+            &command(profile.path())
+                .args(["--init", "catbox"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(AppConfig::load(&storage).unwrap(), expected);
+    }
+}
+
 /// The desktop app can save its settings at the same moment.
 #[test]
 fn initialization_keeps_what_the_desktop_app_is_saving() {

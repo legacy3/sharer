@@ -519,8 +519,8 @@ fn a_small_window_has_the_actions_below_the_list(cx: &mut TestAppContext) {
         // A host that names the end, and an upload that is still young then.
         HistoryEntry {
             uploaded_at: 4_000_000_000,
-            link: "https://o.uguu.se/map.png".to_owned(),
-            expires_at: "3 hours (host policy)".to_owned(),
+            link: "https://litter.catbox.moe/map.png".to_owned(),
+            expires_at: "72 hours (requested)".to_owned(),
             ..shared(&app, "map.png", NOON + 60)
         },
         // Its link has ended long ago.

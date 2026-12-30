@@ -55,11 +55,13 @@ fn a_host_is_chosen_with_everything_that_it_needs(cx: &mut TestAppContext) {
 fn a_remark_below_the_list_names_its_host(cx: &mut TestAppContext) {
     let mut app = on(cx, SettingsSection::Upload);
 
-    assert!(app.says("Uguu: files cannot be deleted early."));
-
     // Here the heading has the name already.
-    click(&mut app, one("host", "Litterbox"));
     assert!(app.says("Files cannot be deleted early."));
+
+    click(&mut app, one("host", "Catbox"));
+    assert!(app.says(
+        "Catbox: does not accept programs or Word documents. You cannot delete files yourself."
+    ));
 }
 
 #[gpui_kit::test]
@@ -304,7 +306,7 @@ fn half_a_header_is_not_saved(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_problem_is_named_and_leads_to_its_field(cx: &mut TestAppContext) {
     let mut app = configured(cx, SettingsSection::Upload, |config| {
-        config.uploader_kind = UploaderKind::Uguu;
+        config.uploader_kind = UploaderKind::Litterbox;
         config.behavior.auto_upload_captures = true;
     });
 
@@ -328,7 +330,7 @@ fn a_problem_is_named_and_leads_to_its_field(cx: &mut TestAppContext) {
 
     // The shortcut for saving leads there as well.
     app.change(|desktop| {
-        desktop.edit_settings(|draft| draft.uploader_kind = UploaderKind::Uguu);
+        desktop.edit_settings(|draft| draft.uploader_kind = UploaderKind::Litterbox);
         desktop.edit_settings(|draft| draft.capture_naming.mode = CaptureNameMode::Custom);
     });
     app.press(SAVE);
@@ -367,6 +369,29 @@ fn a_saved_header_without_a_value_stops_no_other_setting(cx: &mut TestAppContext
     assert_eq!(
         bar(&mut app).as_deref(),
         Some("Enter a header value, or remove the header name")
+    );
+}
+
+/// No other host is chosen for anybody who used it.
+#[gpui_kit::test]
+fn the_page_of_the_uploads_says_that_a_host_has_closed(cx: &mut TestAppContext) {
+    let mut app = configured(cx, SettingsSection::Upload, |config| {
+        config.uploader_kind = UploaderKind::Uguu;
+    });
+
+    assert_eq!(
+        about_host(&mut app).as_deref(),
+        Some("Uguu no longer works. Its operator shut down the service. Choose another host.")
+    );
+    assert!(!app.shows(one("host", "Uguu")));
+    assert_eq!(app.find(one("host", "Litterbox")).checked(), Some(false));
+
+    click(&mut app, one("host", "Litterbox"));
+    app.press(SAVE);
+    assert_eq!(about_host(&mut app), None);
+    assert_eq!(
+        app.config(|config| config.uploader_kind),
+        UploaderKind::Litterbox
     );
 }
 
@@ -469,9 +494,9 @@ fn an_upload_that_cannot_work_is_not_called_public(cx: &mut TestAppContext) {
             .to_owned()
     };
 
-    // Uguu keeps every file for three hours, so the end of a link is known.
-    assert!(row(&mut app, "Uguu").ends_with(" if uploaded now"));
-    assert!(!row(&mut app, "Litterbox").contains("if uploaded now"));
+    // Litterbox deletes every file after the chosen time, so the end of a link is known.
+    assert!(row(&mut app, "Litterbox").ends_with(" if uploaded now"));
+    assert!(!row(&mut app, "Catbox").contains("if uploaded now"));
     app.change(|desktop| {
         desktop.edit_settings(|draft| draft.behavior.auto_upload_captures = true);
     });
@@ -514,7 +539,6 @@ fn no_host_moves_when_another_one_is_chosen(cx: &mut TestAppContext) {
         "https://files.example/upload".clone_into(&mut config.uploader_url);
     });
     let names = [
-        "Uguu",
         "Litterbox",
         "Catbox",
         "Imgur",
@@ -592,7 +616,7 @@ fn a_second_click_does_not_take_the_first_one_back(cx: &mut TestAppContext) {
     // It was not meant for the host either that has come under the pointer.
     assert_eq!(
         draft(&mut app, |draft| draft.uploader_kind),
-        UploaderKind::Uguu
+        UploaderKind::Litterbox
     );
 }
 

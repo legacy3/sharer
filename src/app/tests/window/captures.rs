@@ -1114,7 +1114,7 @@ fn a_picture_is_kept_when_the_folder_dialog_answers_during_the_capture() {
 #[test]
 fn a_screen_capture_keeps_the_destination_that_it_started_with() {
     let mut fixture = opened(|config| {
-        config.uploader_kind = UploaderKind::Uguu;
+        config.uploader_kind = UploaderKind::Litterbox;
         config.behavior.auto_upload_captures = true;
         config.behavior.save_captures = false;
         config.privacy.remove_exif = true;
@@ -1134,7 +1134,7 @@ fn a_screen_capture_keeps_the_destination_that_it_started_with() {
     assert!(fixture.desktop.state.work.is_uploading());
     let job = fixture.jobs.try_recv().unwrap();
 
-    assert_eq!(job.upload.unwrap().uploader.kind, UploaderKind::Uguu);
+    assert_eq!(job.upload.unwrap().uploader.kind, UploaderKind::Litterbox);
     assert!(job.remove_exif);
     assert!(matches!(
         job.source,

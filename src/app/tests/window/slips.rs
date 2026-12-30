@@ -266,7 +266,7 @@ fn a_failure_is_told_on_the_desktop_too() {
 /// Every failure leaves behind what is needed for another attempt.
 #[test]
 fn whatever_has_failed_can_be_tried_again_from_the_slip() {
-    let mut fixture = waiting(|config| config.uploader_kind = UploaderKind::Uguu);
+    let mut fixture = waiting(|config| config.uploader_kind = UploaderKind::Litterbox);
     let entry = saved_capture(&fixture, "capture.png");
     let failure = Failure::new(FailureStage::Upload, "No connection");
 

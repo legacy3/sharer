@@ -278,8 +278,8 @@ const fn goal() -> Goal {
 fn public_goal() -> Goal {
     Goal {
         destination: Destination::Public {
-            host: "Uguu".into(),
-            promise: Promise::After("3 hours".to_owned()),
+            host: "Litterbox".into(),
+            promise: Promise::After("3 days".to_owned()),
         },
         ..goal()
     }
@@ -877,7 +877,7 @@ fn a_public_capture_says_so_before_it_is_taken(cx: &mut TestAppContext) {
         desk.lesson().as_deref(),
         Some(
             "Drag a region, or click a window or display. \
-             Public on Uguu, 3 hours. Arrow keys move the crosshair. Escape cancels"
+             Public on Litterbox, 3 days. Arrow keys move the crosshair. Escape cancels"
         )
     );
 
@@ -885,7 +885,7 @@ fn a_public_capture_says_so_before_it_is_taken(cx: &mut TestAppContext) {
     desk.drag_to(299, 199);
     assert_eq!(
         desk.size_label().as_deref(),
-        Some("200 × 100, Public on Uguu")
+        Some("200 × 100, Public on Litterbox")
     );
 }
 

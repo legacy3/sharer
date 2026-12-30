@@ -264,10 +264,10 @@ impl Desktop {
 
 /// Any other host. Compared with it, `chosen` is always a change.
 fn other_than(chosen: UploaderKind) -> UploaderKind {
-    if chosen == UploaderKind::Uguu {
+    if chosen == UploaderKind::Litterbox {
         UploaderKind::Catbox
     } else {
-        UploaderKind::Uguu
+        UploaderKind::Litterbox
     }
 }
 

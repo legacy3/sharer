@@ -356,6 +356,10 @@ impl Desktop {
             return;
         };
 
+        if entry.id != 0 {
+            self.renew_row(&entry);
+        }
+
         self.replace_latest(Latest {
             receipt: Receipt {
                 history_saved: entry.id != 0,

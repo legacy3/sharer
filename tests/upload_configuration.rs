@@ -68,6 +68,33 @@ fn saved_lifetimes_preserve_no_expiry_and_exact_seconds() {
     }
 }
 
+/// Uguu was the first choice until it closed. Whoever uses it chooses the next host.
+#[test]
+fn a_saved_host_that_closed_is_kept_and_takes_no_uploads() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = PlatformStorage::open_in(directory.path()).unwrap();
+    let saved = r#"{"uploader_kind":"uguu","auto_upload_captures":true}"#;
+
+    storage.write("application", saved.as_bytes()).unwrap();
+    let loaded = AppConfig::load(&storage).unwrap();
+
+    assert_eq!(loaded.uploader_kind, UploaderKind::Uguu);
+    assert!(loaded.behavior.auto_upload_captures);
+    assert_eq!(
+        loaded.upload_target().validate().unwrap_err().to_string(),
+        "Uguu was shut down by its operator. Choose another host in Settings."
+    );
+
+    // Without a host in the saved settings, none was ever chosen.
+    storage
+        .write("application", br#"{"auto_upload_captures":true}"#)
+        .unwrap();
+    assert_eq!(
+        AppConfig::load(&storage).unwrap().uploader_kind,
+        UploaderKind::Custom
+    );
+}
+
 #[test]
 fn litterbox_defaults_preserve_existing_custom_lifetimes() {
     let directory = tempfile::tempdir().unwrap();
