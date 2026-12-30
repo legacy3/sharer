@@ -17,6 +17,7 @@ use sharer::{
     upload::UploadPayload,
     validate_recording_fps,
 };
+use tempfile::TempPath;
 
 pub(crate) mod cover;
 pub(crate) mod draft;
@@ -103,7 +104,7 @@ where
         .as_deref()
         .and_then(Path::parent)
         .map_or_else(env::temp_dir, Path::to_owned);
-    let mut recorded = match settings.format {
+    let recorded = match settings.format {
         RecordingFormat::Webp => {
             let writer = WebpWriter::new(output, extent, settings.max_bytes)?;
 
@@ -120,16 +121,47 @@ where
 
             record(writer, &place, stop, filename_stem, settings, callbacks)
         }
-    }?;
+    };
+    let mut recorded = match recorded {
+        Ok(recorded) => recorded,
+        Err(error) => return Err(leave(draft, settings.format, error, &place)),
+    };
 
     // If that fails, the open file is still as good as before.
     if let Some(draft) = draft
-        && let Ok(payload) = draft::finish(draft, recorded.payload.filename.clone())
+        && let Ok(payload) = draft::finish(draft)
     {
         recorded.payload = payload;
     }
 
     Ok(recorded)
+}
+
+/// Leave what cannot be completed now to the next start, and say so.
+///
+/// btrfs needs new room for every change, so a full drive refuses even the length of the file.
+/// The frames that are there already are still good.
+fn leave(
+    draft: Option<TempPath>,
+    format: RecordingFormat,
+    error: anyhow::Error,
+    place: &Path,
+) -> anyhow::Error {
+    if !draft.is_some_and(|draft| draft::leave(draft, format)) {
+        return error;
+    }
+
+    let first = if is_drive_full(&error) {
+        "Free up space there, then quit"
+    } else {
+        "Quit"
+    };
+
+    anyhow::anyhow!(
+        "The recording could not be completed: {}. {first} ShareR and start it again to save what \
+         there is of it",
+        obstacle(&error, place)
+    )
 }
 
 /// Record until something ends it, and make a named file of what there is.
@@ -275,10 +307,23 @@ impl Pace {
 }
 
 /// What became of a recording that is shorter than it should be.
+fn ended_early(error: &anyhow::Error, place: &Path) -> String {
+    format!("The recording ended early: {}", obstacle(error, place))
+}
+
+/// What a recording could not get over.
 ///
 /// Its folder can be on another drive than the captures, so a full one has to be named.
-fn ended_early(error: &anyhow::Error, place: &Path) -> String {
-    let is_full = error
+fn obstacle(error: &anyhow::Error, place: &Path) -> String {
+    if is_drive_full(error) {
+        format!("no space is left on the drive with {}", place.display())
+    } else {
+        format!("{error:#}")
+    }
+}
+
+fn is_drive_full(error: &anyhow::Error) -> bool {
+    error
         .chain()
         .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
         .any(|cause| {
@@ -288,16 +333,7 @@ fn ended_early(error: &anyhow::Error, place: &Path) -> String {
             )
         })
         // FFmpeg writes its own file and can only tell.
-        || format!("{error:#}").contains("No space left on device");
-
-    if is_full {
-        format!(
-            "The recording ended early: no space is left on the drive with {}",
-            place.display()
-        )
-    } else {
-        format!("The recording ended early: {error:#}")
-    }
+        || format!("{error:#}").contains("No space left on device")
 }
 
 /// Why a recording that has produced a file is over.
@@ -516,8 +552,11 @@ where
             ..finished
         },
 
-        // Without a file, what went wrong first explains more than what followed from it.
-        (Err(_), Ending::Failed(error)) | (Err(error), _) => return Err(error),
+        // If it cannot be closed, what went wrong first explains more than what followed from it.
+        // A full drive is always told, because the next start can save nothing without room there.
+        (Err(later), Ending::Failed(first)) if !is_drive_full(&later) => return Err(first),
+
+        (Err(error), _) => return Err(error),
     };
 
     Ok(finished)

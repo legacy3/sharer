@@ -311,15 +311,7 @@ fn encoder_command(
         "-analyzeduration",
         "0",
     ]);
-    command.args([
-        "-thread_queue_size",
-        "1",
-        "-threads",
-        "1",
-        "-i",
-        "pipe:0",
-        "-an",
-    ]);
+    command.args(["-threads", "1", "-i", "pipe:0", "-an"]);
     command.args(["-c:v", "libx264", "-threads", "2", "-preset", "veryfast"]);
     command.args([
         "-tune",

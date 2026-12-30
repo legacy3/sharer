@@ -136,7 +136,7 @@ fn before_upload(form: &Form) -> Div {
         })
         .help(
             "Camera, location, and comments in JPEG, PNG, WebP, and GIF. ShareR asks before it \
-             uploads photos and videos that it cannot clean.",
+             uploads photos, videos, and SVG that it cannot clean.",
         )
         .first(),
     )

@@ -299,6 +299,111 @@ fn photos_and_videos_that_keep_their_metadata_are_not_passed_on_silently() {
     }
 }
 
+/// The same content behind a name: as a file, as a reader, and in memory.
+fn payloads(directory: &std::path::Path, name: &str, content: &[u8]) -> [UploadPayload; 3] {
+    let path = directory.join(name);
+
+    std::fs::write(&path, content).unwrap();
+    let file = UploadPayload::from_path(&path).unwrap();
+    let mime = file.mime.clone();
+    let length = file.len();
+    let reader = Cursor::new(content.to_vec());
+
+    [
+        file,
+        UploadPayload::from_reader(reader, length, name.into(), mime.clone()),
+        UploadPayload::from_bytes(content.to_vec(), name.into(), mime),
+    ]
+}
+
+/// A video in packets, which begin with a `G`. Camcorders put the time in front of each.
+fn packets(time: &[u8]) -> Vec<u8> {
+    [time, b"G\x40\x11\x10", &[0xff; 184]].concat().repeat(4)
+}
+
+#[test]
+fn a_video_or_photo_is_known_by_its_content_or_else_by_its_name() {
+    let directory = tempfile::tempdir().unwrap();
+    let camcorder = packets(b"\x0e\xbf\x46\x22");
+    let shifted = [&b"\x10"[..], &packets(b"")].concat();
+    let windows_media = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9";
+    let drawing = br#"<svg inkscape:export-filename="/home/somebody/plan.png"/>"#;
+    // More text than ShareR reads to find out what a file is.
+    let light = [
+        b"#?RADIANCE\n",
+        &b"hdrgen /home/somebody/IMG_0001.JPG\n".repeat(20)[..],
+        b"LATLONG= 48.2 16.3\n",
+    ]
+    .concat();
+    let theora = [b"OggS\0\x02", &[0; 22][..], b"\x80theora\x03\x02\x01"].concat();
+
+    for (name, content, words) in [
+        ("00001.MTS", &camcorder[..], "MPEG files"),
+        ("00001", &camcorder, "MPEG files"),
+        ("dashcam.ts", &packets(b""), "MPEG files"),
+        ("dashcam.txt", &packets(b""), "MPEG files"),
+        ("clip.wmv", windows_media, "WMV files"),
+        ("clip.txt", windows_media, "WMV files"),
+        ("photo.crw", b"II\x1a\0\0\0HEAPCCDR", "CRW files"),
+        ("plan.svg", drawing, "SVG files"),
+        ("photo.hdr", &light, "Radiance HDR files"),
+        ("clip.ogg", &theora, "Ogg video files"),
+        ("clip.m2v", b"\0\0\x01\xb3\x14\0\xf0", "MPEG files"),
+        // Nothing but the name tells what these are.
+        ("dashcam.ts", &shifted, "this video file"),
+        ("photo.tga", b"\0\0\x0a\0\0\0\0\0", "this image file"),
+    ] {
+        for mut payload in payloads(directory.path(), name, content) {
+            let error = payload.remove_exif().unwrap_err();
+
+            assert!(error.is::<MetadataStays>(), "{name}");
+            assert_eq!(
+                error.to_string(),
+                format!("ShareR cannot remove metadata from {words}"),
+                "{name}"
+            );
+            assert_eq!(payload_bytes(&mut payload), content, "{name}");
+        }
+    }
+}
+
+#[test]
+fn sources_texts_and_sounds_lead_to_no_question() {
+    let directory = tempfile::tempdir().unwrap();
+    // Every line has its first letter where a packet of a video would begin.
+    let table = format!("G{}\n", "x".repeat(92)).repeat(8);
+
+    for (name, content) in [
+        ("index.ts", &b"Grid.show();\n"[..]),
+        ("module.mts", b"export const name = \"\xc3\xa4\";\r\n"),
+        // UTF-16 has zeros between its letters.
+        ("shell.ts", b"\xff\xfel\0e\0t\0 \0a\0;\0"),
+        ("shell.mts", b"\xfe\xff\0l\0e\0t\0 \0a\0;"),
+        ("colors.ts", b"const red = '\x1b[31m';\n"),
+        ("table.ts", table.as_bytes()),
+        ("empty.mts", b""),
+        ("go.mod", b"module example.org/tool\n"),
+        ("letter.txt", b"Good morning"),
+        ("table.txt", table.as_bytes()),
+        ("short.ts", &table.as_bytes()[..380]),
+        ("drawing.xpm", b"/* XPM */\nstatic char *drawing[] = {\n"),
+        ("song.wma", b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9"),
+        ("song.ra", b".RMF\0\0\0\x12"),
+        ("song.ogg", b"OggS\0\x02\0\0\0\0"),
+        ("song.mp3", b"ID3\x04\0\0\0\0"),
+        ("song.mpa", b"\xff\xfd\x84\x04\x55\x33"),
+        ("song.mod", b"my song\0\0\0\0\0"),
+        ("icon.ico", b"\0\0\x01\0\x01\0\x20\x20"),
+        ("picture.bmp", b"BM\x36\x84\x03\0"),
+        ("archive.bin", &[0; 1000]),
+    ] {
+        for mut payload in payloads(directory.path(), name, content) {
+            payload.remove_exif().expect(name);
+            assert_eq!(payload_bytes(&mut payload), content, "{name}");
+        }
+    }
+}
+
 #[test]
 fn webp_xmp_and_exif_are_removed_and_flags_and_length_are_updated() {
     let mut webp = b"RIFF\0\0\0\0WEBP".to_vec();

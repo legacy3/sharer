@@ -1,26 +1,7 @@
-<div align="center">
-  <h1><code>cap-primitives</code></h1>
+# cap-primitives, with one repair
 
-  <p>
-    <strong>Capability-based primitives</strong>
-  </p>
+This is version 4.0.3 of [`cap-primitives`](https://crates.io/crates/cap-primitives), the part of [cap-std](https://github.com/bytecodealliance/cap-std) that talks to the system. ShareR reaches the files of its captures and of its profile through it. The code belongs to its authors, see `COPYRIGHT`.
 
-  <p>
-    <a href="https://github.com/bytecodealliance/cap-std/actions?query=workflow%3ACI"><img src="https://github.com/bytecodealliance/cap-std/workflows/CI/badge.svg" alt="Github Actions CI Status" /></a>
-    <a href="https://crates.io/crates/cap-primitives"><img src="https://img.shields.io/crates/v/cap-primitives.svg" alt="crates.io page" /></a>
-    <a href="https://docs.rs/cap-primitives"><img src="https://docs.rs/cap-primitives/badge.svg" alt="docs.rs docs" /></a>
-  </p>
-</div>
+One thing differs from the release, in `get_path` in `src/windows/fs/get_path.rs`: a folder on a network drive keeps the two backslashes in front of its server. Windows calls it `\\?\UNC\server\share`, and the release takes away only the first four characters. That leaves a relative path, so no file on such a drive could be renamed or removed. ShareR could not save a capture there, and left an empty file and a `.part` file behind each time. The tests beside it run on Windows with `cargo test -p cap-primitives`.
 
-The `cap-primitives` crate provides primitive sandboxing operations that
-[`cap-std`] is built on.
-
-The filesystem module [`cap_primitives::fs`], the networking module
-[`cap_primitives::net`], and time module [`cap_primitives::time`] currently
-support Linux, macOS, FreeBSD, and Windows. WASI support is in development,
-though not yet usable.
-
-[`cap-std`]: https://github.com/bytecodealliance/cap-std/blob/main/cap-std/README.md
-[`cap_primitives::fs`]: https://docs.rs/cap-primitives/latest/cap_primitives/fs/index.html
-[`cap_primitives::net`]: https://docs.rs/cap-primitives/latest/cap_primitives/net/index.html
-[`cap_primitives::time`]: https://docs.rs/cap-primitives/latest/cap_primitives/time/index.html
+cap-std knows this as [issue 453](https://github.com/bytecodealliance/cap-std/issues/453). Delete this folder, its line under `[patch.crates-io]` in `Cargo.toml`, and the step of `ci.yml` and `release.yml` that runs its tests as soon as cap-std has a release with the repair.

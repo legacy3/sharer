@@ -537,27 +537,36 @@ impl UploadPayload {
     /// Photos and videos of other formats lead to [`MetadataStays`].
     /// A video that holds nothing but its pictures does not, like a recording of `ShareR`.
     /// So do images that are damaged, or that could look different without their metadata.
+    /// If the content is unknown, the name decides whether it is a photo or a video.
     /// Any other error is about reading the file. The payload is the same as before in both cases.
     pub fn remove_exif(&mut self) -> Result<()> {
-        let header = self.inspect(read_header)?;
+        let (header, count) = self.inspect(read_header)?;
         let Some(format) = sniff(&header) else {
             if let Some(name) = stays::format(&header) {
-                if name == "MP4" && self.inspect(tells_nothing)? {
+                let is_harmless = match name {
+                    "MP4" => self.inspect(tells_nothing)?,
+                    // Plain sound comes in the same containers, and only its name tells that.
+                    "WMV" | "RealMedia" => self.mime.starts_with("audio/"),
+                    _ => false,
+                };
+
+                if is_harmless {
                     return Ok(());
                 }
 
                 return Err(MetadataStays::Format(name).into());
             }
 
-            return match MetadataFormat::claimed(&self.mime) {
-                Some(claimed) => Err(MetadataStays::File {
+            let claimed = match MetadataFormat::claimed(&self.mime) {
+                Some(claimed) => Some(MetadataStays::File {
                     format: claimed.name(),
                     reason: "its content is something else".into(),
-                }
-                .into()),
+                }),
 
-                None => Ok(()),
+                None => stays::claimed(&self.mime, &header[..count]),
             };
+
+            return claimed.map_or(Ok(()), |stays| Err(stays.into()));
         };
         let stripped_body = match &mut self.body {
             PayloadBody::Bytes(bytes) => strip_in_place(bytes, format).map(|_| None),
@@ -590,7 +599,7 @@ impl UploadPayload {
     ///
     /// Returns an error for non-generated payloads, unsafe filenames, or filesystem failures.
     pub fn save_generated_copy(&mut self, directory: &Path) -> Result<PathBuf> {
-        self.save_generated(directory, false)
+        self.save_generated(directory, false, HAND_OVER)
     }
 
     /// The same for a capture that nobody uploads any more.
@@ -602,7 +611,7 @@ impl UploadPayload {
     ///
     /// Returns an error for non-generated payloads, unsafe filenames, or filesystem failures.
     pub fn move_generated(&mut self, directory: &Path) -> Result<PathBuf> {
-        self.save_generated(directory, true)
+        self.save_generated(directory, true, HAND_OVER)
     }
 
     /// Whether this is a recording that another start of `ShareR` finds in its file.
@@ -620,7 +629,12 @@ impl UploadPayload {
     }
 
     /// Give a generated capture a file with its name. Only a recording can be moved.
-    fn save_generated(&mut self, directory: &Path, may_move: bool) -> Result<PathBuf> {
+    fn save_generated(
+        &mut self,
+        directory: &Path,
+        may_move: bool,
+        hand_over: HandOver,
+    ) -> Result<PathBuf> {
         if matches!(self.body, PayloadBody::File { .. }) {
             bail!("only generated in-memory captures can be stored locally");
         }
@@ -661,7 +675,7 @@ impl UploadPayload {
         }
 
         let (part, file) = create_new(&output, Path::new(&part))?;
-        let saved = self.write_to(file).and_then(|()| {
+        let saved = self.write_to(file, hand_over).and_then(|()| {
             publish(&output, &filename, |name| {
                 output.rename(&part, &output, name)
             })
@@ -683,10 +697,18 @@ impl UploadPayload {
     }
 
     /// Write everything into a new file, and close it.
-    fn write_to<W>(&mut self, mut file: W) -> Result<()>
+    ///
+    /// A network drive can take every byte and tell only afterwards that it is full.
+    fn write_to<W>(&mut self, mut file: W, hand_over: fn(&W) -> std::io::Result<()>) -> Result<()>
     where
         W: Write,
     {
+        self.copy_to(&mut file)?;
+
+        hand_over(&file).context("failed to write local capture")
+    }
+
+    fn copy_to(&mut self, file: &mut impl Write) -> Result<()> {
         match &mut self.body {
             PayloadBody::Bytes(bytes) => file
                 .write_all(bytes)
@@ -695,7 +717,7 @@ impl UploadPayload {
             PayloadBody::Reader { reader, .. } => {
                 let copied = reader
                     .rewind()
-                    .and_then(|()| std::io::copy(reader, &mut file))
+                    .and_then(|()| std::io::copy(reader, file))
                     .context("failed to stream local capture");
                 let rewound = reader.rewind().context("failed to rewind local capture");
 
@@ -901,6 +923,27 @@ fn create_new(folder: &Dir, filename: &Path) -> Result<(PathBuf, File)> {
 
     bail!("too many local captures share the same filename")
 }
+
+/// Waits until the drive has taken what was written, and tells what went wrong.
+type HandOver = fn(&File) -> std::io::Result<()>;
+
+#[cfg(not(unix))]
+const HAND_OVER: HandOver = File::sync_all;
+
+/// `File::sync_all` asks a Mac for more than this, which its network drives refuse.
+#[cfg(unix)]
+const HAND_OVER: HandOver = |file| {
+    use rustix::io::Errno;
+
+    // Linux has one number for the last two, a Mac has two.
+    const UNKNOWN: [Errno; 4] = [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP];
+
+    match rustix::fs::fsync(file) {
+        // A drive that does not know the request has nothing to tell.
+        Err(error) if UNKNOWN.contains(&error) => Ok(()),
+        result => Ok(result?),
+    }
+};
 
 /// Let `rename` give a complete file the first name that is free.
 ///

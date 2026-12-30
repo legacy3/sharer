@@ -5,7 +5,7 @@ use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use anyhow::{Context, Result, bail};
 
 use self::xmp::{Lengths, Rest, Role};
-use super::ReadSeek;
+use super::{ReadSeek, stays::HEADER_BYTES};
 
 mod exif;
 mod video;
@@ -125,7 +125,7 @@ impl MetadataFormat {
     }
 }
 
-pub(super) fn sniff(header: &[u8; 16]) -> Option<MetadataFormat> {
+pub(super) fn sniff(header: &[u8; HEADER_BYTES]) -> Option<MetadataFormat> {
     if header.starts_with(&[0xff, 0xd8]) {
         Some(MetadataFormat::Jpeg)
     } else if header.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -139,17 +139,20 @@ pub(super) fn sniff(header: &[u8; 16]) -> Option<MetadataFormat> {
     }
 }
 
-/// The first bytes of a file, followed by zeros if it has less.
-pub(super) fn read_header(reader: &mut dyn ReadSeek, length: u64) -> Result<[u8; 16]> {
+/// The first bytes of a file, and how many there are. Zeros follow if it has less.
+pub(super) fn read_header(
+    reader: &mut dyn ReadSeek,
+    length: u64,
+) -> Result<([u8; HEADER_BYTES], usize)> {
     verify_length(reader, length)?;
-    let mut header = [0; 16];
-    let count = usize::try_from(length.min(16)).unwrap_or(16);
+    let mut header = [0; HEADER_BYTES];
+    let count = usize::try_from(length).map_or(HEADER_BYTES, |length| length.min(HEADER_BYTES));
 
     reader
         .read_exact(&mut header[..count])
         .context("failed to inspect image signature")?;
     reader.seek(SeekFrom::Start(0))?;
-    Ok(header)
+    Ok((header, count))
 }
 
 /// Copy only changed file/reader payloads to a private, automatically deleted file.

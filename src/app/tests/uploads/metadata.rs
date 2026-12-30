@@ -138,6 +138,24 @@ fn a_photo_that_is_built_in_an_unusual_way_leads_to_the_same_question() {
 }
 
 #[test]
+fn a_video_of_a_camcorder_leads_to_the_same_question() {
+    let packet = [&b"\x0e\xbf\x46\x22G\x40\x11\x10"[..], &[0xff; 184]].concat();
+    let video = [packet.repeat(3), b"taken at home".to_vec()].concat();
+    let (endpoint, server) = fake_upload_server("200 OK", LINK);
+    let (mut fixture, _directory) = picked("00001.MTS", &video, endpoint);
+    let question = fixture.desktop.state.confirmation.as_ref().unwrap();
+
+    assert_eq!(question.target, "00001.MTS");
+    assert!(question.description.contains("metadata from MPEG files."));
+    fixture.desktop.answer_confirmation(true);
+    work_off(&mut fixture);
+
+    let request = server.join().unwrap();
+
+    assert!(request.windows(video.len()).any(|part| part == video));
+}
+
+#[test]
 fn a_recording_of_sharer_needs_no_question() {
     let directory = tempfile::tempdir().unwrap();
     let storage = PlatformStorage::open_in(directory.path()).unwrap();

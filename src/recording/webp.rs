@@ -21,7 +21,7 @@ mod changes;
 mod container;
 mod encoder;
 
-pub(super) use container::repair;
+pub(super) use container::{HEADER_BYTES, repair};
 
 /// Each thread holds a frame of up to 32 MiB. More of them only help to record 4K at 60 fps.
 const MOST_THREADS: usize = 4;

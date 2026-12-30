@@ -1,6 +1,7 @@
 //! Decoder roundtrips and stopping conditions without a native desktop session.
 
 use std::{
+    cell::Cell,
     fs::File,
     io::{Cursor, ErrorKind, Read as _, Seek, SeekFrom, Write},
     path::Path,
@@ -12,7 +13,8 @@ use webp_animation::Decoder;
 
 use super::{
     Added, Ending, Finished, FrameWriter, Pace, RecordingCallbacks, RecordingSettings, cover,
-    draft, duration_timestamp, ended_early, record, record_frames, record_in, webp::WebpWriter,
+    draft, duration_timestamp, ended_early, leave, record, record_frames, record_in,
+    webp::{HEADER_BYTES, WebpWriter},
 };
 use sharer::{
     capture::Canceled,
@@ -206,7 +208,7 @@ fn slow_first_capture_still_finishes_within_the_duration_limit() {
     let writer = WebpWriter::new(Cursor::new(Vec::new()), (2, 2), TEST_MAX_BYTES).unwrap();
     let (_sender, receiver) = mpsc::channel();
     let started = Instant::now();
-    let elapsed = std::cell::Cell::new(Duration::ZERO);
+    let elapsed = Cell::new(Duration::ZERO);
     let animation = record_frames(
         writer,
         &receiver,
@@ -304,15 +306,30 @@ fn a_recording_without_a_single_frame_fails() {
 }
 
 /// A drive with room for `capacity` bytes. The last write leaves a part of itself.
-struct SmallDrive {
-    file: Cursor<Vec<u8>>,
-    capacity: usize,
+struct SmallDrive<F> {
+    file: F,
+    capacity: u64,
+    /// Whether a change of what is there needs room as well, as on btrfs.
+    copies_on_write: bool,
 }
 
-impl Write for SmallDrive {
+impl<F> Write for SmallDrive<F>
+where
+    F: Write + Seek,
+{
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let position = usize::try_from(self.file.position()).unwrap();
-        let room = self.capacity.saturating_sub(position).min(bytes.len());
+        let position = self.file.stream_position()?;
+        let taken = if self.copies_on_write {
+            let end = self.file.seek(SeekFrom::End(0))?;
+
+            self.file.seek(SeekFrom::Start(position))?;
+            end
+        } else {
+            position
+        };
+        let room = usize::try_from(self.capacity.saturating_sub(taken))
+            .unwrap()
+            .min(bytes.len());
 
         if room == 0 && !bytes.is_empty() {
             return Err(ErrorKind::StorageFull.into());
@@ -326,7 +343,10 @@ impl Write for SmallDrive {
     }
 }
 
-impl Seek for SmallDrive {
+impl<F> Seek for SmallDrive<F>
+where
+    F: Seek,
+{
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
         self.file.seek(position)
     }
@@ -334,13 +354,14 @@ impl Seek for SmallDrive {
 
 #[test]
 fn a_full_drive_keeps_every_frame_before_it() {
-    let two_frames = usize::try_from(length_of([frame(0), frame(1)])).unwrap();
+    let two_frames = length_of([frame(0), frame(1)]);
 
     // The third frame gets a part of its header onto the drive, or nothing at all.
     for spare in [0, 9] {
         let drive = SmallDrive {
             file: Cursor::new(Vec::new()),
             capacity: two_frames + spare,
+            copies_on_write: false,
         };
         let (_sender, receiver) = mpsc::channel();
         let mut number = 0;
@@ -363,10 +384,10 @@ fn a_full_drive_keeps_every_frame_before_it() {
         .unwrap();
         let bytes = recording.output.file.into_inner();
 
-        assert_eq!(usize::try_from(recording.length).unwrap(), two_frames);
-        assert_eq!(bytes.len(), two_frames + spare);
+        assert_eq!(recording.length, two_frames);
+        assert_eq!(u64::try_from(bytes.len()).unwrap(), two_frames + spare);
         assert_eq!(
-            Decoder::new(&bytes[..two_frames])
+            Decoder::new(&bytes[..usize::try_from(two_frames).unwrap()])
                 .unwrap()
                 .into_iter()
                 .count(),
@@ -381,6 +402,141 @@ fn a_full_drive_keeps_every_frame_before_it() {
             "The recording ended early: no space is left on the drive with Unsaved"
         );
     }
+}
+
+/// The drive takes neither another frame nor how long the file is.
+#[test]
+fn a_recording_that_a_full_drive_cannot_complete_waits_for_the_next_start() {
+    const NO_ROOM: &str = "no space is left on the drive with";
+
+    let two_frames = length_of([frame(0), frame(1)]);
+
+    for (capacity, shown, files, frames) in [
+        (two_frames, u8::MAX, 1, 2),
+        (two_frames + 9, u8::MAX, 1, 2),
+        // The display is gone before another frame finds the drive full.
+        (two_frames, 2, 1, 2),
+        // The next start sees that not even the first frame is complete.
+        (HEADER_BYTES + 9, u8::MAX, 1, 0),
+        (HEADER_BYTES, u8::MAX, 0, 0),
+    ] {
+        let profile = tempfile::tempdir().unwrap();
+        let folder = profile.path().join("Unsaved");
+        let (file, draft) = draft::create(&folder, "a desktop-recording.webp").unwrap();
+        let drive = SmallDrive {
+            file,
+            capacity,
+            copies_on_write: true,
+        };
+        let (_sender, receiver) = mpsc::channel();
+        let mut number = 0;
+        let error = record_frames(
+            WebpWriter::new(drive, (2, 2), TEST_MAX_BYTES).unwrap(),
+            &receiver,
+            RecordingSettings {
+                max_seconds: 60,
+                ..settings()
+            },
+            RecordingCallbacks {
+                now: advancing_clock(),
+                capture: || {
+                    number += 1;
+                    anyhow::ensure!(number <= shown, "the display is gone");
+
+                    Ok(Some(frame(number - 1)))
+                },
+            },
+        )
+        .err()
+        .unwrap();
+        let told = leave(draft, RecordingFormat::Webp, error, &folder).to_string();
+
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), files);
+        assert_eq!(told.contains(NO_ROOM), files == 1, "{told}");
+
+        let mut found = draft::recover(&folder);
+
+        assert_eq!(found.len(), usize::from(frames > 0));
+
+        if let Some(recording) = found.first_mut() {
+            let saved = recording.move_generated(profile.path()).unwrap();
+            let bytes = std::fs::read(saved).unwrap();
+
+            assert_eq!(Decoder::new(&bytes).unwrap().into_iter().count(), frames);
+        }
+
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn a_recording_that_cannot_be_completed_keeps_its_file() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_sender, receiver) = mpsc::channel();
+    let mut clock = advancing_clock();
+    let captures = Cell::new(0);
+    // A WebP cannot show a frame for five hours, not even as its last one.
+    let error = record_in(
+        folder.path(),
+        (2, 2),
+        &receiver,
+        "a desktop",
+        RecordingSettings {
+            max_seconds: 24 * 60 * 60,
+            ..settings()
+        },
+        RecordingCallbacks {
+            now: || {
+                let hours = if captures.get() < 3 { 0 } else { 5 };
+
+                clock() + Duration::from_secs(hours * 60 * 60)
+            },
+            capture: || {
+                captures.set(captures.get() + 1);
+
+                Ok(Some(frame(captures.get())))
+            },
+        },
+    )
+    .err()
+    .unwrap();
+
+    assert_eq!(
+        error.to_string(),
+        "The recording could not be completed: recording frame duration is too long. Quit ShareR \
+         and start it again to save what there is of it"
+    );
+
+    let mut found = draft::recover(folder.path());
+
+    assert_eq!(found.len(), 1);
+
+    let saved = found[0].move_generated(folder.path()).unwrap();
+    let bytes = std::fs::read(saved).unwrap();
+
+    assert_eq!(Decoder::new(&bytes).unwrap().into_iter().count(), 3);
+}
+
+#[test]
+fn a_canceled_recording_leaves_no_file() {
+    let folder = tempfile::tempdir().unwrap();
+    let (sender, receiver) = mpsc::channel();
+
+    sender.send(()).unwrap();
+    let result = record_in(
+        folder.path(),
+        (2, 2),
+        &receiver,
+        "a desktop",
+        settings(),
+        RecordingCallbacks {
+            now: advancing_clock(),
+            capture: || Ok(Some(frame(0))),
+        },
+    );
+
+    assert!(result.is_err_and(|error| error.is::<Canceled>()));
+    assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
 }
 
 /// The user has to make room there, and the captures can be on another drive.

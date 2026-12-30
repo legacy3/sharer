@@ -1,6 +1,7 @@
 //! Headless subprocess output must remain usable by scripts and pipelines.
 
 use std::{
+    net::TcpListener,
     process::{Command, Output, Stdio},
     thread,
     time::Duration,
@@ -159,5 +160,43 @@ fn history_preserves_stdout_when_stderr_is_not_piped() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
         serde_json::json!([])
+    );
+}
+
+/// Nobody can say yes there, so nothing may reach the host.
+#[test]
+fn a_video_that_keeps_its_metadata_is_refused_before_the_upload() {
+    let profile = tempfile::tempdir().unwrap();
+    let storage = PlatformStorage::open_in(profile.path()).unwrap();
+    let host = TcpListener::bind("127.0.0.1:0").unwrap();
+    let video = profile.path().join("00001.MTS");
+    let mut config = AppConfig {
+        uploader_kind: UploaderKind::Custom,
+        uploader_url: format!("http://{}/upload", host.local_addr().unwrap()),
+        ..AppConfig::default()
+    };
+
+    config.behavior.onboarding_complete = true;
+    config.privacy.remove_exif = true;
+    config.save(&storage).unwrap();
+    host.set_nonblocking(true).unwrap();
+    std::fs::write(
+        &video,
+        [&b"\x0e\xbf\x46\x22G\x40\x11\x10"[..], &[0xff; 184]]
+            .concat()
+            .repeat(3),
+    )
+    .unwrap();
+    let output = command(profile.path()).arg(&video).output().unwrap();
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("nothing was uploaded")
+    );
+    assert_eq!(
+        host.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
     );
 }

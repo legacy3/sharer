@@ -176,6 +176,8 @@ impl RegionCapturer {
                     && sample.is_valid()
                     && sample.is_data_ready()
                     && sample.frame_status().is_none_or(SCFrameStatus::has_content)
+                    // The binding cannot read the status, and an idle sample has no picture.
+                    && sample.image_buffer().is_some()
                 {
                     frame_mailbox.replace_frame(sample);
                 }

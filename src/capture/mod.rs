@@ -683,9 +683,8 @@ pub fn ensure_recording_supported() -> Result<()> {
 #[cfg(target_os = "macos")]
 #[must_use]
 pub fn has_screen_access() -> bool {
-    let access = core_graphics::access::ScreenCaptureAccess;
-
-    access.preflight() || access.request()
+    objc2_core_graphics::CGPreflightScreenCaptureAccess()
+        || objc2_core_graphics::CGRequestScreenCaptureAccess()
 }
 
 /// Whether the system lets this process see the screen.

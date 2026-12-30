@@ -1104,6 +1104,118 @@ fn a_recording_stays_in_the_profile_until_a_folder_has_it() {
     assert!(!path.exists());
 }
 
+/// A full drive in the network takes every byte, and tells only afterwards that it has no room.
+#[test]
+fn a_capture_that_the_drive_did_not_take_is_kept_for_another_folder() {
+    let (_profile, path, captures, recording) = recording();
+    let refuge = tempfile::tempdir().unwrap();
+    let screenshot = UploadPayload::from_bytes(
+        vec![4, 5, 6],
+        "screenshot.png".to_owned(),
+        "image/png".to_owned(),
+    );
+
+    for mut payload in [screenshot, recording] {
+        let refusal = payload
+            .save_generated(&captures, false, |file| {
+                // Before the last byte the drive cannot know whether it has room for all of them.
+                assert_eq!(file.metadata()?.len(), 3);
+
+                Err(ErrorKind::StorageFull.into())
+            })
+            .unwrap_err();
+
+        assert_eq!(
+            refusal
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(ErrorKind::StorageFull)
+        );
+        assert_eq!(names_in(&captures), [""; 0]);
+        assert!(path.exists());
+
+        let saved = payload.save_generated_copy(refuge.path()).unwrap();
+
+        assert_eq!(std::fs::read(saved).unwrap(), [4, 5, 6]);
+    }
+
+    assert!(!path.exists());
+    assert_eq!(
+        names_in(refuge.path()),
+        ["recording.webp", "screenshot.png"]
+    );
+}
+
+#[test]
+fn a_recording_that_is_moved_is_not_written_again() {
+    let (_profile, path, captures, mut payload) = recording();
+    let saved = payload
+        .save_generated(&captures, true, |_| unreachable!("nothing was written"))
+        .unwrap();
+
+    assert_eq!(std::fs::read(saved).unwrap(), [4, 5, 6]);
+    assert!(!path.exists());
+}
+
+/// Windows shares its drives with administrators, so one of this computer can be a network drive.
+#[cfg(windows)]
+#[test]
+fn a_network_drive_takes_captures_and_gives_up_recordings() {
+    let ways: [Save; 2] = [
+        UploadPayload::save_generated_copy,
+        UploadPayload::move_generated,
+    ];
+
+    for save in ways {
+        let (_profile, path, captures, _) = recording();
+        let [path, captures] = [path, captures].map(|path| {
+            let shared = path.display().to_string().replacen(':', "$", 1);
+
+            PathBuf::from(format!(r"\\localhost\{shared}"))
+        });
+
+        // Not everybody who works on ShareR is an administrator.
+        if !captures.is_dir() {
+            return;
+        }
+
+        std::fs::write(captures.join("recording.webp"), "another one").unwrap();
+        let mut payload = UploadPayload::from_recording(&path, "recording.webp".into()).unwrap();
+        let saved = save(&mut payload, &captures).unwrap();
+
+        assert_eq!(saved, captures.join("recording-1.webp"));
+        assert_eq!(std::fs::read(saved).unwrap(), [4, 5, 6]);
+        assert_eq!(names_in(&captures), ["recording-1.webp", "recording.webp"]);
+        // Some drives of Windows keep the name for as long as somebody reads the file.
+        drop(payload);
+        assert!(!path.exists());
+    }
+}
+
+/// Such a drive has told of every error that it knows when the bytes were written.
+#[cfg(unix)]
+#[test]
+fn a_drive_that_does_not_know_the_question_has_taken_everything() {
+    use std::os::fd::OwnedFd;
+
+    let (_reader, writer) = std::io::pipe().unwrap();
+    let unknown = File::from_std(OwnedFd::from(writer).into());
+
+    assert!(rustix::fs::fsync(&unknown).is_err());
+    assert!(HAND_OVER(&unknown).is_ok());
+}
+
+/// Linux always refuses the question for a file that was opened only for its name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_drive_that_refuses_the_question_is_heard() {
+    use rustix::fs::{Mode, OFlags};
+
+    let place = rustix::fs::open("/", OFlags::PATH, Mode::empty()).unwrap();
+
+    assert!(HAND_OVER(&File::from_std(place.into())).is_err());
+}
+
 /// The folder can be open to everybody, and a screen can show anything.
 #[cfg(unix)]
 #[test]

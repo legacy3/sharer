@@ -33,6 +33,7 @@ desktop = [
     "dep:objc2",
     "dep:objc2-app-kit",
     "dep:objc2-core-foundation",
+    "dep:objc2-core-graphics",
     "dep:open",
     "dep:raw-window-handle",
     "dep:rfd",
@@ -137,6 +138,7 @@ core-graphics = { version = "0.23.2", default-features = false, features = ["lin
 objc2 = { version = "0.6.4", optional = true }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSApplication", "NSColor", "NSEvent", "NSGraphics", "NSPanel", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSWorkspace", "block2", "std"], optional = true }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes", "CFDate", "CFString", "CFURL", "CFUserNotification", "std"], optional = true }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGWindow", "std"], optional = true }
 reqwest = { version = "0.13.1", default-features = false, features = ["blocking", "json", "multipart", "native-tls", "socks", "stream", "system-proxy"] }
 rfd = { version = "0.17.2", default-features = false, optional = true }
 screencapturekit = { version = "8.0.1", default-features = false, features = ["macos_14_0"], optional = true }
@@ -190,7 +192,8 @@ all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
 module_name_repetitions = "allow"
 
-# Copies of what GPUI uses, each with a repair that its README describes.
+# Copies of what GPUI and cap-std use, each with a repair that its README describes.
 [patch.crates-io]
 accesskit_unix = { path = "patches/accesskit_unix" }
+cap-primitives = { path = "patches/cap-primitives" }
 gpui_platform_windows = { path = "patches/gpui_platform_windows" }
