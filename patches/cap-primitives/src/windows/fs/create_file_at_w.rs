@@ -70,9 +70,12 @@ const FILE_ATTRIBUTE_VALID_FLAGS: FILE_FLAGS_AND_ATTRIBUTES = FILE_ATTRIBUTE_EA
 /// Like Windows' `CreateFileW`, but takes a `dir` argument to use as the
 /// root directory.
 ///
-/// Also, the `lpfilename` is a Rust slice instead of a C-style NUL-terminated
-/// array, because that's what our callers have and it's closer to what
-/// `NtCreatePath` takes.
+/// The `lpfilename` is a Rust slice ending in a NUL terminator. The terminator is not part of the
+/// name passed to `NtCreateFile`, but we attempt to pass it in the `MaximumLength` of the
+/// `UNICODE_STRING` anyway (if it fits). This avoids crashing buggy filter drivers and hooks of
+/// `NtCreateFile` that assume a NUL terminator. Any such software is buggy and should have a CVE
+/// reported on it, but we nonetheless don't want Rust code built on cap-std to end up getting
+/// blamed for those third-party bugs.
 #[allow(non_snake_case)]
 pub unsafe fn CreateFileAtW(
     dir: HANDLE,
@@ -118,8 +121,16 @@ pub unsafe fn CreateFileAtW(
         }
     };
 
-    // Convert `lpfilename` to a `UNICODE_STRING`.
-    let byte_length = lpfilename.len() * mem::size_of::<u16>();
+    // Convert `lpfilename` to a `UNICODE_STRING`. Require a NUL terminator, which we exclude from
+    // `Length` but include in `MaximumLength` (if it fits), to avoid crashing buggy hooks of
+    // `NtCreateFile` that assume a NUL terminator. Any such software is buggy and should have a CVE
+    // reported on it.
+    let byte_length = if let Some((&0, name)) = lpfilename.split_last() {
+        mem::size_of_val(name)
+    } else {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return HandleOrInvalid::from_raw_handle(INVALID_HANDLE_VALUE as _);
+    };
     let length: u16 = match byte_length.try_into() {
         Ok(length) => length,
         Err(_) => {
@@ -130,7 +141,8 @@ pub unsafe fn CreateFileAtW(
     let mut unicode_string = UNICODE_STRING {
         Buffer: lpfilename.as_ptr() as *mut u16,
         Length: length,
-        MaximumLength: length,
+        // Attempt to include the NUL, but don't fail if we can't.
+        MaximumLength: length.checked_add(2).unwrap_or(length),
     };
 
     let mut handle = INVALID_HANDLE_VALUE;
@@ -276,4 +288,67 @@ pub unsafe fn CreateFileAtW(
     }
 
     HandleOrInvalid::from_raw_handle(handle as _)
+}
+
+// Added for ShareR.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, OwnedHandle};
+    use std::{fs, io};
+
+    fn create(dir: &fs::File, name: &[u16]) -> io::Result<OwnedHandle> {
+        let handle = unsafe {
+            CreateFileAtW(
+                dir.as_raw_handle(),
+                name,
+                GENERIC_WRITE,
+                0,
+                null_mut(),
+                CREATE_NEW,
+                0,
+                null_mut(),
+            )
+        };
+
+        handle.try_into().map_err(|_| io::Error::last_os_error())
+    }
+
+    #[test]
+    fn a_name_needs_an_end_that_is_no_part_of_it() {
+        let folder = std::env::temp_dir().join(format!("cap-primitives-{}", std::process::id()));
+
+        fs::create_dir(&folder).unwrap();
+        let dir = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&folder)
+            .unwrap();
+
+        for name in ["Straße-写真-🦀.png".to_owned(), "a".repeat(251) + ".png"] {
+            let mut wide = name.encode_utf16().collect::<Vec<_>>();
+            let error = create(&dir, &wide).unwrap_err();
+
+            assert_eq!(error.raw_os_error(), Some(ERROR_INVALID_PARAMETER as i32));
+            wide.push(0);
+            drop(create(&dir, &wide).unwrap());
+
+            let names = fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+
+            assert_eq!(names, [name.as_str()]);
+            fs::remove_file(folder.join(name)).unwrap();
+        }
+
+        // This one is as long as Windows can count, so the size has no room for its end.
+        let mut longest = vec![u16::from(b'a'); 32_767];
+
+        longest.push(0);
+        create(&dir, &longest).unwrap_err();
+        drop(dir);
+        fs::remove_dir(&folder).unwrap();
+    }
 }

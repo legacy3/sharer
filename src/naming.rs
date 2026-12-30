@@ -308,6 +308,9 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "COM¹"
+            | "COM²"
+            | "COM³"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -317,6 +320,9 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
     )
 }
 
@@ -474,6 +480,23 @@ mod tests {
         assert_eq!(sanitize_stem("..."), "screenshot");
         assert_eq!(sanitize_stem("CON"), "screenshot");
         assert_eq!(sanitize_stem("lpt9.txt"), "screenshot");
+
+        // Windows counts these digits as 1, 2 and 3, and no others.
+        for reserved in [
+            "COM¹",
+            "com².txt",
+            "Com³",
+            "LPT¹.tar.gz",
+            "lpt²",
+            "lPt³.txt",
+        ] {
+            assert_eq!(sanitize_stem(reserved), "screenshot", "{reserved}");
+        }
+
+        for allowed in ["COM⁴", "COM10", "COM¹0", "m³", "COMPUTER"] {
+            assert_eq!(sanitize_stem(allowed), allowed);
+        }
+
         assert!(sanitize_stem(&"\u{1f980}".repeat(80)).len() <= 80);
     }
 
