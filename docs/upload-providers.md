@@ -38,7 +38,7 @@ Litterbox returns a URL without an expiry timestamp. ShareR therefore stores the
 
 **Pixeldrain** now explicitly requires an API key for uploads. Use HTTP Basic authentication with the key as the password, and multipart `file` at `https://pixeldrain.com/api/file`; the JSON response supplies the file ID. Share the viewer URL `https://pixeldrain.com/u/{id}`, because free accounts have hotlink restrictions. The free plan publishes a 10 GB file maximum and 60-day inactivity expiry. A qualifying download resets that timer; paid plans differ. The service's `limits` page was read directly over HTTPS. [API](https://pixeldrain.com/api), [plan limits](https://pixeldrain.com/limits), [retention and hotlinking](https://docs.pixeldrain.com/questions_and_answers/).
 
-**s-ul** remains reachable and asks users to register or log in. It is retained for existing users in the smaller credential-based selection. Current public pages did not establish an upload-size or retention guarantee, so the UI must not invent one. [Service homepage](https://s-ul.eu/), [terms](https://s-ul.eu/terms).
+**s-ul** remains reachable and asks users to register or log in. It is retained for existing users in the smaller credential-based selection. Current public pages did not establish an upload-size or retention guarantee, so the UI must not invent one. Its deletion links contain the account key, so whoever has one can do more than delete that file. ShareR keeps them, because they are the only way to delete an upload from here, and nobody should share them or the output of `--history`. [Service homepage](https://s-ul.eu/), [terms](https://s-ul.eu/terms).
 
 ## Retired choices and compatibility
 

@@ -53,6 +53,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 ///
 /// What the system still has in its buffers counts as silence, and a slow line needs time for it.
 const SILENCE_TIMEOUT: Duration = Duration::from_mins(1);
+/// How long an upload waits at its end for what the system still does.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug)]
 struct UploadTimeouts {
@@ -130,6 +132,18 @@ impl UploadTarget {
         Ok(())
     }
 
+    /// Whether the address has a login, and the custom header is another one.
+    ///
+    /// A request has room for one of them, and the header would be left out without a word.
+    #[must_use]
+    pub fn has_two_logins(&self) -> bool {
+        self.header_name
+            .trim()
+            .eq_ignore_ascii_case("authorization")
+            && parse_uploader_url(&self.custom_url)
+                .is_ok_and(|address| !address.username().is_empty() || address.password().is_some())
+    }
+
     /// Validate endpoint, credential, and custom-header requirements.
     ///
     /// # Errors
@@ -148,6 +162,10 @@ impl UploadTarget {
                     || canonical_uploader_endpoint(&self.custom_url)? == self.header_endpoint,
                 "custom request header is authorized for a different endpoint; re-enter the header for this endpoint"
             );
+            anyhow::ensure!(
+                !self.has_two_logins(),
+                "the name and password in the address fill the Authorization header already; remove them or the header"
+            );
         }
 
         anyhow::ensure!(
@@ -155,6 +173,9 @@ impl UploadTarget {
             "{} requires a credential",
             self.kind.name()
         );
+        // A header does not take every letter, and here the credential can still be changed.
+        let _ = self.kind.headers(self)?;
+
         Ok(())
     }
 }
@@ -799,7 +820,9 @@ impl UploadPayload {
                 (PayloadReader::Reader(reader), length)
             }
         };
-        let reader = ProgressReader::new(reader, length, progress);
+        // The host is told this length. Another program can still be adding to the file, and more
+        // than this would take the place of the end of the request.
+        let reader = ProgressReader::new(reader.take(length), length, progress);
         let stream = futures_util::stream::unfold(Some(reader), move |state| {
             let transfer = Arc::clone(&transfer);
 
@@ -829,7 +852,9 @@ impl UploadPayload {
         let body = reqwest::Body::wrap_stream(stream);
         let part = multipart::Part::stream_with_length(body, length);
 
-        part.file_name(self.filename)
+        // In front of a line break the client only puts a backslash, and the host would read the
+        // rest of the name as headers of this part.
+        part.file_name(self.filename.replace(['\r', '\n'], "-"))
             .mime_str(&self.mime)
             .context("invalid upload MIME type")
     }
@@ -989,7 +1014,8 @@ fn available_filename(filename: &Path, index: u32) -> PathBuf {
 #[derive(Debug)]
 pub struct UploadClient {
     client: Client,
-    runtime: tokio::runtime::Runtime,
+    /// Nothing only while the client goes away.
+    runtime: Option<tokio::runtime::Runtime>,
     silence: Duration,
     target: UploadTarget,
 }
@@ -1042,6 +1068,8 @@ impl UploadClient {
             return Err(UploadCancelled.into());
         }
 
+        let runtime = self.runtime.as_ref().context("the upload has ended")?;
+
         self.target.kind.validate_payload(&payload.mime)?;
         let filename = payload.filename.clone();
         let size_bytes = payload.len();
@@ -1078,7 +1106,7 @@ impl UploadClient {
             Ok::<_, anyhow::Error>((status, body))
         };
         let given_up = transfer.given_up(cancellation, self.silence);
-        let answer = self.runtime.block_on(async {
+        let answer = runtime.block_on(async {
             futures_util::pin_mut!(upload);
             futures_util::pin_mut!(given_up);
 
@@ -1090,7 +1118,13 @@ impl UploadClient {
         let (status, body) = answer.map_err(|error| transfer.explained(error))?;
 
         if !status.is_success() {
-            return Err(self.target.refused(status, &body));
+            let refusal = self.target.refused(status, &body);
+
+            // These come from a gateway, and the host behind it may have the whole file.
+            return Err(match status.as_u16() {
+                502 | 504 | 524 => transfer.explained(refusal),
+                _ => refusal,
+            });
         }
 
         self.receipt(
@@ -1161,6 +1195,10 @@ impl UploadClient {
             .referer(false)
             .default_headers(default_headers)
             .user_agent(concat!("sharer/", env!("CARGO_PKG_VERSION")));
+        // Without this, reqwest lets Linux end a connection that takes nothing for 30 seconds.
+        // That would be half of the silence that a host is allowed.
+        #[cfg(target_os = "linux")]
+        let builder = builder.tcp_user_timeout(timeouts.silence);
         let builder = match route {
             UploadRoute::Direct => {
                 let endpoint = target.kind.endpoint(target, 0)?;
@@ -1186,10 +1224,21 @@ impl UploadClient {
 
         Ok(Self {
             client,
-            runtime,
+            runtime: Some(runtime),
             silence: timeouts.silence,
             target: target.clone(),
         })
+    }
+}
+
+impl Drop for UploadClient {
+    /// The system may still be looking up the host, and cannot be interrupted.
+    ///
+    /// Nothing else runs beside the upload, so nobody has to wait for the end of that.
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+        }
     }
 }
 
@@ -1342,28 +1391,28 @@ pub fn web_link(value: &str) -> Result<String> {
     Ok(url.into())
 }
 
+/// Replace the lifetime in the address of a server.
+///
+/// Everything else stays as it was typed, because a server can compare it letter by letter.
 fn endpoint_with_lifetime(endpoint: &Url, lifetime_seconds: u32) -> Url {
-    let mut url = endpoint.clone();
-    let retained_pairs = url
-        .query_pairs()
-        .filter(|(name, _value)| name != "time")
-        .map(|(name, value)| (name.into_owned(), value.into_owned()))
-        .collect::<Vec<_>>();
-
+    let is_lifetime = |parameter: &str| {
+        url::form_urlencoded::parse(parameter.as_bytes()).any(|(name, _value)| name == "time")
+    };
+    let requested = (lifetime_seconds != 0).then(|| format!("time={lifetime_seconds}"));
     // Remove all saved lifetime parameters even when no expiry is requested.
     // A bare `time=0` may have a different meaning to a custom server.
-    url.set_query(None);
+    let query = endpoint
+        .query()
+        .filter(|query| !query.is_empty())
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .filter(|parameter| !is_lifetime(parameter))
+        .chain(requested.as_deref())
+        .collect::<Vec<_>>()
+        .join("&");
+    let mut url = endpoint.clone();
 
-    if !retained_pairs.is_empty() || lifetime_seconds != 0 {
-        let mut query = url.query_pairs_mut();
-
-        query.extend_pairs(retained_pairs);
-
-        if lifetime_seconds != 0 {
-            query.append_pair("time", &lifetime_seconds.to_string());
-        }
-    }
-
+    url.set_query((!query.is_empty()).then_some(&query));
     url
 }
 

@@ -14,19 +14,23 @@ ShareR --init https://uploads.example/upload --header "Authorization: Bearer tok
 
 The header value is stored in ShareR's private per-user database. It is never written to logs.
 
-An address can hold a key as well: a name or a password in front of the host, or something behind a question mark. ShareR then hides the whole address like a password, and the eye beside it shows it.
+An address can hold a key as well: a name or a password in front of the host, or something behind a question mark. ShareR then hides the whole address like a password, and the eye beside it shows it. A name or a password in front of the host is sent as the `Authorization` header, so ShareR refuses such an address together with a header of that name. Any other header can be added to it.
 
 Headers are bound to the endpoint where they were configured, including its scheme, host, port, path, and query parameters. Equivalent URL spellings (such as the default HTTPS port) share the same binding; fragments are ignored. Changing the endpoint clears the old header. Re-enter the header to authorize it for the new endpoint. Existing saved headers are bound to their existing endpoint when loaded after upgrading.
 
 ## Request
 
-ShareR sends an HTTP `POST` with the file in a multipart field named `file`. An explicit deletion lifetime is added as a `time` query parameter in exact seconds. Existing unrelated query parameters are preserved, and any existing `time` parameters are replaced.
+ShareR sends an HTTP `POST` with the file in a multipart field named `file`. An explicit deletion lifetime is added as a `time` query parameter in exact seconds. All other query parameters stay exactly as they were typed, and any existing `time` parameters are replaced.
 
 Custom lifetimes can range from 1 second to 1 week. Choose **Never** for **Ask the server to delete after**, or use `--time 0`, to omit the `time` parameter entirely (including any `time` already in the endpoint URL). This permits indefinite storage when the server supports it, but the server's retention policy may still delete uploads. ShareR cannot guarantee permanent storage.
 
 Saved lifetimes remain unchanged when upgrading. The initial default remains 1 day; **Never** is an explicit choice.
 
+If a local SOCKS5 proxy responds on `127.0.0.1:9050` or `127.0.0.1:9150`, uploads to your own server go through it like all others. An address such as `http://localhost:8080/upload` then leads to the computer at the other end of the proxy, and the proxy can refuse it or any other private address. ShareR never goes around the proxy in that case.
+
 Uploads do not follow HTTP redirects. Configure the final upload endpoint directly. This applies to the built-in hosts as well as to your own server.
+
+On macOS, ShareR encrypts with a part of the system that knows no TLS version after 1.2. A server that takes nothing but TLS 1.3 therefore cannot be reached from a Mac. Let it take TLS 1.2 as well if uploads come from there.
 
 ## Response
 

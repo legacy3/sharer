@@ -375,8 +375,8 @@ impl<'a> Connection<'a> {
 
         // The core has the last word, so a rule that is unknown here is not lost.
         self.target(kind).validate().err().map(|error| Problem {
-            field: None,
-            words: words::reason(&error.to_string()),
+            field: HostField::key_of(kind),
+            words: words::headline(&error.to_string()),
         })
     }
 
@@ -443,16 +443,22 @@ impl<'a> Connection<'a> {
             return Some(problem);
         }
 
+        let target = self.target(UploaderKind::Custom);
+
+        if target.has_two_logins() {
+            return problem(
+                HostField::HeaderName,
+                "Remove this header, or the name and password in the address",
+            );
+        }
+
         // All that is left is a header that was entered for another address.
-        self.target(UploaderKind::Custom)
-            .validate()
-            .err()
-            .and_then(|_| {
-                problem(
-                    HostField::HeaderName,
-                    "Enter the header again for this address",
-                )
-            })
+        target.validate().err().and_then(|_| {
+            problem(
+                HostField::HeaderName,
+                "Enter the header again for this address",
+            )
+        })
     }
 
     fn target(&self, kind: UploaderKind) -> UploadTarget {
@@ -596,6 +602,37 @@ mod tests {
             header("X-Key", "token", "https://other.example/"),
             Some(HostField::HeaderName)
         );
+    }
+
+    #[test]
+    fn a_second_login_is_not_taken_for_a_header_of_another_address() {
+        let credentials = ProviderCredentials::default();
+        let address = "https://user:password@uploads.example/upload";
+        let both = Connection {
+            address,
+            header_name: "authorization",
+            header_value: "token",
+            header_endpoint: address,
+            ..connection(&credentials)
+        };
+
+        assert_eq!(field(&both), Some(HostField::HeaderName));
+        assert!(both.problem().unwrap().words.starts_with("Remove this"));
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_sent_is_named_at_its_field() {
+        let credentials = ProviderCredentials {
+            imgur: "client\nid".to_owned(),
+            ..ProviderCredentials::default()
+        };
+        let imgur = Connection {
+            kind: Some(UploaderKind::Imgur),
+            ..connection(&credentials)
+        };
+
+        assert_eq!(field(&imgur), Some(HostField::ImgurKey));
+        assert_eq!(imgur.problem().unwrap().words, "Invalid Imgur client ID");
     }
 
     /// The core sends an empty value, and would take a key for the name of a header.

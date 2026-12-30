@@ -140,6 +140,8 @@ objc2 = { version = "0.6.4", optional = true }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSApplication", "NSColor", "NSEvent", "NSGraphics", "NSPanel", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSWorkspace", "block2", "std"], optional = true }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes", "CFDate", "CFString", "CFURL", "CFUserNotification", "std"], optional = true }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGColorSpace", "CGWindow", "std"], optional = true }
+# Secure Transport, which `native-tls` uses here, ends at TLS 1.2.
+# Change docs/custom-uploaders.md together with it.
 reqwest = { version = "0.13.1", default-features = false, features = ["blocking", "json", "multipart", "native-tls", "socks", "stream", "system-proxy"] }
 rfd = { version = "0.17.2", default-features = false, optional = true }
 screencapturekit = { version = "8.0.1", default-features = false, features = ["macos_14_0"], optional = true }

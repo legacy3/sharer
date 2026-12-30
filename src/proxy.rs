@@ -68,6 +68,9 @@ impl TorProxy {
 
 /// Prefer a detected local SOCKS5 proxy, optionally refusing a direct fallback.
 ///
+/// Private addresses are no exception, because nobody would notice a way around the proxy.
+/// What `localhost` is, and whether it can be reached, depends on the other end of it.
+///
 /// # Errors
 ///
 /// Returns an error when a proxy is required but no supported local endpoint responds.

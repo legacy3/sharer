@@ -149,7 +149,12 @@ fn retired_providers_report_the_removal_reason_before_credentials_or_network_set
     }
 }
 
-fn read_upload_request(mut stream: impl Read) -> String {
+fn read_upload_request(stream: impl Read) -> String {
+    read_upload(stream).0
+}
+
+/// The headers of a request, and everything behind them.
+fn read_upload(mut stream: impl Read) -> (String, Vec<u8>) {
     let mut request = Vec::new();
     let mut buffer = [0_u8; 4096];
 
@@ -172,9 +177,117 @@ fn read_upload_request(mut stream: impl Read) -> String {
                 .expect("test payload should have a known multipart length");
 
             if request.len() >= boundary + 4 + length {
-                return headers.into_owned();
+                let headers = headers.into_owned();
+
+                return (headers, request.split_off(boundary + 4));
             }
         }
+    }
+}
+
+/// Upload to a server that keeps what it gets, and return the headers of the file and its content.
+///
+/// Fails unless the body is one complete form of the announced length.
+fn received_file(
+    payload: UploadPayload,
+    progress: impl Fn(u64, u64) + Send + 'static,
+) -> (String, Vec<u8>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/upload", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let received = read_upload(&stream);
+        let answer = r#"{"data":{"originalName":"a","size":0,"link":"https://files.example/a","deleteLink":""}}"#;
+
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+            answer.len()
+        )
+        .unwrap();
+        received
+    });
+
+    client_for(&endpoint, None)
+        .upload_with_progress_and_cancellation(payload, 0, &UploadCancellation::new(), progress)
+        .unwrap();
+    let (headers, body) = server.join().unwrap();
+    let boundary = headers
+        .lines()
+        .find_map(|line| line.split_once("boundary="))
+        .unwrap()
+        .1;
+    let part = body
+        .strip_prefix(format!("--{boundary}\r\n").as_bytes())
+        .and_then(|part| part.strip_suffix(format!("\r\n--{boundary}--\r\n").as_bytes()))
+        .expect("the form should end with its boundary");
+    let end = part.windows(4).position(|bytes| bytes == b"\r\n\r\n");
+    let (headers, content) = part.split_at(end.unwrap());
+
+    (
+        String::from_utf8(headers.to_owned()).unwrap(),
+        content[4..].to_owned(),
+    )
+}
+
+/// Another program may still be writing to the file. The host was told the length already.
+#[test]
+fn what_is_added_to_a_file_during_its_upload_is_not_sent() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("growing.log");
+
+    for original in [vec![7_u8; 3 * UPLOAD_CHUNK_BYTES / 2], Vec::new()] {
+        std::fs::write(&path, &original).unwrap();
+        let file = UploadPayload::from_path(&path).unwrap();
+        let length = file.len();
+        let mut longer = original.clone();
+
+        longer.resize(original.len() + 2 * UPLOAD_CHUNK_BYTES, b'+');
+        std::fs::write(&path, &longer).unwrap();
+        let reader = UploadPayload::from_reader(
+            Cursor::new(longer),
+            length,
+            "growing.log".to_owned(),
+            "text/plain".to_owned(),
+        );
+
+        for payload in [file, reader] {
+            let (told, progress) = mpsc::channel();
+            let (_, received) = received_file(payload, move |done, total| {
+                told.send((done, total)).unwrap();
+            });
+
+            assert!(received == original, "{} bytes", received.len());
+            assert_eq!(progress.iter().last(), Some((length, length)));
+        }
+    }
+}
+
+/// Unix allows line breaks in a name, and behind one of them another header would begin.
+#[test]
+fn the_name_of_a_file_stays_on_its_line() {
+    for (name, sent) in [
+        ("notes\r\nX-Other: a\nb.txt", "notes--X-Other: a-b.txt"),
+        (
+            "Gr\u{fc}\u{df}e \"1\"\\2.txt",
+            "Gr\u{fc}\u{df}e \\\"1\\\"\\\\2.txt",
+        ),
+    ] {
+        let payload = UploadPayload::from_bytes(
+            b"one\r\ntwo\n".to_vec(),
+            name.to_owned(),
+            "text/plain".to_owned(),
+        );
+        let (headers, content) = received_file(payload, |_, _| {});
+
+        assert_eq!(
+            headers,
+            format!(
+                "Content-Disposition: form-data; name=\"file\"; filename=\"{sent}\"\r\n\
+                 Content-Type: text/plain"
+            )
+        );
+        assert_eq!(content, b"one\r\ntwo\n");
     }
 }
 
@@ -360,6 +473,54 @@ fn basic_auth_endpoints_upload_without_forwarding_credentials_on_redirects() {
     }
 }
 
+/// Only one of them could be sent, and nobody would learn that it was not the header.
+#[test]
+fn an_address_with_a_login_takes_no_other_one() {
+    let target = |login: &str, header: &str| {
+        let mut target = UploadTarget {
+            custom_url: format!("https://{login}uploads.example/upload"),
+            ..UploadTarget::default()
+        };
+
+        target
+            .authorize_custom_header(header, "fake-token")
+            .unwrap();
+        target
+    };
+
+    for login in ["fake-user:fake-password@", "fake-user@", ":fake-password@"] {
+        for header in ["Authorization", "aUTHORIZATION"] {
+            let both = target(login, header);
+            let error = format!("{:#}", both.validate().unwrap_err());
+
+            assert!(both.has_two_logins());
+            assert!(error.contains("Authorization"), "{error}");
+            assert!(!error.contains("fake"), "{error}");
+            assert!(UploadClient::for_target(&both, &UploadRoute::Direct).is_err());
+
+            // Saved settings can hold spaces that are not sent.
+            let spaced = UploadTarget {
+                header_name: format!(" {header} "),
+                ..both.clone()
+            };
+
+            assert!(spaced.validate().is_err());
+
+            // Other hosts get neither of them.
+            let other = UploadTarget {
+                kind: UploaderKind::Catbox,
+                ..both
+            };
+
+            assert!(other.validate().is_ok());
+        }
+
+        assert!(target(login, "X-Api-Key").validate().is_ok());
+    }
+
+    assert!(target("", "Authorization").validate().is_ok());
+}
+
 #[test]
 fn account_changes_on_the_same_endpoint_require_custom_header_authorization() {
     let mut target = UploadTarget {
@@ -429,6 +590,33 @@ fn no_requested_expiry_removes_saved_lifetimes_and_preserves_other_parameters() 
             endpoint_with_lifetime(&Url::parse(endpoint).unwrap(), 0).as_str(),
             "https://uploads.example/upload"
         );
+    }
+}
+
+/// A server can compare the query of its address letter by letter.
+#[test]
+fn everything_but_the_lifetime_stays_in_an_address_as_it_was_typed() {
+    for (typed, kept) in [
+        ("token", "token"),
+        ("key=a/b%20c~d+e", "key=a/b%20c~d+e"),
+        ("b=2&a=1&b=1&&a", "b=2&a=1&b=1&&a"),
+        ("times=1&Time=2&time%20=3", "times=1&Time=2&time%20=3"),
+        ("time=12&token&time=300", "token"),
+        ("%74ime=12&t%69me&a=time", "a=time"),
+        ("time", ""),
+        ("", ""),
+    ] {
+        let endpoint = Url::parse(&format!("https://uploads.example/upload?{typed}")).unwrap();
+        let sent = |lifetime| {
+            endpoint_with_lifetime(&endpoint, lifetime)
+                .query()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let separator = if kept.is_empty() { "" } else { "&" };
+
+        assert_eq!(sent(0), kept);
+        assert_eq!(sent(60), format!("{kept}{separator}time=60"));
     }
 }
 
@@ -614,6 +802,55 @@ fn sent_upload(
     upload
 }
 
+/// The system can take half a minute to find out that no name server answers.
+#[test]
+fn nobody_waits_for_a_lookup_that_an_upload_has_left_behind() {
+    let client = impatient_client("http://127.0.0.1:9/upload", STALL);
+    let (begun, has_begun) = mpsc::channel();
+    let (answer, name_server) = mpsc::channel::<()>();
+
+    client.runtime.as_ref().unwrap().spawn_blocking(move || {
+        begun.send(()).unwrap();
+        let _ = name_server.recv_timeout(4 * STALL);
+    });
+    has_begun.recv().unwrap();
+    let ended = std::time::Instant::now();
+
+    drop(client);
+    assert!(ended.elapsed() < STALL);
+    answer.send(()).expect("the lookup should still be waiting");
+}
+
+#[test]
+fn a_client_can_send_more_than_one_file() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/upload", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for link in ["https://files.example/a", "https://files.example/b"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let answer = format!(
+                r#"{{"data":{{"originalName":"a","size":3,"link":"{link}","deleteLink":""}}}}"#
+            );
+
+            read_upload_request(&stream);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            )
+            .unwrap();
+        }
+    });
+    let client = client_for(&endpoint, None);
+    let links = [(); 2].map(|()| client.upload(small_payload(), 0).unwrap().link);
+
+    server.join().unwrap();
+    assert_eq!(
+        links,
+        ["https://files.example/a", "https://files.example/b"]
+    );
+}
+
 /// Only its answer has the link that can delete the file.
 #[test]
 fn a_cancelled_upload_waits_for_the_links_of_a_file_that_the_host_has() {
@@ -647,6 +884,82 @@ fn an_abandoned_upload_ends_at_once_and_says_what_is_uncertain() {
     assert!(is_upload_cancelled(error.as_ref()));
     assert!(is_upload_unanswered(error.as_ref()));
     server.join().unwrap();
+}
+
+/// A gateway in front of a host can give up on it after the host has got the whole file.
+#[test]
+fn a_gateway_that_gives_up_leaves_open_what_the_host_has() {
+    let sent = |status: &str| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/upload", listener.local_addr().unwrap());
+        let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+
+            read_upload_request(&stream);
+            stream.write_all(answer.as_bytes()).unwrap();
+        });
+        let upload = sent_upload(&endpoint, &Arc::new(UploadCancellation::new()));
+        let error = upload.join().unwrap().unwrap_err();
+
+        server.join().unwrap();
+        error
+    };
+
+    for (status, is_open) in [
+        ("502 Bad Gateway", true),
+        ("504 Gateway Timeout", true),
+        ("524 A Timeout Occurred", true),
+        ("412 Precondition Failed", false),
+        ("413 Payload Too Large", false),
+        ("500 Internal Server Error", false),
+        ("503 Service Unavailable", false),
+    ] {
+        let error = sent(status);
+        let told = Explanation::of(error.as_ref());
+
+        assert_eq!(is_upload_unanswered(error.as_ref()), is_open, "{status}");
+        assert_eq!(
+            told.words == "the host may have the file, but sent no link",
+            is_open,
+            "{status}"
+        );
+        assert!(
+            told.details
+                .is_some_and(|details| details.contains(&format!("HTTP {}: ", &status[..3]))),
+            "{status}"
+        );
+    }
+}
+
+/// Such a gateway has not even got the file.
+#[test]
+fn a_gateway_that_gives_up_early_has_refused_the_upload() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/upload", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0_u8; 4096]).unwrap();
+
+        stream
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        // Hanging up at once could take the answer away again.
+        thread::sleep(STALL);
+    });
+    let payload = UploadPayload::from_bytes(
+        vec![7; 64 * 1024 * 1024],
+        "recording.mp4".to_owned(),
+        "video/mp4".to_owned(),
+    );
+    let error = client_for(&endpoint, None).upload(payload, 0).unwrap_err();
+
+    server.join().unwrap();
+    assert!(!is_upload_unanswered(error.as_ref()));
+    assert_eq!(
+        format!("{error:#}"),
+        "the host has a problem, try again later: HTTP 502: Bad Gateway"
+    );
 }
 
 /// The word of the host counts: it has not kept a file that it refuses.
@@ -707,6 +1020,25 @@ fn an_upload_may_take_longer_than_the_host_may_be_silent() {
 
     assert_eq!(receipt.link, "https://files.example/a");
     assert!(started.elapsed() > Duration::from_secs(1));
+    server.join().unwrap();
+}
+
+/// On Linux, the HTTP client would end the connection after half of the minute.
+#[test]
+#[ignore = "takes 40 seconds"]
+fn a_host_may_stop_reading_for_most_of_the_minute() {
+    let pause = Duration::from_secs(40);
+    let (endpoint, server) = slow_server(1, pause, "https://files.example/a");
+    let payload = UploadPayload::from_bytes(
+        vec![7; 32 * 1024 * 1024],
+        "recording.mp4".to_owned(),
+        "video/mp4".to_owned(),
+    );
+    let started = std::time::Instant::now();
+    let receipt = client_for(&endpoint, None).upload(payload, 60).unwrap();
+
+    assert_eq!(receipt.link, "https://files.example/a");
+    assert!(started.elapsed() > pause);
     server.join().unwrap();
 }
 
@@ -852,6 +1184,42 @@ fn a_proxy_gets_an_ipv6_address_and_not_a_name() {
         proxy.join().unwrap(),
         b"\x04\x20\x01\x0d\xb8\0\0\0\0\0\0\0\0\0\0\0\x01\0\x50"
     );
+}
+
+/// The proxy decides about such an address too, and `ShareR` goes no other way.
+#[test]
+fn an_address_on_this_computer_is_no_way_around_a_proxy() {
+    let host = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = host.local_addr().unwrap().port();
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let route = UploadRoute::Socks5(format!("socks5h://{}", proxy.local_addr().unwrap()));
+    let target = UploadTarget {
+        custom_url: format!("http://127.0.0.1:{port}/upload"),
+        ..UploadTarget::default()
+    };
+    let asked = thread::spawn(move || {
+        let (mut stream, _) = proxy.accept().unwrap();
+        let (mut greeting, mut request) = ([0_u8; 3], [0_u8; 10]);
+
+        stream.read_exact(&mut greeting).unwrap();
+        stream.write_all(&[5, 0]).unwrap();
+        stream.read_exact(&mut request).unwrap();
+        // "Connection not allowed by ruleset"
+        stream.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        request
+    });
+
+    host.set_nonblocking(true).unwrap();
+    let client = UploadClient::for_target(&target, &route).unwrap();
+    let error = client.upload(small_payload(), 0).unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .starts_with("the host could not be reached")
+    );
+    assert_eq!(&asked.join().unwrap()[4..8], [127, 0, 0, 1]);
+    assert_eq!(host.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
 /// A host of the user's own can answer with everything that it was sent.

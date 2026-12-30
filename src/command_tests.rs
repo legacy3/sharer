@@ -72,6 +72,60 @@ fn a_host_that_closed_is_refused_wherever_it_is_named() {
 }
 
 #[test]
+fn a_login_in_the_address_and_one_in_a_header_are_refused_together() {
+    let address = "https://fake-user:fake-password@uploads.example/upload";
+    let header = ["--header", "authorization: fake-token"];
+    let saved = AppConfig {
+        uploader_kind: UploaderKind::Custom,
+        uploader_url: address.to_owned(),
+        upload_header_name: "Authorization".to_owned(),
+        upload_header_value: "fake-token".to_owned(),
+        upload_header_endpoint: Some(address.to_owned()),
+        ..AppConfig::default()
+    };
+    let cli = |arguments: &[&str]| {
+        Cli::try_parse_from(["ShareR"].iter().chain(arguments).chain(&header)).unwrap()
+    };
+    let plain = Cli::try_parse_from(["ShareR"]).unwrap();
+    let defaults = AppConfig::default();
+
+    for refused in [
+        initialized_upload_target(address, &cli(&["--init", address]), &defaults),
+        upload_target_for_command(&cli(&["--uploader-url", address]), &defaults),
+        upload_target_for_command(&plain, &saved),
+    ] {
+        let error = format!("{:#}", refused.unwrap_err());
+
+        assert!(error.contains("Authorization"), "{error}");
+        assert!(!error.contains("fake"), "{error}");
+    }
+}
+
+/// Imgur gets it in a header, and every upload would fail there later.
+#[test]
+fn a_client_id_that_cannot_be_sent_is_refused_during_initialization() {
+    let init = |name, credential| {
+        let cli =
+            Cli::try_parse_from(["ShareR", "--init", name, "--credential", credential]).unwrap();
+
+        initialized_upload_target(name, &cli, &AppConfig::default())
+    };
+
+    for credential in ["fake-client\nfake-id", "fake-client\u{7f}id"] {
+        let error = format!("{:#}", init("imgur", credential).unwrap_err());
+
+        assert!(error.starts_with("invalid Imgur client ID"), "{error}");
+        assert!(!error.contains("fake"), "{error}");
+    }
+
+    assert!(init("imgur", " ").is_err());
+    assert!(init("imgur", " fake-client-id\n").is_ok());
+    // These hosts get their keys in a form that holds every letter.
+    assert!(init("pixeldrain", "fake\nkey").is_ok());
+    assert!(init("s-ul", "fake\nkey").is_ok());
+}
+
+#[test]
 fn cli_explicit_header_authorizes_the_new_endpoint() {
     let config = saved_custom_header();
     let cli = Cli::try_parse_from([

@@ -126,8 +126,19 @@ impl UploadTarget {
         .into()
     }
 
+    /// Whether the host gets something that it can refuse as a key.
+    ///
+    /// The settings keep the header of the own server while another host is chosen.
+    fn sends_key(&self) -> bool {
+        if self.kind == UploaderKind::Custom {
+            !self.header_name.is_empty()
+        } else {
+            self.kind.requires_credential()
+        }
+    }
+
     fn words_for(&self, status: StatusCode, answer: &str) -> (Kind, String) {
-        let has_key = !self.credential.is_empty() || !self.header_name.is_empty();
+        let has_key = self.sends_key();
         let words = match status {
             StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED if !has_key => {
                 return (Kind::Key, "the host asks for a key".to_owned());
@@ -331,6 +342,22 @@ mod tests {
                 details.starts_with(&format!("HTTP {}: ", status.as_u16())),
                 "{details}"
             );
+        }
+    }
+
+    /// The header stays in the settings for the own server, and no other host ever gets it.
+    #[test]
+    fn a_host_that_gets_no_key_refuses_none() {
+        for (kind, takes_key) in [
+            (UploaderKind::Custom, true),
+            (UploaderKind::Imgur, true),
+            (UploaderKind::Catbox, false),
+            (UploaderKind::Litterbox, false),
+        ] {
+            let host = UploadTarget { kind, ..target() };
+            let error = host.refused(StatusCode::FORBIDDEN, b"");
+
+            assert_eq!(is_key_refused(error.as_ref()), takes_key, "{kind:?}");
         }
     }
 

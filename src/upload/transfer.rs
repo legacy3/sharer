@@ -168,6 +168,8 @@ impl Transfer {
     /// Wait for a reason to give the upload up.
     ///
     /// The silence counts and not the time altogether, because a large file may take hours.
+    /// The system or a slow proxy can still be sending what it took, and nobody sees that here.
+    /// So an upload that ends after its last byte leaves open whether the file is public.
     pub(super) async fn given_up(
         &self,
         cancellation: &UploadCancellation,
