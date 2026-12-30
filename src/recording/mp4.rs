@@ -14,12 +14,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+use std::{ffi::OsString, path::PathBuf};
+
 use anyhow::{Context as _, Result};
 
 use super::{Added, Ending, Finished, FrameWriter, UNEXPECTED_FRAME_SIZE};
 use sharer::capture::recording_frame_bytes;
 
 const ENCODER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Stands in `writing_since` while no frame is being written.
+const IDLE: u64 = u64::MAX;
 const MAX_DIAGNOSTIC_BYTES: usize = 8192;
 // FFmpeg's -fs can overshoot by a packet and final muxing data. Reject any
 // oversized result as well, so it can never enter the save/upload pipeline.
@@ -60,6 +65,15 @@ impl Queue {
     }
 }
 
+/// Whether `FFmpeg` takes too long for one frame. Both times are seconds of the recording.
+///
+/// A pause between two frames is no fault of `FFmpeg`, however long it is.
+/// If Windows sleeps in the middle of a frame, that time still counts. This is likely if `FFmpeg`
+/// cannot keep up, because it is busy with a frame nearly all the time then.
+const fn is_stuck(writing_since: u64, now: u64) -> bool {
+    writing_since != IDLE && now.saturating_sub(writing_since) >= ENCODER_TIMEOUT.as_secs()
+}
+
 pub(super) struct Mp4Writer {
     dimensions: (u32, u32),
     child: Child,
@@ -68,7 +82,7 @@ pub(super) struct Mp4Writer {
     diagnostic: Option<JoinHandle<String>>,
     output: Option<File>,
     started: Instant,
-    progress: Arc<AtomicU64>,
+    writing_since: Arc<AtomicU64>,
     file_limit: u64,
 }
 
@@ -111,7 +125,7 @@ impl Mp4Writer {
             diagnostic: None,
             output: Some(output),
             started: Instant::now(),
-            progress: Arc::new(AtomicU64::new(0)),
+            writing_since: Arc::new(AtomicU64::new(IDLE)),
             file_limit,
         };
         let stderr = encoder
@@ -133,7 +147,7 @@ impl Mp4Writer {
         // At most one queued frame, one being written, and one that is captured or waits.
         // A slow encoder drops new frames instead of building up a recording in RAM.
         let (sender, receiver) = mpsc::sync_channel::<Next>(1);
-        let progress = Arc::clone(&encoder.progress);
+        let writing_since = Arc::clone(&encoder.writing_since);
         let started = encoder.started;
 
         encoder.writer = Some(
@@ -147,8 +161,11 @@ impl Mp4Writer {
                             frame = next;
                         }
 
-                        stdin.write_all(&frame)?;
-                        progress.store(started.elapsed().as_secs(), Ordering::Relaxed);
+                        writing_since.store(started.elapsed().as_secs(), Ordering::Relaxed);
+                        let written = stdin.write_all(&frame);
+
+                        writing_since.store(IDLE, Ordering::Relaxed);
+                        written?;
                     }
 
                     Ok(())
@@ -248,13 +265,19 @@ impl Mp4Writer {
 
             // PATH can resolve to a launcher (for example, a Scoop shim).
             // Terminate its encoder child too, before joining the pipe workers.
-            let _ = Command::new("taskkill")
-                .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
-                .creation_flags(0x0800_0000)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            if let Some(program) = taskkill(std::env::var_os("SystemRoot")) {
+                let _ = Command::new(program)
+                    .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
+                    .creation_flags(0x0800_0000)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            } else {
+                // That child can keep the pipes open, so nobody waits for the workers.
+                self.writer.take();
+                self.diagnostic.take();
+            }
         }
 
         let _ = self.child.kill();
@@ -279,6 +302,18 @@ impl Mp4Writer {
             .metadata()?
             .len())
     }
+}
+
+/// The program of Windows that ends a process with everything that it has started.
+///
+/// Its name alone would also find a program beside `ShareR`.
+/// Without the folder of Windows there is none, because `taskkill` does not run then.
+#[cfg(windows)]
+fn taskkill(system_root: Option<OsString>) -> Option<PathBuf> {
+    system_root
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .map(|root| root.join("System32").join("taskkill.exe"))
 }
 
 fn encoder_command(
@@ -387,11 +422,10 @@ impl FrameWriter for Mp4Writer {
         }
 
         anyhow::ensure!(
-            self.started
-                .elapsed()
-                .as_secs()
-                .saturating_sub(self.progress.load(Ordering::Relaxed))
-                < ENCODER_TIMEOUT.as_secs(),
+            !is_stuck(
+                self.writing_since.load(Ordering::Relaxed),
+                self.started.elapsed().as_secs()
+            ),
             "FFmpeg stopped accepting recording frames"
         );
 

@@ -2,7 +2,7 @@
 
 use std::{
     future::Future,
-    io::{Read, Seek as _, SeekFrom, Write},
+    io::{ErrorKind, Read, Seek as _, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -105,6 +105,22 @@ fn install_into(
     check_cancelled(cancelled)?;
     std::fs::create_dir_all(directory)
         .context("failed to create the FFmpeg installation folder")?;
+    let destination = directory.join(EXECUTABLE);
+
+    // Nothing replaces it after the download either, so nobody has to wait for that first.
+    match destination.symlink_metadata() {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+
+        Err(error) => {
+            return Err(error).context("failed to look into the FFmpeg installation folder");
+        }
+
+        Ok(_) => anyhow::bail!(
+            "another file is in the way; delete {} and try again",
+            destination.display()
+        ),
+    }
+
     let staging = tempfile::Builder::new()
         .prefix(".download-")
         .tempdir_in(directory)?;
@@ -130,7 +146,6 @@ fn install_into(
             source.archive_url, source.sha256, source.provider
         ),
     )?;
-    let destination = directory.join(EXECUTABLE);
 
     candidate
         .persist_noclobber(&destination)

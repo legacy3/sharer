@@ -47,7 +47,15 @@ fn find_in(
         .filter(|directory| directory.is_absolute())
         .map(|directory| directory.join(EXECUTABLE))
         .filter(|candidate| is_executable(candidate))
-        .find_map(|candidate| candidate.canonicalize().ok())
+        .find_map(|candidate| {
+            // One launcher of snap or mise serves many programs. It goes by the name of the
+            // link that started it, so that link has to stay.
+            if cfg!(unix) {
+                Some(candidate)
+            } else {
+                candidate.canonicalize().ok()
+            }
+        })
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -102,7 +110,11 @@ mod tests {
             std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
 
-        executable.canonicalize().unwrap()
+        if cfg!(unix) {
+            executable
+        } else {
+            executable.canonicalize().unwrap()
+        }
     }
 
     #[test]
@@ -142,6 +154,18 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_keeps_the_name_that_it_is_called_by() {
+        let temporary = tempfile::tempdir().unwrap();
+        let link = executable(temporary.path());
+        let launcher = temporary.path().join("launcher");
+
+        std::fs::rename(&link, &launcher).unwrap();
+        std::os::unix::fs::symlink(&launcher, &link).unwrap();
+        assert_eq!(find_in(Some(temporary.path()), [], []), Some(link));
     }
 
     #[cfg(unix)]

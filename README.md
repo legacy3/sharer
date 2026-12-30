@@ -22,6 +22,14 @@ WebP recordings go frame by frame into [a temporary file](#data-and-backups), wh
 
 For smaller video files, choose **MP4** under **Settings → Capture → Recordings → Format**. ShareR checks its managed FFmpeg folder, the folder beside ShareR, `PATH`, and common macOS/Linux installation locations. If FFmpeg is missing when you start recording, choose **Download FFmpeg**, **Record as WebP**, or **Cancel**. The download installs a verified FFmpeg copy in ShareR's per-user application data folder, without administrator access or changes to `PATH`. It shows progress, can be canceled, and respects the proxy requirement. Choose **WebP** to go back to recordings without FFmpeg.
 
+Of the copies in these places, ShareR uses the first one, even if that one does not work. Your own FFmpeg has to be version 5.1 or later with `libx264`. If MP4 recordings fail with a message about FFmpeg, replace that copy, move it out of these places, or put a working one beside ShareR, and record again. After a change of `PATH`, restart ShareR first. If the downloaded copy does not run any more, delete it: ShareR then takes the next one, or offers the download again. WebP recordings work without any of this.
+
+| Platform | Downloaded copy                                                                             |
+| -------- | ------------------------------------------------------------------------------------------- |
+| Windows  | `%LOCALAPPDATA%\sharer\data\tools\ffmpeg\ffmpeg.exe`                                        |
+| macOS    | `~/Library/Application Support/re.sharer/tools/ffmpeg/ffmpeg`                               |
+| Linux    | `$XDG_DATA_HOME/sharer/tools/ffmpeg/ffmpeg`, or `~/.local/share/sharer/tools/ffmpeg/ffmpeg` |
+
 Managed downloads use pinned FFmpeg 9.0.2 builds from Gyan on GitHub (Windows x64) and ffmpeg.martin-riedl.de (macOS and Linux, x64/ARM64). ShareR streams the archive to disk, checks its SHA-256 checksum, extracts only the encoder, and verifies H.264 encoding before publishing the executable. Failed or canceled downloads remove temporary files. Other platforms can use a manually installed FFmpeg with `libx264`.
 
 MP4 records H.264 video without audio using fixed compression settings, in sRGB colors that are tagged as such. WebP remains the default and needs no additional installation. Both formats use the existing frame-rate, duration, size, save, and upload settings. MP4 uses a bounded frame queue, two encoder threads, up to four for the colors, no lookahead, and small MP4 fragments to keep memory independent of recording length. Slow encoding drops frames while using wallclock timestamps. MP4 reserves space for finalization near the configured file limit; oversized results are rejected. FFmpeg memory also depends on frame dimensions. Encoding failures appear on the Capture page.

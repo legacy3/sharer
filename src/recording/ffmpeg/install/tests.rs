@@ -174,6 +174,65 @@ fn duplicate_encoders_and_cancelled_extraction_are_rejected() {
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
 }
 
+/// What an installation says if its folder already has something under the name of `FFmpeg`.
+fn refused_install(directory: &Path) -> String {
+    let source = DownloadSource {
+        provider: "nobody",
+        archive_url: "https://127.0.0.1:1/ffmpeg.zip",
+        sha256: ABC,
+    };
+    let error = install_into(
+        directory,
+        &source,
+        false,
+        &AtomicBool::new(false),
+        |_, _| panic!("a download has begun"),
+    )
+    .unwrap_err();
+
+    format!("{error:#}")
+}
+
+#[test]
+fn a_file_in_the_way_is_named_before_the_download_and_stays() {
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join(EXECUTABLE);
+    let source = directory.path().join("SOURCE.txt");
+
+    std::fs::write(&destination, "not a program").unwrap();
+    std::fs::write(&source, "from somebody else").unwrap();
+    let reason = refused_install(directory.path());
+
+    assert!(reason.contains("in the way"), "{reason}");
+    assert!(
+        reason.contains(&destination.display().to_string()),
+        "{reason}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(destination).unwrap(),
+        "not a program"
+    );
+    assert_eq!(
+        std::fs::read_to_string(source).unwrap(),
+        "from somebody else"
+    );
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_that_leads_nowhere_is_in_the_way_as_well() {
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join(EXECUTABLE);
+
+    std::os::unix::fs::symlink("nowhere", &destination).unwrap();
+    let reason = refused_install(directory.path());
+
+    assert!(reason.contains("in the way"), "{reason}");
+    assert!(destination.is_symlink());
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
 #[test]
 #[ignore = "downloads and verifies the platform FFmpeg build in an isolated temporary folder"]
 fn managed_download_verifies_the_release_and_installs_a_working_encoder() {
