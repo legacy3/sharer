@@ -5,8 +5,8 @@ use std::rc::Rc;
 use anyhow::{Context as _, Result};
 use futures_util::future::join_all;
 use gpui_kit::{
-    App, AppContext as _, AsyncApp, Bounds, Context, DisplayId, IntoElement, Render, Styled as _,
-    Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, div,
+    App, AppContext as _, AsyncApp, Bounds, Context, DisplayId, IntoElement, PlatformDisplay,
+    Render, Styled as _, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, div,
     layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
     point, px, rgb, size,
 };
@@ -35,7 +35,8 @@ pub(in crate::app) struct RecordingFrame(Line);
 #[derive(Debug)]
 enum Line {
     X11(Rc<X11>, Vec<u32>),
-    Wayland(Scene, Vec<WindowHandle<Bar>>),
+    /// With another display that showed something as well, if there is one.
+    Wayland(Scene, Option<DisplayId>, Vec<WindowHandle<Bar>>),
 }
 
 /// A recorded region on its display, in the units that Wayland places windows with.
@@ -66,6 +67,7 @@ impl Native {
         }
 
         let scene = cx.update(|cx| Scene::find(screens, screen, region, cx))?;
+        let other = cx.update(|cx| another(scene.display, screens, &cx.displays()));
         let (width, height) = scene.extent;
         let room = Room {
             display: PhysicalBounds {
@@ -88,7 +90,7 @@ impl Native {
         });
         let windows = join_all(opening).await.into_iter().flatten().collect();
 
-        Some(RecordingFrame(Line::Wayland(scene, windows)))
+        Some(RecordingFrame(Line::Wayland(scene, other, windows)))
     }
 }
 
@@ -100,7 +102,7 @@ impl Scene {
         cx: &App,
     ) -> Option<Self> {
         let captured = screens.get(screen)?;
-        let display = display_of(captured, screen, &cx.displays())?.id();
+        let display = display_of(captured, &cx.displays())?.id();
         let [x, y, width, height] = captured.region_in_units(region)?;
 
         Some(Self {
@@ -117,11 +119,31 @@ impl Scene {
     }
 }
 
+/// Find a display besides this one that gave a picture. One that is switched off gave none.
+pub(super) fn another(
+    recorded: DisplayId,
+    screens: &[CapturedScreen],
+    displays: &[Rc<dyn PlatformDisplay>],
+) -> Option<DisplayId> {
+    screens
+        .iter()
+        .filter_map(|screen| Some(display_of(screen, displays)?.id()))
+        .find(|display| *display != recorded)
+}
+
 impl RecordingFrame {
     /// What is recorded, or `None` on X11, where windows are placed on the whole desktop.
     pub(super) const fn scene(&self) -> Option<Scene> {
         match &self.0 {
-            Line::Wayland(scene, _) => Some(*scene),
+            Line::Wayland(scene, ..) => Some(*scene),
+            Line::X11(..) => None,
+        }
+    }
+
+    /// Another display on which something can be seen. One that is switched off is none.
+    pub(super) const fn other_display(&self) -> Option<DisplayId> {
+        match &self.0 {
+            Line::Wayland(_, other, _) => *other,
             Line::X11(..) => None,
         }
     }
@@ -136,7 +158,7 @@ impl RecordingFrame {
                 let _ = x11.connection.flush();
             }
 
-            Line::Wayland(_, windows) => {
+            Line::Wayland(.., windows) => {
                 for window in windows {
                     let _ = window.update(cx, |_, window, _| window.remove_window());
                 }

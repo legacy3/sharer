@@ -91,8 +91,8 @@ impl ScreenInUse {
     /// The windows on this display, as a click on its overlay would take them.
     #[cfg(target_os = "linux")]
     pub(super) fn windows(self) -> Option<Vec<WindowRegion>> {
-        if wayland::Session::connect().is_some() {
-            return wayland::windows_of_main_display();
+        if let Some(session) = wayland::Session::connect() {
+            return session.windows_of_main();
         }
 
         let Some(desktop) = x11::Desktop::connect() else {

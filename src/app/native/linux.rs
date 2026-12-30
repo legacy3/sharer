@@ -997,7 +997,7 @@ impl Native {
                 .iter()
                 .enumerate()
                 .map(|(screen, captured)| {
-                    let display = display_of(captured, screen, &displays).context(CHANGED)?;
+                    let display = display_of(captured, &displays).context(CHANGED)?;
 
                     Ok(OverlayPlacement {
                         screen,
@@ -1114,7 +1114,6 @@ impl Native {
 /// Its positions are no help: some compositors report the same one for every display.
 fn display_of<'a>(
     screen: &CapturedScreen,
-    index: usize,
     displays: &'a [Rc<dyn PlatformDisplay>],
 ) -> Option<&'a Rc<dyn PlatformDisplay>> {
     let is_named = displays.iter().any(|display| display.uuid().is_ok());
@@ -1128,10 +1127,18 @@ fn display_of<'a>(
     }
 
     // Older compositors give no names. Both sides count the displays in the same order then.
+    numbered(displays, screen.number()?)
+}
+
+/// The display with this number in the list of the compositor.
+fn numbered(
+    displays: &[Rc<dyn PlatformDisplay>],
+    number: usize,
+) -> Option<&Rc<dyn PlatformDisplay>> {
     let mut ordered = displays.iter().collect::<Vec<_>>();
 
     ordered.sort_by_key(|display| u64::from(display.id()));
-    ordered.get(index).copied()
+    ordered.get(number).copied()
 }
 
 /// On Wayland only the compositor knows which display a full-screen window ended up on.
@@ -1142,10 +1149,7 @@ async fn show_matching_display(overlay: WindowHandle<RegionOverlay>, cx: &mut As
             let screen = overlay
                 .screens()
                 .iter()
-                .enumerate()
-                .position(|(index, screen)| {
-                    display_of(screen, index, std::slice::from_ref(&display)).is_some()
-                });
+                .position(|screen| display_of(screen, std::slice::from_ref(&display)).is_some());
 
             if let Some(screen) = screen {
                 overlay.show_screen(screen, window, cx);

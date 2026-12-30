@@ -1,9 +1,12 @@
-//! The software driver, the X server, and what the window manager makes of a hidden window.
+//! The software driver, the displays of a Wayland compositor, the X server, and what the window
+//! manager makes of a hidden window.
 
 mod screen;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use gpui_kit::DisplayId;
+use image::RgbaImage;
 use x11rb::protocol::{
     Event,
     xproto::{
@@ -171,6 +174,52 @@ fn the_software_driver_of_the_running_architecture_is_preferred() {
         std::fs::write(&path, "").unwrap();
         assert_eq!(software_vulkan_driver(&directories), Some(path));
     }
+}
+
+/// A display of a compositor that gives no names.
+#[derive(Debug)]
+struct Nameless(u64);
+
+impl PlatformDisplay for Nameless {
+    fn id(&self) -> DisplayId {
+        DisplayId::new(self.0)
+    }
+
+    fn uuid(&self) -> Result<Uuid> {
+        anyhow::bail!("it has no name")
+    }
+
+    fn bounds(&self) -> Bounds<Pixels> {
+        Bounds::default()
+    }
+
+    fn refresh_interval(&self) -> Option<Duration> {
+        None
+    }
+}
+
+fn nameless<const COUNT: usize>(ids: [u64; COUNT]) -> [Rc<dyn PlatformDisplay>; COUNT] {
+    ids.map(|id| Rc::new(Nameless(id)) as Rc<dyn PlatformDisplay>)
+}
+
+#[test]
+fn a_display_without_a_name_is_found_by_its_number() {
+    // The interface can list them in another order than the compositor.
+    let displays = nameless([9, 4]);
+    let found = |number| numbered(&displays, number).map(|display| u64::from(display.id()));
+
+    assert_eq!([0, 1, 2].map(found), [Some(4), Some(9), None]);
+}
+
+#[test]
+fn a_slip_never_goes_to_a_display_that_gave_no_picture() {
+    let displays = nameless([4, 9]);
+    // This is the first one. The other one is switched off.
+    let screens = [CapturedScreen::from_preview(RgbaImage::new(2, 1), (0, 0))];
+    let beside = |recorded| frame::another(DisplayId::new(recorded), &screens, &displays);
+
+    assert_eq!(beside(4), None);
+    assert_eq!(beside(9), Some(DisplayId::new(4)));
 }
 
 #[test]

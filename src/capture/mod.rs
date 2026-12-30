@@ -141,6 +141,7 @@ impl CapturedScreen {
         Self {
             #[cfg(target_os = "linux")]
             wayland: Some(WaylandIdentity {
+                number: 0,
                 connector: None,
                 place: desktop_bounds,
             }),
@@ -269,6 +270,15 @@ impl CapturedScreen {
         self.wayland.as_ref()?.connector.as_deref()
     }
 
+    /// Return the place of the display in the list of its Wayland compositor.
+    ///
+    /// A display that is switched off is in that list as well, although nobody captures it.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn number(&self) -> Option<usize> {
+        self.wayland.as_ref().map(|identity| identity.number)
+    }
+
     /// Whether a click can take a window, or only the whole display.
     #[must_use]
     pub const fn offers_windows(&self) -> bool {
@@ -385,10 +395,21 @@ impl ChosenRegion {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg(target_os = "linux")]
 struct WaylandIdentity {
+    /// Its place in the list of the compositor, which also has those without a picture.
+    /// It changes when a display before it comes or goes.
+    number: usize,
     /// The connector, for example `DP-1`. Nothing if the compositor gives no names.
     connector: Option<String>,
     /// Where the display is and how large, in units of the compositor. They are no pixels.
     place: DesktopBounds,
+}
+
+#[cfg(target_os = "linux")]
+impl WaylandIdentity {
+    /// Whether both are the same display, whatever its number is by now.
+    fn is_same_display(&self, other: &Self) -> bool {
+        self.connector == other.connector && self.place == other.place
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -708,10 +729,11 @@ pub const fn has_screen_access() -> bool {
 /// Freeze the desktop, so that somebody can choose a region of it.
 ///
 /// This waits for every display, and it can ask for permission on Wayland.
+/// Some compositors there give no picture of a display that is switched off. It is left out.
 ///
 /// # Errors
 ///
-/// Returns an error when a display delivers no picture or none is connected.
+/// Returns an error when a display that is not left out delivers no picture, or when none is left.
 pub fn freeze_displays() -> Result<Vec<CapturedScreen>> {
     #[cfg(target_os = "macos")]
     let screens = vec![macos::capture_region_source(SELECTOR_PREVIEW_PIXELS)?];

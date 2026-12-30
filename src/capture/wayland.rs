@@ -5,6 +5,8 @@
 //! Here the compositor says where a display is, and the picture itself says how large it is.
 
 mod client;
+#[cfg(test)]
+mod fake;
 mod portal;
 
 use std::cell::RefCell;
@@ -14,7 +16,7 @@ use image::{RgbaImage, imageops};
 use num_traits::ToPrimitive as _;
 use x11rb::protocol::{randr::ConnectionExt as _, xproto::ConnectionExt as _};
 
-use self::client::Compositor;
+use self::client::{CHANGED, Compositor, Refused};
 use super::{
     ChosenRegion, CropBounds, DISPLAYS_CHANGED, DesktopBounds, DisplayLayout, Pointer,
     WaylandIdentity, WindowRegion, exact_window_bounds,
@@ -68,12 +70,10 @@ impl Session {
             .collect()
     }
 
-    /// Take a picture of every display.
+    /// Take a picture of every display that is not switched off.
     pub(super) fn capture(&mut self) -> Result<Vec<Display>> {
         let pictures = if self.compositor.gives_pictures() {
-            (0..self.compositor.outputs().len())
-                .map(|output| self.compositor.capture(output, Pointer::Hidden))
-                .collect::<Result<Vec<_>>>()
+            self.expose()
                 .context("the compositor returned no picture")?
         } else {
             let places = self
@@ -84,31 +84,33 @@ impl Session {
                 .collect::<Vec<_>>();
 
             cut_apart(&portal::capture_desktop()?, &places)
+                .into_iter()
+                .enumerate()
+                .collect()
         };
-        let identities = self
-            .compositor
-            .outputs()
-            .iter()
-            .map(|output| WaylandIdentity {
+        let outputs = self.compositor.outputs();
+        let pictures = pictures.into_iter().map(|(number, picture)| {
+            let output = &outputs[number];
+            let identity = WaylandIdentity {
+                number,
                 connector: output.name.clone(),
                 place: output.place,
-            });
+            };
 
-        Ok(line_up(identities.zip(pictures)))
+            (identity, picture)
+        });
+
+        Ok(line_up(pictures))
     }
 
     /// Take a picture of the main display.
     ///
     /// The pointer is in it if the compositor can do that.
     pub(super) fn capture_main(&mut self) -> Result<RgbaImage> {
-        let main = main_display();
-        let outputs = self.compositor.outputs();
-        let index = outputs
-            .iter()
-            .position(|output| main.is_some() && output.name == main)
-            .unwrap_or_default();
+        let names = self.names();
+        let index = main_number(&names, main_display().as_deref());
 
-        anyhow::ensure!(!outputs.is_empty(), "no display is connected");
+        anyhow::ensure!(!names.is_empty(), "no display is connected");
 
         if self.compositor.gives_pictures() {
             return self
@@ -120,18 +122,59 @@ impl Session {
         Ok(self.capture()?.swap_remove(index).picture)
     }
 
+    /// The windows on the display of [`Self::capture_main`] that programs for X have opened.
+    pub(super) fn windows_of_main(&self) -> Option<Vec<WindowRegion>> {
+        let main = seen_by_x(&self.names(), &x_displays()?)?;
+
+        Some(super::visible_window_regions(
+            &xcap::Window::all().ok()?,
+            main,
+            place,
+        ))
+    }
+
     /// Follow one region, in the coordinates of [`Display::bounds`].
     pub(super) fn record(mut self, chosen: &ChosenRegion, pointer: Pointer) -> Result<Film> {
         let displays = self.capture()?;
         let (display, crop) = find(&displays, chosen)?;
+        let display = &displays[display];
 
         Ok(Film {
-            display,
-            extent: displays[display].picture.dimensions(),
+            display: display.identity.number,
+            extent: display.picture.dimensions(),
             crop,
             pointer,
             compositor: RefCell::new(self.compositor),
         })
+    }
+
+    /// What the compositor calls its displays, in its order.
+    fn names(&self) -> Vec<Option<&str>> {
+        self.compositor
+            .outputs()
+            .iter()
+            .map(|output| output.name.as_deref())
+            .collect()
+    }
+
+    /// Take one picture after the other, each with the number of its display.
+    fn expose(&mut self) -> Result<Vec<(usize, RgbaImage)>> {
+        let mut pictures = Vec::new();
+        let mut refusal = None;
+
+        for number in 0..self.compositor.outputs().len() {
+            match self.compositor.capture(number, Pointer::Hidden) {
+                Ok(picture) => pictures.push((number, picture)),
+                // A display that is switched off is no reason to give up the others.
+                Err(error) if error.is::<Refused>() => refusal = Some(error),
+                Err(error) => return Err(error),
+            }
+        }
+
+        match refusal {
+            Some(refusal) if pictures.is_empty() => Err(refusal),
+            _ => Ok(pictures),
+        }
     }
 }
 
@@ -140,6 +183,7 @@ impl Session {
 pub(super) struct Film {
     /// The connection stays open between the pictures.
     compositor: RefCell<Compositor>,
+    /// Its number at the compositor.
     display: usize,
     /// How many pixels the display had when the region was chosen.
     extent: (u32, u32),
@@ -154,10 +198,7 @@ impl Film {
             .borrow_mut()
             .capture(self.display, self.pointer)?;
 
-        anyhow::ensure!(
-            picture.dimensions() == self.extent,
-            "the display has changed since the recording started"
-        );
+        anyhow::ensure!(picture.dimensions() == self.extent, CHANGED);
 
         Ok(cut(&picture, self.crop))
     }
@@ -167,11 +208,12 @@ impl Film {
 ///
 /// The place alone does not tell. It moves when a display before this one gets another size.
 fn find(displays: &[Display], chosen: &ChosenRegion) -> Result<(usize, CropBounds)> {
+    let wanted = chosen.wayland.as_ref().context(DISPLAYS_CHANGED)?;
     let (index, display) = displays
         .iter()
         .enumerate()
         .find(|(_, display)| {
-            chosen.wayland.as_ref() == Some(&display.identity) && chosen.is_on(display.bounds)
+            wanted.is_same_display(&display.identity) && chosen.is_on(display.bounds)
         })
         .context(DISPLAYS_CHANGED)?;
     let (width, height) = display.picture.dimensions();
@@ -212,19 +254,31 @@ pub(super) fn window_regions(display: &Display) -> Vec<WindowRegion> {
         .collect()
 }
 
-/// The windows on the main display that programs for X have opened.
-pub(super) fn windows_of_main_display() -> Option<Vec<WindowRegion>> {
-    let displays = x_displays()?;
-    let main = displays
+/// The number of the main display at the compositor. Without a main one, it is the first.
+fn main_number(names: &[Option<&str>], main: Option<&str>) -> usize {
+    names
         .iter()
-        .find(|display| display.is_main)
-        .or_else(|| displays.first())?;
+        .position(|name| main.is_some() && *name == main)
+        .unwrap_or_default()
+}
 
-    Some(super::visible_window_regions(
-        &xcap::Window::all().ok()?,
-        main.bounds,
-        place,
-    ))
+/// Where the X server sees the main display of the compositor.
+///
+/// The two can list their displays in another order, so only a name tells which one is meant.
+fn seen_by_x(names: &[Option<&str>], displays: &[XDisplay]) -> Option<DesktopBounds> {
+    // Old X servers have names of their own, but a single display leaves no doubt.
+    if let ([_], [only]) = (names, displays) {
+        return Some(only.bounds);
+    }
+
+    let main = displays.iter().find(|display| display.is_main);
+    let main = main_number(names, main.map(|display| display.name.as_str()));
+    let name = names.get(main).copied()??;
+
+    displays
+        .iter()
+        .find(|display| display.name == name)
+        .map(|display| display.bounds)
 }
 
 /// Where a program for X has opened a window. A frame around it is not known here.
@@ -348,146 +402,4 @@ fn around(one: DesktopBounds, other: DesktopBounds) -> DesktopBounds {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::capture::DesktopRegion;
-
-    const fn place(x: i32, y: i32, width: u32, height: u32) -> DesktopBounds {
-        DesktopBounds {
-            x,
-            y,
-            width,
-            height,
-        }
-    }
-
-    /// A picture where every pixel says where it is.
-    fn numbered(width: u32, height: u32) -> RgbaImage {
-        RgbaImage::from_fn(width, height, |x, y| {
-            let byte = |value: u32| u8::try_from(value).unwrap();
-
-            image::Rgba([byte(x), byte(y), 0, 255])
-        })
-    }
-
-    fn identity(name: Option<&str>, place: DesktopBounds) -> WaylandIdentity {
-        WaylandIdentity {
-            connector: name.map(ToOwned::to_owned),
-            place,
-        }
-    }
-
-    /// Displays that the compositor calls like this and puts there.
-    fn displays<const COUNT: usize>(
-        described: [(Option<&str>, DesktopBounds); COUNT],
-    ) -> Vec<Display> {
-        line_up(described.into_iter().map(|(name, place)| {
-            let picture = numbered(place.width, place.height);
-
-            (identity(name, place), picture)
-        }))
-    }
-
-    /// Some compositors report the same place for every display.
-    fn named<const COUNT: usize>(sizes: [(&str, u32, u32); COUNT]) -> Vec<Display> {
-        displays(sizes.map(|(name, width, height)| (Some(name), place(0, 0, width, height))))
-    }
-
-    /// A region of 20 × 10 pixels that somebody has chosen on a display.
-    fn chosen(display: &Display, x: i32, y: i32) -> ChosenRegion {
-        ChosenRegion {
-            region: DesktopRegion {
-                x: display.bounds.x + x,
-                y: display.bounds.y + y,
-                width: 20,
-                height: 10,
-            },
-            display: display.bounds,
-            wayland: Some(display.identity.clone()),
-        }
-    }
-
-    #[test]
-    fn a_scaled_display_is_kept_whole() {
-        // The compositor says 100 × 60, and the picture has twice as many pixels.
-        let desktop = numbered(200, 120);
-        let pictures = cut_apart(&desktop, &[place(0, 0, 100, 60)]);
-
-        assert_eq!(pictures, [desktop]);
-    }
-
-    #[test]
-    fn a_picture_of_the_desktop_is_cut_where_its_displays_meet() {
-        // The second display is left of the first one and a bit lower.
-        let places = [place(0, 0, 60, 40), place(-40, 10, 40, 30)];
-        let pictures = cut_apart(&numbered(200, 80), &places);
-
-        assert_eq!(pictures[0].dimensions(), (120, 80));
-        assert_eq!(pictures[0].get_pixel(0, 0).0[..2], [80, 0]);
-        assert_eq!(pictures[1].dimensions(), (80, 60));
-        assert_eq!(pictures[1].get_pixel(0, 0).0[..2], [0, 20]);
-    }
-
-    #[test]
-    fn a_region_is_cut_out_of_the_display_that_has_it() {
-        let displays = named([("DP-1", 200, 120), ("eDP-1", 90, 60)]);
-        let (display, crop) = find(&displays, &chosen(&displays[1], 30, 40)).unwrap();
-        let picture = cut(&displays[display].picture, crop);
-
-        assert_eq!(display, 1);
-        assert_eq!(picture.dimensions(), (20, 10));
-        assert_eq!(picture.get_pixel(0, 0).0[..2], [30, 40]);
-    }
-
-    /// The recording asks the compositor once more, after somebody has chosen the region.
-    #[test]
-    fn a_region_is_never_cut_out_of_another_display() {
-        let before = named([("DP-1", 100, 60), ("DP-2", 100, 60)]);
-        let region = chosen(&before[1], 20, 10);
-
-        for (changed, after) in [
-            // The place of the region is on the first display now.
-            ("wider", named([("DP-1", 160, 60), ("DP-2", 100, 60)])),
-            ("swapped", named([("DP-2", 100, 60), ("DP-1", 100, 60)])),
-            ("larger", named([("DP-1", 100, 60), ("DP-2", 200, 120)])),
-            ("replaced", named([("DP-1", 100, 60), ("DP-3", 100, 60)])),
-        ] {
-            let error = find(&after, &region).unwrap_err();
-
-            assert_eq!(error.to_string(), DISPLAYS_CHANGED, "{changed}");
-        }
-
-        assert_eq!(find(&before, &region).unwrap().0, 1);
-    }
-
-    /// The compositor can list its displays in another order at any time.
-    #[test]
-    fn displays_without_a_name_are_told_apart_by_their_places() {
-        let (left, right) = (place(0, 0, 100, 60), place(100, 0, 100, 60));
-        let before = displays([(None, left), (None, right)]);
-        let region = chosen(&before[1], 20, 10);
-
-        assert_eq!(find(&before, &region).unwrap().0, 1);
-
-        let after = displays([(None, right), (None, left)]);
-        let error = find(&after, &region).unwrap_err();
-
-        assert_eq!(error.to_string(), DISPLAYS_CHANGED);
-    }
-
-    #[test]
-    fn displays_do_not_overlap_whatever_their_scale_is() {
-        let scaled = identity(Some("DP-1"), place(0, 0, 100, 60));
-        let plain = identity(Some("eDP-1"), place(100, 0, 90, 60));
-        let pictures = [
-            (scaled.clone(), RgbaImage::new(200, 120)),
-            (plain.clone(), RgbaImage::new(90, 60)),
-        ];
-        let displays = line_up(pictures.into_iter());
-
-        assert_eq!(displays[0].bounds, place(0, 0, 200, 120));
-        assert_eq!(displays[1].bounds, place(200, 0, 90, 60));
-        assert_eq!(displays[0].identity, scaled);
-        assert_eq!(displays[1].identity, plain);
-    }
-}
+mod tests;

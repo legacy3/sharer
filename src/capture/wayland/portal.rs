@@ -1,5 +1,7 @@
 //! A picture of the desktop from the desktop portal, which may ask the user first.
 
+use std::{io::ErrorKind, path::Path};
+
 use anyhow::{Context as _, Result};
 use ashpd::{
     PortalError,
@@ -25,15 +27,38 @@ pub(super) fn capture_desktop() -> Result<RgbaImage> {
         .ok()
         .and_then(|address| address.to_file_path().ok())
         .context("the desktop portal returned no file")?;
-    let picture = image::ImageReader::open(&path)
-        .context("the picture of the desktop portal cannot be opened")?
-        .with_guessed_format()?
-        .decode()
-        .context("the picture of the desktop portal cannot be read");
-    // The portal hands the file over, and nobody else would ever remove it.
-    let _ = std::fs::remove_file(path);
 
-    Ok(picture?.into_rgba8())
+    take(&path)
+}
+
+/// Read a picture that the portal hands over, and remove its file.
+///
+/// Nobody else would ever do that.
+/// The file can show the whole desktop, also where `ShareR` cannot read it.
+fn take(path: &Path) -> Result<RgbaImage> {
+    let picture = read(path);
+
+    match (picture, std::fs::remove_file(path)) {
+        (Err(error), Err(kept)) if kept.kind() != ErrorKind::NotFound => {
+            Err(error.context("the picture of the desktop portal can be neither read nor removed"))
+        }
+
+        // Whoever has the picture does not lose it because its file stays.
+        (picture, _) => picture,
+    }
+}
+
+fn read(path: &Path) -> Result<RgbaImage> {
+    const UNREADABLE: &str = "the picture of the desktop portal cannot be read";
+
+    let picture = image::ImageReader::open(path)
+        .context("the picture of the desktop portal cannot be opened")?
+        .with_guessed_format()
+        .context(UNREADABLE)?
+        .decode()
+        .context(UNREADABLE)?;
+
+    Ok(picture.into_rgba8())
 }
 
 async fn ask() -> Result<String, ashpd::Error> {
@@ -75,5 +100,93 @@ mod tests {
         assert!(canceled.is::<Canceled>());
         assert!(!refused.is::<Canceled>());
         assert_eq!(refused.to_string(), REFUSED);
+    }
+
+    fn assert_gone(path: &Path) {
+        let found = std::fs::symlink_metadata(path);
+
+        assert_eq!(found.unwrap_err().kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_picture_of_the_portal_is_taken_out_of_its_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Screenshot.png");
+        let picture = RgbaImage::from_pixel(3, 2, image::Rgba([250, 130, 10, 255]));
+
+        picture.save(&path).unwrap();
+
+        assert_eq!(take(&path).unwrap(), picture);
+        assert_gone(&path);
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_read_does_not_stay_either() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Screenshot.png");
+
+        std::fs::write(&path, b"no picture").unwrap();
+
+        let error = take(&path).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "the picture of the desktop portal cannot be read"
+        );
+        assert_gone(&path);
+
+        // A link to itself cannot even be opened.
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+
+        let error = take(&path).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "the picture of the desktop portal cannot be opened"
+        );
+        assert_gone(&path);
+    }
+
+    #[test]
+    fn only_the_path_that_was_handed_over_is_removed() {
+        let folder = tempfile::tempdir().unwrap();
+        let (file, link) = (folder.path().join("a.png"), folder.path().join("b.png"));
+
+        std::fs::write(&file, b"no picture").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        take(&link).unwrap_err();
+
+        assert_gone(&link);
+        assert_eq!(std::fs::read(&file).unwrap(), b"no picture");
+    }
+
+    #[test]
+    fn a_file_that_stays_costs_no_picture_and_hides_no_error() {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt as _};
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Screenshot.png");
+        let picture = RgbaImage::new(3, 2);
+
+        picture.save(&path).unwrap();
+        // Nobody but root can remove a file from such a folder.
+        std::fs::set_permissions(folder.path(), Permissions::from_mode(0o500)).unwrap();
+
+        let taken = take(&path);
+
+        std::fs::set_permissions(folder.path(), Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(taken.unwrap(), picture);
+
+        // A folder can be opened, but neither read nor removed like a file.
+        let error = take(folder.path()).unwrap_err();
+
+        assert!(folder.path().exists());
+        assert!(
+            format!("{error:#}").starts_with(
+                "the picture of the desktop portal can be neither read nor removed: \
+                the picture of the desktop portal cannot be read: "
+            ),
+            "{error:#}"
+        );
     }
 }

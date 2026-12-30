@@ -252,6 +252,7 @@ mod regions {
         };
         let screen = |units: Option<(u32, u32)>| CapturedScreen {
             wayland: units.map(|(width, height)| WaylandIdentity {
+                number: 0,
                 connector: None,
                 place: DesktopBounds {
                     x: 1280,
