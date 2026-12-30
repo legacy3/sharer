@@ -121,6 +121,10 @@ fn a_link_that_deletes_is_left_out() {
             r#"{"del_url":"(hidden)","sent":["http://files.example:80(hidden)?a","(hidden)"]}"#,
         ),
         (
+            r#"{"destroy":"https:\/\/files.example\/destroy\/fake","link":"https://files.example/a"}"#,
+            r#"{"destroy":"(hidden)","link":"https://files.example/a"}"#,
+        ),
+        (
             r#"{"data":{"deletehash":"fake-hash","id":17},"error":"fake-hash is in use"}"#,
             "(hidden) is in use",
         ),

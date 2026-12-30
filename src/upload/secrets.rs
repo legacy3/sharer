@@ -35,7 +35,7 @@ const PLAIN_WORDS: &str = "\
     a accepted access account active after all allowed already an and anonymous any are at \
     auto automatic automatically available be because been before between by can canceled \
     cancelled cannot code completed contact could date day days delete deleted deletes \
-    deletion denied did disabled do does doesn done enabled equal error exist exists \
+    deletion denied destroy did disabled do does doesn done enabled equal error exist exists \
     expiration expired expires fail failed failure false field file files following for \
     forbidden format found from greater guest guests has hash have header host hour hours id \
     if ignored image images in inactive incorrect integer invalid is it its keep key larger \
@@ -395,11 +395,14 @@ fn login(address: &Url) -> String {
     STANDARD.encode(Reading::of(&written).decoded().bytes)
 }
 
-/// Hosts call it `deleteLink`, `deletion_url`, `deletehash`, `del_url`, or something like it.
+/// Hosts call it `deleteLink`, `deletion_url`, `deletehash`, `del_url`, `destroy`, or similar.
 fn speaks_of_deletion(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
 
-    name.contains("delet") || name.contains("remov") || name.starts_with("del_")
+    name.contains("delet")
+        || name.contains("remov")
+        || name.contains("destroy")
+        || name.starts_with("del_")
 }
 
 /// The places of all links in a text that speaks of deleting.

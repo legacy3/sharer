@@ -68,7 +68,8 @@ pub struct Cli {
 
     /// Save an uploader provider or custom endpoint and exit.
     ///
-    /// Until you choose one, uploads go to Litterbox, which deletes them after 3 days.
+    /// Until you choose one, uploads go to img.fish.
+    /// It takes only images, videos, and sound, and does not say how long it keeps them.
     #[arg(
         long,
         value_name = "PROVIDER_OR_URL",

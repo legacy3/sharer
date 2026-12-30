@@ -10,8 +10,10 @@ use gpui_kit::{
     test::{ElementSnapshot, TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use sharer::{
-    config::RecordingFormat, history::HistoryEntry, presentation::format_size,
-    upload::UploadPayload,
+    config::RecordingFormat,
+    history::HistoryEntry,
+    presentation::format_size,
+    upload::{UploadPayload, UploaderKind},
 };
 
 use super::harness::{TestApp, words};
@@ -737,6 +739,11 @@ fn a_second_click_does_not_stop_the_download_it_started(cx: &mut TestAppContext)
     ));
 }
 
+/// The app with a host that takes texts.
+fn open_for_text(cx: &mut TestAppContext) -> TestApp<'_> {
+    TestApp::open_with(cx, |config| config.uploader_kind = UploaderKind::Litterbox)
+}
+
 /// The question before a text from the clipboard goes to a host.
 fn ask_about_text(app: &mut TestApp<'_>, text: &str) {
     let text = UploadPayload::from_bytes(
@@ -776,7 +783,7 @@ fn agreed_text(app: &mut TestApp<'_>) -> String {
 fn a_copied_text_can_be_read_before_it_goes_out(cx: &mut TestAppContext) {
     const TEXT: &str = "Meeting notes\n1. Costs";
 
-    let mut app = TestApp::open(cx);
+    let mut app = open_for_text(cx);
 
     ask_about_text(&mut app, TEXT);
     assert!(app.says(TEXT));
@@ -796,7 +803,7 @@ fn a_text_that_is_shown_in_part_goes_out_as_a_whole(cx: &mut TestAppContext) {
          uploaded.",
         format_size(text.len() as u64)
     );
-    let mut app = TestApp::open(cx);
+    let mut app = open_for_text(cx);
 
     ask_about_text(&mut app, &text);
     assert_eq!(app.value("confirmation-facts"), facts);
@@ -827,7 +834,7 @@ fn a_text_from_right_to_left_can_be_read_from_end_to_end(cx: &mut TestAppContext
     let arabic = (long_line([ARABIC; 3]), true);
     let hebrew = (long_line([HEBREW; 3]), true);
     let from_right = (long_line([HEBREW, LATIN, "12 "]), true);
-    let mut app = TestApp::open(cx);
+    let mut app = open_for_text(cx);
 
     for lines in [
         vec![arabic, (String::new(), false), latin.clone()],
@@ -916,7 +923,7 @@ fn bar_of_the_text(app: &mut TestApp<'_>) -> Option<Bounds<Pixels>> {
 /// Without a bar nobody would know that there is more of the text than what is in view.
 #[gpui_kit::test]
 fn a_text_that_goes_on_out_of_view_always_says_so(cx: &mut TestAppContext) {
-    let mut app = TestApp::open(cx);
+    let mut app = open_for_text(cx);
 
     // Every other bar is gone at once, and not only after a moment.
     app.cx.update(|cx| {
@@ -962,7 +969,7 @@ fn a_text_that_goes_on_out_of_view_always_says_so(cx: &mut TestAppContext) {
 /// Everybody else reads long lines without moving anything.
 #[gpui_kit::test]
 fn a_text_from_left_to_right_is_broken_into_lines(cx: &mut TestAppContext) {
-    let mut app = TestApp::open(cx);
+    let mut app = open_for_text(cx);
 
     for text in [
         "Meeting notes ".repeat(40),

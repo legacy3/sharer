@@ -359,6 +359,7 @@ mod tests {
         for (kind, takes_key) in [
             (UploaderKind::Custom, true),
             (UploaderKind::Imgur, true),
+            (UploaderKind::ImgFish, false),
             (UploaderKind::Catbox, false),
             (UploaderKind::Litterbox, false),
         ] {
@@ -387,6 +388,10 @@ mod tests {
         assert_eq!(
             told(r#"{"success":false,"data":{"error":"Only pictures are allowed."}}"#),
             "the host refused the upload: Only pictures are allowed."
+        );
+        assert_eq!(
+            told(r#"{"error":"File type not allowed"}"#),
+            "the host refused the upload: File type not allowed"
         );
         assert_eq!(told(r#"{"code":17}"#), "the host refused the upload");
     }

@@ -332,7 +332,7 @@ if [[ ! -e "$work_dir/tray-ready" ]]; then
 fi
 
 export SHARER_CONFIG_DIR="$XDG_CONFIG_HOME/sharer"
-"$binary" --init litterbox >/dev/null
+"$binary" --init img.fish >/dev/null
 database="$SHARER_CONFIG_DIR/sharer.sqlite3"
 capture_directory="$HOME/Pictures/ShareR"
 sample_directory="$capture_directory/$(date +%Y-%m)"

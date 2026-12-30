@@ -190,7 +190,7 @@ fn new_configs_enable_uploads_and_sound_with_a_usable_provider() {
 
     assert!(config.behavior.save_captures);
     assert!(config.behavior.auto_upload_captures);
-    assert_eq!(config.uploader_kind, UploaderKind::Litterbox);
+    assert_eq!(config.uploader_kind, UploaderKind::ImgFish);
     assert!(config.upload_target().validate().is_ok());
     assert!(config.behavior.completion_sound);
     assert!(config.behavior.copy_link_after_upload);

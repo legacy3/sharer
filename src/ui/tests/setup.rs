@@ -270,22 +270,24 @@ fn uploads_have_to_be_chosen(cx: &mut TestAppContext) {
             wizard.provider,
             wizard.draft.behavior.auto_upload_captures
         )),
-        (Some(UploaderKind::Litterbox), true)
+        (Some(UploaderKind::ImgFish), true)
     );
-    assert!(summary(&mut app).contains("Public for 3 days"));
+    assert!(!summary(&mut app).contains("Public for"));
+    assert!(summary(&mut app).contains("Public"));
 
-    choose(&mut app, "Catbox");
+    choose(&mut app, "Litterbox");
     assert_eq!(
         wizard(&mut app, |wizard| (
             wizard.provider,
             wizard.draft.behavior.auto_upload_captures
         )),
-        (Some(UploaderKind::Catbox), true)
+        (Some(UploaderKind::Litterbox), true)
     );
-    assert!(!summary(&mut app).contains("Public for"));
-    assert!(summary(&mut app).contains("Public"));
+    assert!(summary(&mut app).contains("Public for 3 days"));
 
-    app.click("setup-local");
+    // The list follows the times of the host until nothing opens any more.
+    wait(&mut app);
+    choose(&mut app, "setup-local");
     assert_eq!(
         wizard(&mut app, |wizard| (
             wizard.provider,
@@ -311,7 +313,7 @@ fn everything_can_be_chosen_with_the_keyboard(cx: &mut TestAppContext) {
     app.press("tab");
     assert!(app.is_focused("setup-folder-change"));
     app.press("tab");
-    assert!(app.is_focused("Litterbox"));
+    assert!(app.is_focused("img.fish"));
     app.press("down");
     assert!(app.is_focused("Catbox"));
 
@@ -632,7 +634,7 @@ fn waits_for_another_host(app: &mut TestApp<'_>, closed: UploaderKind) -> bool {
 
     wizard(app, |wizard| wizard.provider) == Some(closed)
         && says(app, &reason)
-        && ["Litterbox", "Catbox"]
+        && ["img.fish", "Catbox", "Litterbox"]
             .iter()
             .all(|host| app.find(*host).checked() == Some(false))
 }
@@ -714,14 +716,14 @@ fn the_button_gets_no_other_host_for_one_that_closed(cx: &mut TestAppContext) {
     app.press("enter");
     app.click("setup-host-change");
     assert!(waits_for_another_host(&mut app, UploaderKind::Uguu));
-    assert!(app.is_focused("Litterbox"), "the choice begins here");
+    assert!(app.is_focused("img.fish"), "the choice begins here");
 
     app.click("setup-continue");
     assert_eq!(step(&mut app), WizardStep::Destination);
     assert!(waits_for_another_host(&mut app, UploaderKind::Uguu));
 
     // The arrow keys choose, and only then Enter goes on.
-    app.tab_to("Litterbox");
+    app.tab_to("img.fish");
     app.press("down");
     app.press("enter");
     app.press("enter");
@@ -755,7 +757,7 @@ fn the_switches_are_saved(cx: &mut TestAppContext) {
             config.behavior.completion_sound,
             config.uploader_kind,
         )),
-        (false, true, UploaderKind::Litterbox)
+        (false, true, UploaderKind::ImgFish)
     );
 }
 
@@ -835,7 +837,7 @@ fn the_chosen_answer_gives_up_a_host_that_lacks_something(cx: &mut TestAppContex
 
     app.press("enter");
     assert_eq!(step(&mut app), WizardStep::Review);
-    assert!(says(&mut app, "Creates a link on Litterbox, 3\u{a0}days"));
+    assert!(says(&mut app, "Creates a link on img.fish"));
 }
 
 /// Somebody looks at the hosts for all captures, and then keeps the captures here.
@@ -848,21 +850,21 @@ fn the_last_step_names_the_host_that_is_saved(cx: &mut TestAppContext) {
     app.click("setup-local");
     app.press("enter");
     assert_eq!(step(&mut app), WizardStep::Review);
-    assert!(says(&mut app, "Creates a link on Litterbox, 3\u{a0}days"));
+    assert!(says(&mut app, "Creates a link on img.fish"));
     assert!(!says(&mut app, "Catbox"));
 
     // Another host is chosen from there on, and that one counts.
     app.click("setup-host-change");
     assert_eq!(
         wizard(&mut app, |wizard| wizard.provider),
-        Some(UploaderKind::Litterbox)
+        Some(UploaderKind::ImgFish)
     );
     app.press("enter");
     app.press("enter");
     assert!(!app.shows("setup"));
     assert_eq!(
         app.config(|config| (config.uploader_kind, config.behavior.auto_upload_captures)),
-        (UploaderKind::Litterbox, false)
+        (UploaderKind::ImgFish, false)
     );
 }
 
@@ -1066,14 +1068,14 @@ fn what_the_keyboard_reaches_is_clear_of_the_edge(cx: &mut TestAppContext) {
     app.press("down");
     app.press("tab");
 
-    for id in ["Litterbox", "setup-more-hosts"] {
+    for id in ["img.fish", "setup-more-hosts"] {
         app.tab_to(id);
 
         let list = app.find("setup-destination-page").bounds();
         let target = app.find(id).bounds();
 
         // The list fades out there, unless this is its end.
-        let room = if id == "Litterbox" { px(20.) } else { px(12.) };
+        let room = if id == "img.fish" { px(20.) } else { px(12.) };
 
         assert!(target.bottom() + room <= list.bottom(), "{id}");
     }
@@ -1085,15 +1087,17 @@ fn what_the_keyboard_reaches_is_clear_of_the_edge(cx: &mut TestAppContext) {
         ("tab", "setup-continue"),
         ("tab", "setup-upload"),
         ("tab", "setup-folder-change"),
-        ("tab", "Litterbox"),
+        ("tab", "img.fish"),
         ("down", "Catbox"),
+        ("down", "Litterbox"),
         ("down", "Imgur"),
         ("down", "Pixeldrain"),
         ("down", "s-ul"),
         ("up", "Pixeldrain"),
         ("up", "Imgur"),
-        ("up", "Catbox"),
         ("up", "Litterbox"),
+        ("up", "Catbox"),
+        ("up", "img.fish"),
     ] {
         app.press(key);
         assert!(app.is_focused(id), "{id}");
@@ -1299,7 +1303,7 @@ fn the_hosts_come_into_view_when_uploads_are_chosen(cx: &mut TestAppContext) {
         list.top() <= part.top() && part.bottom() <= list.bottom()
     };
 
-    for part in ["setup-hosts-title", "Litterbox", "Catbox"] {
+    for part in ["setup-hosts-title", "img.fish", "Catbox", "Litterbox"] {
         assert!(is_in_view(&mut app, part), "{part}");
     }
 
@@ -1311,6 +1315,20 @@ fn the_hosts_come_into_view_when_uploads_are_chosen(cx: &mut TestAppContext) {
     wait(&mut app);
     assert!(is_in_view(&mut app, "Your own server"));
     assert!(is_in_view(&mut app, "server-address"));
+}
+
+/// A scroll bar would come with the answer, and the page would jump.
+#[gpui_kit::test]
+fn the_suggested_host_needs_no_scrolling(cx: &mut TestAppContext) {
+    let mut app = first_run(cx);
+
+    app.click("setup-upload");
+    wait(&mut app);
+
+    let last = app.find("setup-more-hosts").bounds();
+
+    turn_wheel(&mut app, px(-200.));
+    assert_eq!(app.find("setup-more-hosts").bounds(), last);
 }
 
 /// Its field is only about to open in the first frame after the choice.
@@ -1362,9 +1380,16 @@ fn the_arrow_keys_stay_among_the_hosts(cx: &mut TestAppContext) {
     wait(&mut app);
     choose(&mut app, "setup-more-hosts");
     wait(&mut app);
-    app.tab_to("Litterbox");
+    app.tab_to("img.fish");
 
-    for host in ["Your own server", "s-ul", "Pixeldrain", "Imgur", "Catbox"] {
+    for host in [
+        "Your own server",
+        "s-ul",
+        "Pixeldrain",
+        "Imgur",
+        "Litterbox",
+        "Catbox",
+    ] {
         app.press("up");
         wait(&mut app);
         assert!(app.is_focused(host), "{host}");
@@ -1377,7 +1402,7 @@ fn the_arrow_keys_stay_among_the_hosts(cx: &mut TestAppContext) {
 
     // Tab reaches the group once.
     app.press("tab");
-    assert!(!app.focused().iter().any(|name| name == "Litterbox"));
+    assert!(!app.focused().iter().any(|name| name == "img.fish"));
 }
 
 #[gpui_kit::test]

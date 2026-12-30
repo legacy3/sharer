@@ -247,6 +247,7 @@ impl ProviderCredentials {
             UploaderKind::Vgy => &self.vgy,
             UploaderKind::Sul => &self.sul,
             UploaderKind::Custom
+            | UploaderKind::ImgFish
             | UploaderKind::Uguu
             | UploaderKind::Catbox
             | UploaderKind::Litterbox
@@ -262,6 +263,7 @@ impl ProviderCredentials {
             UploaderKind::Vgy => self.vgy = credential,
             UploaderKind::Sul => self.sul = credential,
             UploaderKind::Custom
+            | UploaderKind::ImgFish
             | UploaderKind::Uguu
             | UploaderKind::Catbox
             | UploaderKind::Litterbox
@@ -714,7 +716,7 @@ impl Default for AppConfig {
             settings_mode: SettingsMode::Simple,
             appearance: Appearance::System,
             history_view: HistoryView::List,
-            uploader_kind: UploaderKind::Litterbox,
+            uploader_kind: UploaderKind::ImgFish,
             uploader_url: String::new(),
             uploader_credentials: ProviderCredentials::default(),
             upload_header_name: String::new(),

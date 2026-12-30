@@ -673,13 +673,13 @@ fn a_setup_that_keeps_its_host_keeps_a_newer_key_of_it() {
 /// The first setup suggests the host that it already knows, and `ShareR --init` may store another.
 #[test]
 fn a_host_that_was_chosen_for_the_button_is_stored_even_if_it_was_known_before() {
-    for chosen in [Some(UploaderKind::Litterbox), None] {
+    for chosen in [Some(UploaderKind::ImgFish), None] {
         let mut fixture = fixture(AppConfig::default());
         let mut other = fixture.saved_config();
 
         assert_eq!(
             fixture.desktop.config().uploader_kind,
-            UploaderKind::Litterbox
+            UploaderKind::ImgFish
         );
         other.uploader_kind = UploaderKind::Catbox;
         other.behavior.onboarding_complete = true;
@@ -905,7 +905,8 @@ fn finishing_takes_over_only_what_belongs_to_the_chosen_provider() {
                 expected.uploader_credentials.sul = "typed-sul-key".to_owned();
             }
 
-            UploaderKind::Uguu
+            UploaderKind::ImgFish
+            | UploaderKind::Uguu
             | UploaderKind::Catbox
             | UploaderKind::Vgy
             | UploaderKind::TransferSh => {}

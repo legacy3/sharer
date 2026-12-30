@@ -84,10 +84,10 @@ fn the_help_names_the_host_of_a_new_profile() {
         .render_long_help()
         .to_string();
 
-    assert_eq!(unchosen.kind, UploaderKind::Litterbox);
-    assert_eq!(unchosen.litterbox_retention.seconds(), 3 * 24 * 60 * 60);
+    assert_eq!(unchosen.kind, UploaderKind::ImgFish);
+    assert!(help.contains("uploads go to img.fish."), "{help}");
     assert!(
-        help.contains("uploads go to Litterbox, which deletes them after 3 days"),
+        help.contains("does not say how long it keeps them"),
         "{help}"
     );
 

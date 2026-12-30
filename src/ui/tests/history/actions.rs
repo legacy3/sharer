@@ -693,7 +693,7 @@ fn a_failed_upload_is_seen_in_the_row_until_it_is_tried_again(cx: &mut TestAppCo
 
     assert_eq!(
         app.find("upload-result").label(),
-        Some("Upload to Litterbox")
+        Some("Upload to img.fish")
     );
 
     app.change(|desktop| {

@@ -306,7 +306,7 @@ impl Verb {
 
             Self::CopyDeletionLink => "Anyone with this link can delete the upload",
 
-            Self::OpenDeletionPage => "Delete the upload on the host's page",
+            Self::OpenDeletionPage => "Delete the upload in your browser",
 
             Self::RemoveFromHistory => "Remove the entry but keep the file",
 

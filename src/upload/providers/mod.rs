@@ -6,10 +6,11 @@ use anyhow::{Result, bail};
 use reqwest::{Url, header::HeaderMap, multipart};
 use serde::{Deserialize, Serialize};
 
-use super::{UploadReceipt, UploadTarget, address_without_secrets};
+use super::{UploadPayload, UploadReceipt, UploadTarget, address_without_secrets};
 
 mod catbox;
 mod custom;
+mod img_fish;
 mod imgur;
 mod litterbox;
 mod pixeldrain;
@@ -51,6 +52,7 @@ pub(super) trait Provider {
 pub enum UploaderKind {
     #[default]
     Custom,
+    ImgFish,
     Catbox,
     Litterbox,
     Pixeldrain,
@@ -63,10 +65,11 @@ pub enum UploaderKind {
 
 impl UploaderKind {
     /// Providers offered for new configurations, in the desktop selector order.
-    pub const AVAILABLE: [Self; 6] = [
+    pub const AVAILABLE: [Self; 7] = [
         Self::Custom,
-        Self::Litterbox,
+        Self::ImgFish,
         Self::Catbox,
+        Self::Litterbox,
         Self::Imgur,
         Self::Pixeldrain,
         Self::Sul,
@@ -105,6 +108,7 @@ impl UploaderKind {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Custom => custom::Custom::NAME,
+            Self::ImgFish => img_fish::ImgFish::NAME,
             Self::Catbox => catbox::Catbox::NAME,
             Self::Litterbox => litterbox::Litterbox::NAME,
             Self::Pixeldrain => pixeldrain::Pixeldrain::NAME,
@@ -121,6 +125,7 @@ impl UploaderKind {
     pub const fn requires_credential(self) -> bool {
         match self {
             Self::Custom => custom::Custom::NEEDS_CREDENTIAL,
+            Self::ImgFish => img_fish::ImgFish::NEEDS_CREDENTIAL,
             Self::Catbox => catbox::Catbox::NEEDS_CREDENTIAL,
             Self::Litterbox => litterbox::Litterbox::NEEDS_CREDENTIAL,
             Self::Pixeldrain => pixeldrain::Pixeldrain::NEEDS_CREDENTIAL,
@@ -135,6 +140,7 @@ impl UploaderKind {
     pub const fn supports_lifetime(self) -> bool {
         match self {
             Self::Custom => custom::Custom::SUPPORTS_LIFETIME,
+            Self::ImgFish => img_fish::ImgFish::SUPPORTS_LIFETIME,
             Self::Catbox => catbox::Catbox::SUPPORTS_LIFETIME,
             Self::Litterbox => litterbox::Litterbox::SUPPORTS_LIFETIME,
             Self::Pixeldrain => pixeldrain::Pixeldrain::SUPPORTS_LIFETIME,
@@ -147,6 +153,7 @@ impl UploaderKind {
     pub(super) const fn images_only(self) -> bool {
         match self {
             Self::Custom => custom::Custom::IMAGES_ONLY,
+            Self::ImgFish => img_fish::ImgFish::IMAGES_ONLY,
             Self::Catbox => catbox::Catbox::IMAGES_ONLY,
             Self::Litterbox => litterbox::Litterbox::IMAGES_ONLY,
             Self::Pixeldrain => pixeldrain::Pixeldrain::IMAGES_ONLY,
@@ -156,7 +163,9 @@ impl UploaderKind {
         }
     }
 
-    pub(super) fn validate_payload(self, mime: &str) -> Result<()> {
+    pub(super) fn validate_payload(self, payload: &UploadPayload) -> Result<()> {
+        let mime = payload.mime.as_str();
+
         anyhow::ensure!(
             !self.images_only() || mime.starts_with("image/"),
             "{} only accepts images",
@@ -179,13 +188,28 @@ impl UploaderKind {
             );
         }
 
-        // The size limits depend on a plan or are ambiguous, so the host decides about them.
+        if self == Self::ImgFish {
+            return img_fish::validate(payload);
+        }
+
+        // The other size limits depend on a plan or are ambiguous, so the host decides about them.
         Ok(())
+    }
+
+    /// The name of a file as the host gets it. The history keeps the real one.
+    pub(super) fn name_for_host(self, filename: String) -> String {
+        if self == Self::ImgFish {
+            img_fish::neutral_name(&filename)
+        } else {
+            filename
+        }
     }
 
     pub(super) fn endpoint(self, target: &UploadTarget, lifetime_seconds: u32) -> Result<Url> {
         match self {
             Self::Custom => custom::Custom::endpoint(target, lifetime_seconds),
+
+            Self::ImgFish => img_fish::ImgFish::endpoint(target, lifetime_seconds),
 
             Self::Catbox => catbox::Catbox::endpoint(target, lifetime_seconds),
 
@@ -206,6 +230,7 @@ impl UploaderKind {
     pub(super) fn headers(self, target: &UploadTarget) -> Result<HeaderMap> {
         match self {
             Self::Custom => custom::Custom::headers(target),
+            Self::ImgFish => img_fish::ImgFish::headers(target),
             Self::Catbox => catbox::Catbox::headers(target),
             Self::Litterbox => litterbox::Litterbox::headers(target),
             Self::Pixeldrain => pixeldrain::Pixeldrain::headers(target),
@@ -218,6 +243,7 @@ impl UploaderKind {
     pub(super) fn form(self, part: multipart::Part, target: &UploadTarget) -> multipart::Form {
         match self {
             Self::Custom => custom::Custom::form(part, target),
+            Self::ImgFish => img_fish::ImgFish::form(part, target),
             Self::Catbox => catbox::Catbox::form(part, target),
             Self::Litterbox => litterbox::Litterbox::form(part, target),
             Self::Pixeldrain => pixeldrain::Pixeldrain::form(part, target),
@@ -235,6 +261,8 @@ impl UploaderKind {
     ) -> Result<UploadReceipt> {
         match self {
             Self::Custom => custom::Custom::parse(body, target, metadata),
+
+            Self::ImgFish => img_fish::ImgFish::parse(body, target, metadata),
 
             Self::Catbox => catbox::Catbox::parse(body, target, metadata),
 
@@ -261,6 +289,7 @@ impl FromStr for UploaderKind {
 
         match normalized.as_str() {
             "custom" => Ok(Self::Custom),
+            "img.fish" | "imgfish" | "img-fish" => Ok(Self::ImgFish),
             "imgur" => Ok(Self::Imgur),
             "catbox" | "catbox.moe" => Ok(Self::Catbox),
             "litterbox" | "litterbox.catbox.moe" => Ok(Self::Litterbox),
@@ -276,10 +305,10 @@ impl FromStr for UploaderKind {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    pub(super) fn form_body(form: multipart::Form) -> String {
+    pub(in crate::upload) fn form_body(form: multipart::Form) -> String {
         use futures_util::StreamExt;
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -335,6 +364,10 @@ mod tests {
         }
 
         assert_eq!(
+            serde_json::from_str::<UploaderKind>("\"img_fish\"").unwrap(),
+            UploaderKind::ImgFish
+        );
+        assert_eq!(
             serde_json::from_str::<UploaderKind>("\"vgy\"").unwrap(),
             UploaderKind::Vgy
         );
@@ -350,6 +383,14 @@ mod tests {
 
     #[test]
     fn imgur_rejects_undocumented_formats_before_upload() {
+        let validate = |mime: &str| {
+            UploaderKind::Imgur.validate_payload(&UploadPayload::from_bytes(
+                Vec::new(),
+                "capture".to_owned(),
+                mime.to_owned(),
+            ))
+        };
+
         for mime in [
             "image/jpeg",
             "image/jpg",
@@ -358,7 +399,7 @@ mod tests {
             "image/apng",
             "image/tiff",
         ] {
-            assert!(UploaderKind::Imgur.validate_payload(mime).is_ok(), "{mime}");
+            assert!(validate(mime).is_ok(), "{mime}");
         }
 
         for mime in [
@@ -369,10 +410,7 @@ mod tests {
             "video/mp4",
             "application/octet-stream",
         ] {
-            assert!(
-                UploaderKind::Imgur.validate_payload(mime).is_err(),
-                "{mime}"
-            );
+            assert!(validate(mime).is_err(), "{mime}");
         }
     }
 
@@ -385,6 +423,11 @@ mod tests {
             UploaderKind::TransferSh
         );
         assert_eq!("sul".parse::<UploaderKind>().unwrap(), UploaderKind::Sul);
+
+        for name in ["img.fish", "IMGFISH", "img-fish"] {
+            assert_eq!(name.parse::<UploaderKind>().unwrap(), UploaderKind::ImgFish);
+        }
+
         assert_eq!(
             "catbox.moe".parse::<UploaderKind>().unwrap(),
             UploaderKind::Catbox

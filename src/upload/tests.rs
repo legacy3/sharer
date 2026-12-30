@@ -964,6 +964,72 @@ fn a_gateway_that_gives_up_early_has_refused_the_upload() {
     );
 }
 
+/// Some hosts show the name to everybody with the link.
+#[test]
+fn the_name_of_a_file_stays_in_the_history_where_the_host_would_show_it() {
+    for (kind, sent) in [
+        (UploaderKind::ImgFish, "file.png"),
+        (UploaderKind::Catbox, "Holiday plan.PNG"),
+        (UploaderKind::Imgur, "Holiday plan.PNG"),
+        (UploaderKind::Custom, "Holiday plan.PNG"),
+    ] {
+        let target = UploadTarget {
+            kind,
+            custom_url: "https://uploads.example/upload".to_owned(),
+            credential: "example-key".to_owned(),
+            ..UploadTarget::default()
+        };
+        let client = UploadClient::for_target(&target, &UploadRoute::Direct).unwrap();
+        let payload = UploadPayload::from_bytes(
+            b"picture".to_vec(),
+            "Holiday plan.PNG".to_owned(),
+            "image/png".to_owned(),
+        );
+        let (form, metadata) = client
+            .form(payload, Arc::new(Transfer::default()), |_, _| {})
+            .unwrap();
+        let body = providers::tests::form_body(form);
+
+        assert_eq!(metadata.filename, "Holiday plan.PNG", "{kind:?}");
+        assert!(body.contains(&format!("filename=\"{sent}\"")), "{kind:?}");
+        assert!(body.contains("\r\n\r\npicture\r\n"), "{kind:?}");
+    }
+}
+
+/// Nothing listens at this proxy, so nothing could leave this computer either.
+#[test]
+fn what_a_host_never_takes_is_refused_before_the_upload() {
+    let target = UploadTarget {
+        kind: UploaderKind::ImgFish,
+        ..UploadTarget::default()
+    };
+    let route = UploadRoute::Socks5("socks5h://127.0.0.1:1".to_owned());
+    let refusal = |name: &str, length| {
+        let payload = UploadPayload::from_reader(
+            std::io::empty(),
+            length,
+            name.to_owned(),
+            "application/octet-stream".to_owned(),
+        );
+        let error = UploadClient::for_target(&target, &route)
+            .unwrap()
+            .upload(payload, 0)
+            .unwrap_err();
+
+        Explanation::of(error.as_ref()).words
+    };
+
+    assert_eq!(
+        refusal("notes.txt", 5),
+        "only images, videos, and sound in common formats can go to img.fish; choose another host \
+         for this file format"
+    );
+    assert_eq!(
+        refusal("holiday.mp4", 200_000_000),
+        "only files up to 95 MB can go to img.fish; choose another host for this file"
+    );
+}
+
 /// The word of the host counts: it has not kept a file that it refuses.
 #[test]
 fn an_answer_that_names_no_link_leaves_it_open_unless_it_refuses() {
@@ -971,14 +1037,17 @@ fn an_answer_that_names_no_link_leaves_it_open_unless_it_refuses() {
 
     transfer.sent();
 
-    for (answer, is_open) in [
+    for (host, answer, is_open) in [
         (
+            UploaderKind::Imgur,
             &br#"{"success":false,"data":{"link":"","deletehash":""}}"#[..],
             false,
         ),
-        (b"<html>", true),
+        (UploaderKind::Imgur, b"<html>", true),
+        (UploaderKind::ImgFish, br#"{"error":"Unknown"}"#, false),
+        (UploaderKind::ImgFish, b"<html>", true),
     ] {
-        let error = UploaderKind::Imgur
+        let error = host
             .parse(
                 answer,
                 &UploadTarget::default(),

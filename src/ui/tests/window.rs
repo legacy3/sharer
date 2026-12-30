@@ -325,11 +325,11 @@ fn the_destination_can_be_changed_while_a_job_runs(cx: &mut TestAppContext) {
 
     app.change(|desktop| desktop.state.work = uploading());
     app.click("destination");
-    app.click_label("Upload right away: public on Litterbox, 3 days");
+    app.click_label("Upload right away: public on img.fish");
 
     let label = app.find("destination").label().map(ToOwned::to_owned);
 
-    assert_eq!(label.as_deref(), Some("New captures: public on Litterbox"));
+    assert_eq!(label.as_deref(), Some("New captures: public on img.fish"));
 }
 
 #[gpui_kit::test]
@@ -452,7 +452,7 @@ fn files_above_the_page_learn_what_dropping_them_does(cx: &mut TestAppContext) {
 
     assert!(!app.shows(CURTAIN));
     enter(&mut app, on_page, 1);
-    assert!(curtain(&mut app).starts_with("Drop to upload to Litterbox."));
+    assert!(curtain(&mut app).starts_with("Drop to upload to img.fish."));
 
     // Several at once are refused, and that is said before somebody lets go of them.
     leave(&mut app);

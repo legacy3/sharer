@@ -1070,13 +1070,10 @@ impl UploadClient {
 
         let runtime = self.runtime.as_ref().context("the upload has ended")?;
 
-        self.target.kind.validate_payload(&payload.mime)?;
-        let filename = payload.filename.clone();
-        let size_bytes = payload.len();
+        self.target.kind.validate_payload(&payload)?;
         let url = self.target.kind.endpoint(&self.target, lifetime_seconds)?;
         let transfer = Arc::new(Transfer::default());
-        let part = payload.into_part_with_progress(Arc::clone(&transfer), progress)?;
-        let form = self.target.kind.form(part, &self.target);
+        let (form, metadata) = self.form(payload, Arc::clone(&transfer), progress)?;
         let upload = async {
             let response = self
                 .client
@@ -1129,14 +1126,30 @@ impl UploadClient {
             });
         }
 
-        self.receipt(
-            &body,
-            providers::ResponseMetadata {
-                filename,
-                size_bytes,
-            },
-        )
-        .map_err(|error| transfer.explained(self.without_echo(error, &body)))
+        self.receipt(&body, metadata)
+            .map_err(|error| transfer.explained(self.without_echo(error, &body)))
+    }
+
+    /// What the host gets to know about a file, and what the history keeps.
+    fn form<F>(
+        &self,
+        mut payload: UploadPayload,
+        transfer: Arc<Transfer>,
+        progress: F,
+    ) -> Result<(multipart::Form, providers::ResponseMetadata)>
+    where
+        F: Fn(u64, u64) + Send + 'static,
+    {
+        let kind = self.target.kind;
+        let metadata = providers::ResponseMetadata {
+            filename: payload.filename.clone(),
+            size_bytes: payload.len(),
+        };
+
+        payload.filename = kind.name_for_host(payload.filename);
+        let part = payload.into_part_with_progress(transfer, progress)?;
+
+        Ok((kind.form(part, &self.target), metadata))
     }
 
     /// Hide what the host has sent back in an answer that could not be read.

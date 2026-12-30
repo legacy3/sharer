@@ -190,6 +190,11 @@ mod tests {
                 LitterboxRetention::OneHour,
                 "managed by Custom",
             ),
+            (
+                UploaderKind::ImgFish,
+                LitterboxRetention::OneHour,
+                "managed by img.fish",
+            ),
         ] {
             assert_eq!(description(&target(kind, litterbox)), words);
         }

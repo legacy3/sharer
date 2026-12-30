@@ -712,7 +712,7 @@ fn a_failed_upload_of_the_result_stays_failed_until_the_host_changes(cx: &mut Te
     save_another_setting(&mut app);
     assert_eq!(app.find("result-public").label(), Some("Upload failed"));
 
-    // What Litterbox has refused says nothing about another host.
+    // What one host has refused says nothing about another one.
     app.change(|desktop| {
         desktop.edit_settings(|draft| draft.uploader_kind = UploaderKind::Catbox);
         desktop.save_settings();
@@ -965,17 +965,17 @@ fn waiting_for_the_host_shows_that_it_goes_on(cx: &mut TestAppContext) {
 
     // The file is not on the bench, so no line leads from there to the host.
     app.change(|desktop| desktop.state.work = sent(0));
-    assert!(app.says("Sent. Waiting for Litterbox."));
+    assert!(app.says("Sent. Waiting for img.fish."));
     app.change(|desktop| desktop.state.work = sent(4));
-    assert!(app.says("Sent. Waiting for Litterbox, 4 s"));
+    assert!(app.says("Sent. Waiting for img.fish, 4 s"));
 
     // On the line a light moves, which not everybody wants to see.
     app.show_saved_capture();
     app.change(|desktop| desktop.state.latest.is_source = true);
-    assert!(app.says("Sent. Waiting for Litterbox, 4 s"));
+    assert!(app.says("Sent. Waiting for img.fish, 4 s"));
     app.with(|_, cx| cx.set_reduce_motion(false));
     app.change(|desktop| desktop.state.work = sent(5));
-    assert!(app.says("Sent. Waiting for Litterbox."));
+    assert!(app.says("Sent. Waiting for img.fish."));
 }
 
 #[gpui_kit::test]
@@ -1103,7 +1103,7 @@ fn the_empty_bench_says_why_nothing_can_be_captured(cx: &mut TestAppContext) {
     let here = format!("Click here to start. Captures stay on this {COMPUTER}.");
     let mut app = TestApp::open(cx);
 
-    assert!(app.says("Click here, or drop a file to upload it to Litterbox"));
+    assert!(app.says("Click here, or drop a file to upload it to img.fish"));
     assert!(!app.says(MISSING));
 
     let test = &app.test;

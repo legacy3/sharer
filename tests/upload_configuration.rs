@@ -27,6 +27,7 @@ fn new_provider_credentials_default_empty_and_stay_redacted() {
 
     for kind in [
         UploaderKind::Custom,
+        UploaderKind::ImgFish,
         UploaderKind::Uguu,
         UploaderKind::Catbox,
         UploaderKind::Litterbox,
@@ -65,6 +66,35 @@ fn saved_lifetimes_preserve_no_expiry_and_exact_seconds() {
             AppConfig::load(&storage).unwrap().lifetime_seconds,
             lifetime_seconds
         );
+    }
+}
+
+/// The first choice is only for those who have made none.
+#[test]
+fn a_saved_host_stays_when_another_one_is_offered_first() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = PlatformStorage::open_in(directory.path()).unwrap();
+
+    assert_eq!(
+        AppConfig::load(&storage).unwrap().uploader_kind,
+        UploaderKind::ImgFish
+    );
+
+    for (name, kind) in [
+        ("catbox", UploaderKind::Catbox),
+        ("litterbox", UploaderKind::Litterbox),
+        ("vgy", UploaderKind::Vgy),
+        ("transfer_sh", UploaderKind::TransferSh),
+        ("img_fish", UploaderKind::ImgFish),
+    ] {
+        let saved = format!(r#"{{"uploader_kind":"{name}"}}"#);
+
+        storage.write("application", saved.as_bytes()).unwrap();
+        let loaded = AppConfig::load(&storage).unwrap();
+
+        assert_eq!(loaded.uploader_kind, kind);
+        loaded.save(&storage).unwrap();
+        assert_eq!(AppConfig::load(&storage).unwrap().uploader_kind, kind);
     }
 }
 

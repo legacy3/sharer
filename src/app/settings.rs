@@ -654,7 +654,8 @@ fn apply_provider(next: &mut AppConfig, provider: UploaderKind, draft: &AppConfi
 
         UploaderKind::Sul => sul.trim().clone_into(&mut next.uploader_credentials.sul),
 
-        UploaderKind::Uguu
+        UploaderKind::ImgFish
+        | UploaderKind::Uguu
         | UploaderKind::Catbox
         | UploaderKind::Vgy
         | UploaderKind::TransferSh => {}

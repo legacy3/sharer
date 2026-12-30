@@ -23,8 +23,11 @@ pub(crate) use connection::{Connection, HostDraft, HostField, Problem};
 pub(crate) use fields::HostFields;
 
 /// Hosts that work without any preparation, in the order in which they are offered.
-pub(crate) const WITHOUT_ACCOUNT: [UploaderKind; 2] =
-    [UploaderKind::Litterbox, UploaderKind::Catbox];
+pub(crate) const WITHOUT_ACCOUNT: [UploaderKind; 3] = [
+    UploaderKind::ImgFish,
+    UploaderKind::Catbox,
+    UploaderKind::Litterbox,
+];
 /// Hosts that have to be given a key or an address first.
 pub(crate) const WITH_CONNECTION: [UploaderKind; 4] = [
     UploaderKind::Imgur,
@@ -90,12 +93,20 @@ impl Facts {
 /// Everything known about a host apart from the time that its links work.
 pub(crate) const fn facts(kind: UploaderKind) -> Facts {
     match kind {
+        UploaderKind::ImgFish => Facts {
+            name: "img.fish",
+            note: "No account, media files only",
+            ready: "No account, media files only",
+            largest_file: SizeLimit::Known("95 MB"),
+            remark: Some("You can delete files yourself."),
+        },
+
         UploaderKind::Litterbox => Facts {
             name: "Litterbox",
             note: "No account, up to 3 days",
             ready: "No account, up to 3 days",
             largest_file: SizeLimit::Known("1 GB"),
-            remark: Some("Files cannot be deleted early."),
+            remark: Some("Many uploads failed in December 2026. Files cannot be deleted early."),
         },
 
         UploaderKind::Catbox => Facts {
@@ -114,8 +125,9 @@ pub(crate) const fn facts(kind: UploaderKind) -> Facts {
             ready: "Client ID entered, images only",
             largest_file: SizeLimit::Known("50 MB"),
             remark: Some(
-                "Accepts JPEG, PNG, GIF, APNG, and TIFF, but no recordings. Large images may be \
-                 compressed. Not available in the United Kingdom.",
+                "Imgur gives out no new client IDs. Accepts JPEG, PNG, GIF, APNG, and TIFF, but \
+                 no recordings. Large images may be compressed. Not available in the United \
+                 Kingdom.",
             ),
         },
 

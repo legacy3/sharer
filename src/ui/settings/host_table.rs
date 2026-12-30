@@ -43,8 +43,9 @@ use crate::ui::{
 
 /// In the order of the table.
 pub(super) const HOSTS: [UploaderKind; WITHOUT_ACCOUNT.len() + WITH_CONNECTION.len()] = [
-    UploaderKind::Litterbox,
+    UploaderKind::ImgFish,
     UploaderKind::Catbox,
+    UploaderKind::Litterbox,
     UploaderKind::Imgur,
     UploaderKind::Pixeldrain,
     UploaderKind::Sul,

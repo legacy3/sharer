@@ -61,13 +61,21 @@ fn a_host_is_chosen_with_everything_that_it_needs(cx: &mut TestAppContext) {
 fn a_remark_below_the_list_names_its_host(cx: &mut TestAppContext) {
     let mut app = on(cx, SettingsSection::Upload);
 
-    // Here the heading has the name already.
-    assert!(app.says("Files cannot be deleted early."));
-
-    click(&mut app, one("host", "Catbox"));
-    assert!(app.says(
-        "Catbox: does not accept programs or Word documents. You cannot delete files yourself."
-    ));
+    for (name, remark) in [
+        ("img.fish", "img.fish: you can delete files yourself."),
+        (
+            "Catbox",
+            "Catbox: does not accept programs or Word documents. You cannot delete files yourself.",
+        ),
+        // Here the heading has the name already.
+        (
+            "Litterbox",
+            "Many uploads failed in December 2026. Files cannot be deleted early.",
+        ),
+    ] {
+        click(&mut app, one("host", name));
+        assert!(app.says(remark), "{name}");
+    }
 }
 
 #[gpui_kit::test]
@@ -584,7 +592,7 @@ fn a_host_that_needs_a_key_asks_for_it_at_once(cx: &mut TestAppContext) {
 
     // The arrow keys pass by, and stay among the hosts.
     app.resize((1000., 900.));
-    click(&mut app, one("host", "Catbox"));
+    click(&mut app, one("host", "Litterbox"));
     app.press("down");
     assert_eq!(
         draft(&mut app, |draft| draft.uploader_kind),
@@ -616,7 +624,9 @@ fn an_own_server_has_an_example_to_copy(cx: &mut TestAppContext) {
 /// The table only says when a link would end where one would come out of an upload.
 #[gpui_kit::test]
 fn an_upload_that_cannot_work_is_not_called_public(cx: &mut TestAppContext) {
-    let mut app = on(cx, SettingsSection::Upload);
+    let mut app = configured(cx, SettingsSection::Upload, |config| {
+        config.uploader_kind = UploaderKind::Litterbox;
+    });
     let row = |app: &mut TestApp<'_>, name: &'static str| {
         app.find(one("host", name))
             .label()
@@ -686,8 +696,9 @@ fn no_host_moves_when_another_one_is_chosen(cx: &mut TestAppContext) {
         "https://files.example/upload".clone_into(&mut config.uploader_url);
     });
     let names = [
-        "Litterbox",
+        "img.fish",
         "Catbox",
+        "Litterbox",
         "Imgur",
         "Pixeldrain",
         "s-ul",
@@ -741,7 +752,7 @@ fn a_chosen_host_leads_to_what_it_needs(cx: &mut TestAppContext) {
     app.resize((640., 460.));
     click(&mut app, "more-hosts");
     // The arrow keys only pass by, and so the way to the field is still to be taken.
-    click(&mut app, one("host", "Catbox"));
+    click(&mut app, one("host", "Litterbox"));
     app.press("down");
     click(&mut app, "set-up-host");
     assert_eq!(app.find("imgur-key").focused(), Some(true));
@@ -763,7 +774,7 @@ fn a_second_click_does_not_take_the_first_one_back(cx: &mut TestAppContext) {
     // It was not meant for the host either that has come under the pointer.
     assert_eq!(
         draft(&mut app, |draft| draft.uploader_kind),
-        UploaderKind::Litterbox
+        UploaderKind::ImgFish
     );
 }
 
