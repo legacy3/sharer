@@ -23,7 +23,7 @@ use reqwest::{
 };
 use serde::Deserialize;
 
-use crate::validate_lifetime;
+use crate::{proxy::windows_https_proxy, validate_lifetime};
 
 mod metadata;
 mod problem;
@@ -1162,7 +1162,17 @@ impl UploadClient {
             .default_headers(default_headers)
             .user_agent(concat!("sharer/", env!("CARGO_PKG_VERSION")));
         let builder = match route {
-            UploadRoute::Direct => builder,
+            UploadRoute::Direct => {
+                let endpoint = target.kind.endpoint(target, 0)?;
+
+                match windows_https_proxy(endpoint.as_str()) {
+                    Some(url) => {
+                        builder.proxy(reqwest::Proxy::all(url).context("invalid system proxy")?)
+                    }
+
+                    None => builder,
+                }
+            }
 
             UploadRoute::Socks5(url) => builder
                 .no_proxy()

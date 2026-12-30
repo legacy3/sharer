@@ -150,7 +150,7 @@ fn connection(form: &Form, cx: &App) -> Div {
     } else if is_required {
         "SOCKS5 on 127.0.0.1, port 9050 or 9150. Without a proxy, nothing is uploaded."
     } else {
-        "ShareR uses a local proxy if it finds one, then your system proxy, then a direct \
+        "ShareR uses a local proxy if it finds one, then your system's HTTP proxy, then a direct \
          connection."
     };
     let row = if is_forced {

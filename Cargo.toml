@@ -102,6 +102,7 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 rustix = { version = "1.1.4", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
+hyper-util = { version = "0.1.22", default-features = false, features = ["client-proxy", "client-proxy-system"] }
 reqwest = { version = "0.13.1", default-features = false, features = ["blocking", "json", "multipart", "native-tls", "socks", "stream", "system-proxy"] }
 rfd = { version = "0.17.2", default-features = false, optional = true }
 ultrahdr = { version = "0.1.5", default-features = true, optional = true }

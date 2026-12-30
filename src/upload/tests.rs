@@ -777,6 +777,83 @@ fn a_host_that_takes_too_long_to_connect_could_not_be_reached() {
     assert!(!is_upload_unanswered(error.as_ref()));
 }
 
+/// A proxy that lets a client go on with these parts, and then answers in the place of the host.
+///
+/// It gives back where it was asked to go: the kind of the address, the address, and the port.
+fn socks_proxy(parts: &'static [&'static [u8]]) -> (UploadRoute, thread::JoinHandle<Vec<u8>>) {
+    const ANSWER: &str = r#"{"data":{"originalName":"a","size":3,"link":"https://files.example/a","deleteLink":""}}"#;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let route = UploadRoute::Socks5(format!("socks5h://{}", listener.local_addr().unwrap()));
+    let proxy = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 512];
+
+        stream.set_nodelay(true).unwrap();
+        assert_eq!(stream.read(&mut request).unwrap(), 3);
+        stream.write_all(&[5, 0]).unwrap();
+
+        let length = stream.read(&mut request).unwrap();
+
+        for part in parts {
+            // The client has to see every part on its own.
+            thread::sleep(Duration::from_millis(50));
+            stream.write_all(part).unwrap();
+        }
+
+        if parts.concat().len() == 10 {
+            read_upload_request(&stream);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ANSWER}",
+                ANSWER.len()
+            )
+            .unwrap();
+        }
+
+        request[3..length].to_vec()
+    });
+
+    (route, proxy)
+}
+
+fn upload_through(route: &UploadRoute, endpoint: &str) -> Result<UploadReceipt> {
+    let target = UploadTarget {
+        kind: UploaderKind::Custom,
+        custom_url: endpoint.to_owned(),
+        ..UploadTarget::default()
+    };
+
+    UploadClient::for_target(&target, route)?.upload(small_payload(), 0)
+}
+
+#[test]
+fn a_proxy_can_send_its_answer_in_parts_but_not_only_a_part_of_it() {
+    let (route, proxy) = socks_proxy(&[&[5, 0, 0, 1], &[127, 0], &[0, 1, 0, 80]]);
+    let receipt = upload_through(&route, "http://files.example/upload").unwrap();
+
+    assert_eq!(receipt.link, "https://files.example/a");
+    // The proxy gets the name, so nobody else is asked for the address behind it.
+    assert_eq!(proxy.join().unwrap(), b"\x03\x0dfiles.example\0\x50");
+
+    let (route, proxy) = socks_proxy(&[&[5, 0, 0, 1], &[127, 0]]);
+    let error = upload_through(&route, "http://files.example/upload").unwrap_err();
+
+    proxy.join().unwrap();
+    assert!(format!("{error:#}").starts_with("the host could not be reached"));
+}
+
+#[test]
+fn a_proxy_gets_an_ipv6_address_and_not_a_name() {
+    let (route, proxy) = socks_proxy(&[&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]]);
+
+    upload_through(&route, "http://[2001:db8::1]/upload").unwrap();
+    assert_eq!(
+        proxy.join().unwrap(),
+        b"\x04\x20\x01\x0d\xb8\0\0\0\0\0\0\0\0\0\0\0\x01\0\x50"
+    );
+}
+
 /// A host of the user's own can answer with everything that it was sent.
 #[test]
 fn a_host_that_repeats_the_key_does_not_bring_it_to_the_screen() {

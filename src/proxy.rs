@@ -6,6 +6,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(windows)]
+use hyper_util::client::proxy::matcher::Matcher;
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::upload::UploadRoute;
@@ -79,6 +81,47 @@ pub fn preferred_upload_route(require_proxy: bool) -> Result<UploadRoute, TorUna
     }
 }
 
+/// Return the proxy that the settings of Windows have for HTTPS in particular.
+///
+/// It is an ordinary one, named like `https=proxy.example:8080`.
+/// hyper-util 0.1.22 expects TLS from it, so every request through it would fail.
+/// Every other proxy that it finds is reached as its setting says.
+#[must_use]
+pub fn windows_https_proxy(address: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        ordinary_https_proxy(&Matcher::from_env(), &Matcher::from_system(), address)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = address;
+
+        None
+    }
+}
+
+/// A proxy from the environment, or one for all protocols, says itself how it is reached.
+///
+/// hyper-util prefers `HTTPS_PROXY` to the entry for HTTPS, and that entry to `ALL_PROXY`.
+#[cfg(windows)]
+fn ordinary_https_proxy(environment: &Matcher, system: &Matcher, address: &str) -> Option<String> {
+    let without_tls = format!("http:{}", address.strip_prefix("https:")?);
+    let proxy_in = |settings: &Matcher, address: &str| {
+        Some(settings.intercept(&address.parse().ok()?)?.uri().clone())
+    };
+    let proxy = proxy_in(system, address);
+
+    if proxy == proxy_in(environment, address) || proxy == proxy_in(system, &without_tls) {
+        return None;
+    }
+
+    proxy?
+        .to_string()
+        .strip_prefix("https:")
+        .map(|host| format!("http:{host}"))
+}
+
 /// No local SOCKS5 endpoint is available on port 9050 or 9150.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("A proxy is required, but no SOCKS5 service was found on 127.0.0.1:9050 or :9150")]
@@ -121,5 +164,60 @@ mod tests {
         let proxy = detect_with(&FixedProbe { open_port: 9150 }).unwrap();
 
         assert_eq!(proxy.url(), "socks5h://127.0.0.1:9150");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_proxy_for_https_is_reached_without_tls() {
+        let nothing = Matcher::builder().build();
+        // What hyper-util makes of `http=127.0.0.1:8080;https=127.0.0.1:8443`.
+        let settings = Matcher::builder()
+            .http("http://127.0.0.1:8080/")
+            .https("https://127.0.0.1:8443/")
+            .no("own.example")
+            .build();
+        let ordinary = |address| ordinary_https_proxy(&nothing, &settings, address);
+
+        assert_eq!(
+            ordinary("https://files.example/upload").as_deref(),
+            Some("http://127.0.0.1:8443/")
+        );
+        assert_eq!(ordinary("http://files.example/upload"), None);
+        assert_eq!(ordinary("https://own.example/upload"), None);
+        assert_eq!(
+            ordinary_https_proxy(&settings, &settings, "https://files.example/upload"),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_proxy_for_everything_says_itself_if_it_wants_tls() {
+        let nothing = Matcher::builder().build();
+        let settings = Matcher::builder().all("https://127.0.0.1:8443").build();
+
+        for address in [
+            "https://files.example/upload",
+            "http://files.example/upload",
+        ] {
+            assert_eq!(ordinary_https_proxy(&nothing, &settings, address), None);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_proxy_for_https_comes_before_all_proxy() {
+        let environment = || Matcher::builder().all("socks5h://127.0.0.1:1080");
+        let settings = environment().https("https://127.0.0.1:8443/").build();
+
+        assert_eq!(
+            ordinary_https_proxy(
+                &environment().build(),
+                &settings,
+                "https://files.example/upload"
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:8443/")
+        );
     }
 }

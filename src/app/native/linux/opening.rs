@@ -100,6 +100,17 @@ mod tests {
     }
 
     #[test]
+    fn plasma_6_has_a_launcher_as_well() {
+        let launchers = open::commands("https://files.example/a");
+
+        assert!(
+            launchers
+                .iter()
+                .any(|launcher| launcher.get_program() == "kde-open6")
+        );
+    }
+
+    #[test]
     fn a_launcher_that_fails_says_more_than_one_that_is_missing() {
         let error = use_first(vec![
             Command::new("false"),

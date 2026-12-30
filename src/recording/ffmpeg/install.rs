@@ -18,7 +18,7 @@ use tempfile::NamedTempFile;
 
 use super::EXECUTABLE;
 use sharer::{
-    proxy::preferred_upload_route,
+    proxy::{preferred_upload_route, windows_https_proxy},
     upload::{UploadRoute, ensure_tls_provider},
 };
 
@@ -169,9 +169,13 @@ async fn download(
         // Only silence ends a download. A slow line may take as long as it needs.
         .read_timeout(Duration::from_secs(10))
         .user_agent(concat!("ShareR/", env!("CARGO_PKG_VERSION")));
-    let builder = match preferred_upload_route(require_proxy)? {
-        UploadRoute::Direct => builder,
-        UploadRoute::Socks5(proxy) => builder.proxy(reqwest::Proxy::all(proxy)?),
+    let proxy = match preferred_upload_route(require_proxy)? {
+        UploadRoute::Direct => windows_https_proxy(source.archive_url),
+        UploadRoute::Socks5(proxy) => Some(proxy),
+    };
+    let builder = match proxy {
+        Some(proxy) => builder.proxy(reqwest::Proxy::all(proxy)?),
+        None => builder,
     };
     let client = builder
         .build()

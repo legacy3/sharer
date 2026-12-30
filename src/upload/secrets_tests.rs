@@ -1,6 +1,6 @@
 use reqwest::StatusCode;
 
-use super::*;
+use super::{super::MAX_RESPONSE_BYTES, *};
 
 fn told(target: &UploadTarget, answer: &str) -> String {
     let error = target.refused(StatusCode::CONFLICT, answer.as_bytes());
@@ -545,4 +545,23 @@ fn an_answer_with_more_deletions_than_can_be_looked_for_is_not_shown() {
 
         assert!(told.ends_with(&format!(": HTTP 409: {details}")), "{told}");
     }
+}
+
+/// The desktop build can read raw JSON, and `serde_json` once used up the stack with texts like this.
+#[test]
+fn an_answer_with_many_layers_of_raw_json_is_read_with_little_stack() {
+    let mut answer = "1".to_owned();
+
+    for _ in 0..60 {
+        let text = format!("{}{answer}{}", "[".repeat(100), "]".repeat(100))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+
+        answer = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+
+    let told = told(&UploadTarget::default(), &answer);
+
+    assert!(answer.len() < MAX_RESPONSE_BYTES);
+    assert!(told.contains(": HTTP 409: "), "{told}");
 }
