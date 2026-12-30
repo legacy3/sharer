@@ -1804,4 +1804,82 @@ mod tests {
             1
         );
     }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn test_window_draws_again_after_a_repeated_minimize() -> anyhow::Result<()> {
+        use crate::{WindowsPlatform, window_from_hwnd};
+        use anyhow::Context as _;
+        use gpui::{AppContext, Application, DevicePixels, Empty, WindowOptions, size};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::{cell::RefCell, rc::Rc};
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                PostQuitMessage, SIZE_MINIMIZED, SIZE_RESTORED, SendMessageW, WM_SIZE,
+            },
+        };
+
+        let platform = Rc::new(WindowsPlatform::new(false)?);
+        let outcome = Rc::new(RefCell::new(None));
+        Application::with_platform(platform).run({
+            let outcome = outcome.clone();
+            move |cx| {
+                // The window stays hidden and gets the messages that Windows would send.
+                let options = WindowOptions {
+                    show: false,
+                    focus: false,
+                    ..WindowOptions::default()
+                };
+                let opening = cx.open_window(options, |_, cx| cx.new(|_| Empty));
+                cx.spawn(async move |cx| {
+                    let opened = opening.await.and_then(|window| {
+                        window.update(cx, |_, window, _| {
+                            match HasWindowHandle::window_handle(window).unwrap().as_raw() {
+                                RawWindowHandle::Win32(handle) => HWND(handle.hwnd.get() as _),
+                                _ => unreachable!(),
+                            }
+                        })
+                    });
+                    *outcome.borrow_mut() = Some(opened.map(|handle| {
+                        let state = &window_from_hwnd(handle).unwrap().state;
+                        let resize = |how: u32, width: i32, height: i32| {
+                            let size = LPARAM((height << 16 | width) as isize);
+                            unsafe {
+                                SendMessageW(handle, WM_SIZE, Some(WPARAM(how as _)), Some(size))
+                            };
+                        };
+                        let draws = || {
+                            let request_frame = state.callbacks.request_frame.take();
+                            let draws = request_frame.is_some();
+                            state.callbacks.request_frame.set(request_frame);
+                            draws
+                        };
+                        let comes_back_after = |messages: usize, width: i32| {
+                            for _ in 0..messages {
+                                resize(SIZE_MINIMIZED, 0, 0);
+                            }
+                            let paused = !draws();
+                            resize(SIZE_RESTORED, width, 200);
+                            let new_size = size(DevicePixels(width), DevicePixels(200))
+                                .to_pixels(state.scale_factor.get());
+                            paused && draws() && state.logical_size.get() == new_size
+                        };
+                        [
+                            comes_back_after(1, 300),
+                            comes_back_after(2, 300),
+                            comes_back_after(2, 400),
+                            comes_back_after(1, 400),
+                        ]
+                    }));
+                    unsafe { PostQuitMessage(0) };
+                })
+                .detach();
+            }
+        });
+
+        let outcome = outcome.take().context("the window did not open")??;
+        assert_eq!(outcome, [true; 4]);
+        Ok(())
+    }
 }

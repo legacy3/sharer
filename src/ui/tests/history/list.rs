@@ -35,6 +35,15 @@ fn the_newest_record_is_selected_until_another_one_is_chosen(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn a_record_leaves_the_list_only_where_it_can_be_dropped(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+    let record = saved(&app, "capture.png", NOON);
+    let ids = open(&mut app, &[record]);
+
+    assert_eq!(app.takes_along(at("history-row", ids[0])), !cfg!(windows));
+}
+
+#[gpui_kit::test]
 fn a_record_is_found_again_when_the_page_loads_again(cx: &mut TestAppContext) {
     let mut app = TestApp::open(cx);
     let records = many(&app, 3);

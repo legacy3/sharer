@@ -8,13 +8,16 @@ use gpui_kit::{
 
 /// Whether a file can leave the window here.
 ///
-/// On X11, gpui 0.3 takes files from other programs but gives them none.
+/// On Windows and X11, gpui 0.3 takes files from other programs but gives them none.
 /// Something that cannot be dropped anywhere is not offered.
 pub(crate) fn works(cx: &App) -> bool {
-    cx.compositor_name() != "X11"
+    !cfg!(windows) && cx.compositor_name() != "X11"
 }
 
 /// Let an element be dragged out of the window as a file. `below` follows the pointer.
+///
+/// On Wayland, gpui 0.3 lets the other program choose between a copy and the file itself.
+/// A file manager may therefore move it away.
 pub(crate) fn as_file<E, V>(element: E, path: PathBuf, below: V, cx: &App) -> E
 where
     E: StatefulInteractiveElement,

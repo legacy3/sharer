@@ -537,6 +537,9 @@ async fn present_window(cx: &mut AsyncApp) {
         MainWindow::Open(handle) => raise_window(handle, cx),
 
         MainWindow::Hidden(handle, hiding) => {
+            // A recording may have begun or ended while the window was away.
+            shield_window(cx);
+
             match hiding {
                 Hiding::Withdrawn(hidden) => hidden.show(),
                 Hiding::Veiled => lift_veil(handle, cx),
@@ -590,8 +593,13 @@ async fn open_window(cx: &mut AsyncApp) {
         });
 
         gpui_kit::open_window(options, cx, move |window, cx| {
-            if let Some((place, native)) = place.zip(native.window(window)) {
-                native.settle(place, window.scale_factor());
+            if let Some(native) = native.window(window) {
+                // Before anything is drawn, or its first moment would be in the recording.
+                native.shield(cx.global::<Shell>().is_shielded);
+
+                if let Some(place) = place {
+                    native.settle(place, window.scale_factor());
+                }
             }
 
             window.on_window_should_close(cx, |_, cx| {
@@ -727,12 +735,14 @@ fn put_back(cx: &mut AsyncApp, may_stand: impl FnOnce(&Hiding) -> bool) -> bool 
         return false;
     };
 
+    // It may come back into a recording.
+    shield_window(cx);
+
     match hiding {
         Hiding::Withdrawn(hidden) => hidden.show_aside(cx),
         Hiding::Veiled => lift_veil(handle, cx),
     }
 
-    shield_window(cx);
     announce_arrival(arriving, cx);
 
     true

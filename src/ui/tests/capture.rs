@@ -467,6 +467,18 @@ fn a_picture_is_copied_as_an_image_and_a_recording_as_a_file(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn a_picture_leaves_the_bench_only_where_it_can_be_dropped(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+
+    app.show_saved_capture();
+    assert_eq!(app.takes_along("bench-picture"), !cfg!(windows));
+
+    // The menu has the way that works everywhere.
+    app.click("result-menu");
+    assert!(app.says("Copy file"));
+}
+
+#[gpui_kit::test]
 fn a_recording_can_be_played_from_its_picture(cx: &mut TestAppContext) {
     let mut app = TestApp::open(cx);
 

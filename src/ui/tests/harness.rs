@@ -274,6 +274,24 @@ impl<'a> TestApp<'a> {
         self.settle();
     }
 
+    /// Press on something and pull it away. Returns whether the pointer took it along.
+    pub(super) fn takes_along(&mut self, id: impl Into<ElementId>) -> bool {
+        self.settle();
+
+        let place = self.find(id).bounds().center();
+        let away = place + point(px(40.), px(0.));
+
+        self.with(|window, cx| window.pointer_move(place, None, cx));
+        self.with(|window, cx| window.pointer_down(place, MouseButton::Left, cx));
+        self.with(|window, cx| window.pointer_move(away, Some(MouseButton::Left), cx));
+
+        let is_in_hand = self.with(|_, cx| cx.has_active_drag());
+
+        self.with(|window, cx| window.pointer_up(away, MouseButton::Left, cx));
+        self.settle();
+        is_in_hand
+    }
+
     /// Let the pointer rest on something.
     pub(super) fn point_at(&mut self, id: &'static str) {
         self.with(|window, cx| window.hover(id, cx));
