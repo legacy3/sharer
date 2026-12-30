@@ -95,13 +95,18 @@ fn slow_server(pauses: u32, pause: Duration, link: &str) -> (String, thread::Joi
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = vec![0_u8; 256 * 1024];
+        let mut end = Vec::new();
         let mut left = pauses;
 
-        stream
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
+        // Every form ends like this. Silence is no sign of the end: a busy computer pauses
+        // the client too, and whoever hangs up on it then fails the upload.
+        while !end.ends_with(b"--\r\n") {
+            let Ok(read @ 1..) = stream.read(&mut request) else {
+                break;
+            };
 
-        while stream.read(&mut request).is_ok_and(|read| read > 0) {
+            end.extend_from_slice(&request[read.saturating_sub(4)..read]);
+
             if left > 0 {
                 left -= 1;
                 thread::sleep(pause);
