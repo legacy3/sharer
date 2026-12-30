@@ -10,7 +10,8 @@
             "extract_dir": "sharer-windows-x86_64"
         }
     },
-    "bin": "ShareR.exe",
+    "##": "ShareR.exe prints to the console of the program that started it, and Scoop's shim has none.",
+    "env_add_path": ".",
     "shortcuts": [
         [
             "ShareR.exe",

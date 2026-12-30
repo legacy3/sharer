@@ -1,5 +1,6 @@
 use std::io;
 
+use clap::error::ErrorKind;
 use sharer::storage::monthly_capture_directory;
 
 use super::*;
@@ -104,6 +105,39 @@ fn cli_equivalent_endpoint_keeps_its_authorized_header() {
             .header_value,
         "fake-saved-secret"
     );
+}
+
+/// Otherwise the desktop app opens, and nobody learns that nothing was uploaded.
+#[test]
+fn options_for_one_upload_need_something_to_upload() {
+    for option in [["--time", "60"].as_slice(), &["--no-copy"]] {
+        let parse = |others: &[&'static str]| {
+            Cli::try_parse_from(["ShareR"].iter().chain(others).chain(option))
+        };
+
+        for others in [
+            [].as_slice(),
+            &["--background"],
+            &["--require-proxy"],
+            &["--history"],
+            &["--init", "catbox"],
+            &["--uploader", "catbox"],
+        ] {
+            assert_eq!(
+                parse(others).unwrap_err().kind(),
+                ErrorKind::MissingRequiredArgument,
+                "{others:?} {option:?}"
+            );
+        }
+
+        for source in ["capture.png", "--clipboard", "--screenshot"] {
+            assert!(parse(&[source]).unwrap().is_headless());
+        }
+    }
+
+    let two_sources = Cli::try_parse_from(["ShareR", "capture.png", "--clipboard"]);
+
+    assert_eq!(two_sources.unwrap_err().kind(), ErrorKind::ArgumentConflict);
 }
 
 /// Take the request of an upload, and do something before the host answers.

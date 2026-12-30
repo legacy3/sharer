@@ -42,7 +42,7 @@ use sharer::{
     history::HistoryEntry,
     presentation::safe_text,
     proxy::preferred_upload_route,
-    storage::{PlatformStorage, config_directory},
+    storage::{PlatformStorage, capture_directory_needs_default, config_directory},
     upload::{
         UploadClient, UploadPayload, UploadTarget, UploaderKind, is_upload_unanswered,
         validate_uploader_url,
@@ -246,6 +246,7 @@ fn send(
     };
     let mut screenshot = saved.as_deref().map(|path| first_record(&filename, path));
     // Nothing on this computer has it, so it has to outlive an upload that fails.
+    // A signal ends the process without coming back here, as the README says.
     let only_copy = (cli.screenshot && saved.is_none())
         .then(|| payload.share())
         .flatten();
@@ -264,6 +265,7 @@ fn send(
     let entry = match receipt {
         Ok(receipt) => HistoryEntry {
             filename,
+            size_bytes,
             ..HistoryEntry::from_receipt(receipt, saved.as_deref())
         },
 
@@ -291,8 +293,10 @@ fn send(
         _ => storage.insert_history(entry).map(drop),
     })?;
 
-    if !cli.no_copy {
-        let _ = clipboard::copy_link(&entry.link);
+    if !cli.no_copy
+        && let Err(error) = clipboard::copy_link(&entry.link)
+    {
+        remark(&format!("The link could not be copied: {error:#}"));
     }
 
     Ok(())
@@ -340,7 +344,8 @@ fn save_screenshot(
     chosen: &str,
     refuges: &[PathBuf],
 ) -> Option<PathBuf> {
-    let chosen = (!chosen.trim().is_empty()).then(|| PathBuf::from(chosen));
+    // The first refuge is the default folder. It takes the place of a folder without a full path.
+    let chosen = (!capture_directory_needs_default(chosen)).then(|| PathBuf::from(chosen.trim()));
     let Kept { path, refusal } = keep(
         screenshot,
         chosen.iter().chain(refuges),
@@ -684,6 +689,36 @@ mod tests {
             format!("{error:#}"),
             "upload failed: the host does not answer"
         );
+    }
+
+    /// It would end up wherever the command runs, and the history could not find it later.
+    #[test]
+    fn a_screenshot_never_goes_into_a_folder_without_a_full_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let refuge = directory.path().join("refuge");
+        let relative = "folder-of-a-test-for-screenshots";
+        let chosen = directory.path().join("chosen").display().to_string();
+
+        for (folder, expected) in [
+            ("", "refuge"),
+            ("  ", "refuge"),
+            (relative, "refuge"),
+            (&chosen, "chosen"),
+            (&format!(" {chosen} "), "chosen"),
+        ] {
+            let mut payload =
+                UploadPayload::from_bytes(vec![1, 2, 3], "a.png".into(), "image/png".into());
+            let saved = save_screenshot(&mut payload, folder, std::slice::from_ref(&refuge));
+
+            assert!(
+                saved
+                    .as_ref()
+                    .is_some_and(|path| path.starts_with(directory.path().join(expected))),
+                "{folder:?}: {saved:?}"
+            );
+        }
+
+        assert!(!Path::new(relative).exists());
     }
 
     #[test]

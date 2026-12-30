@@ -79,6 +79,16 @@ impl Request {
     }
 }
 
+/// A request is on its way, but the running instance has not answered in time.
+///
+/// Nobody knows whether it is carried out. Windows takes such a request back instead.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "ShareR is already running, but it has not confirmed the request in time; look whether it has \
+     done it before you try again"
+)]
+struct Unconfirmed;
+
 /// The way from the listener to whoever carries the requests out.
 #[derive(Debug)]
 struct Requests {
@@ -164,8 +174,15 @@ pub(crate) fn acquire(config_dir: &Path, repeat: RepeatLaunch) -> Result<Acquire
             ),
         };
 
-        if platform::ask(config_dir, request).is_ok() {
-            return Ok(Acquire::AlreadyRunning);
+        match platform::ask(config_dir, request) {
+            Ok(()) => return Ok(Acquire::AlreadyRunning),
+
+            // Only the window can be asked for twice. A second task undoes or repeats the first.
+            Err(error) if error.is::<Unconfirmed>() && request != Request::Show => {
+                return Err(error);
+            }
+
+            Err(_) => {}
         }
 
         anyhow::ensure!(
