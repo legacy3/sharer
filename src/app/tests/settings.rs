@@ -19,7 +19,7 @@ use sharer::{
 use super::support::Fixture;
 use crate::{
     app::{
-        desktop::{Desktop, DesktopEvent, Effect},
+        desktop::{Desktop, DesktopEvent, Effect, LOCK_WAIT},
         job::{FailureStage, JobResult, ProcessedUpload},
         result::SAVED,
         settings,
@@ -70,6 +70,8 @@ fn finish_upload(desktop: &mut Desktop) {
         refused_folder: None,
         upload_failure: None,
         undecided: None,
+        unsaved: None,
+        original: None,
         lost_copy: None,
     };
 
@@ -171,11 +173,10 @@ fn keys_that_cannot_be_a_shortcut_leave_the_draft_alone_and_delete_clears_it() {
     // The field keeps listening, so that another key can be tried at once.
     for (code, hint) in [
         (None, "This key cannot be used as a global shortcut"),
-        (Some(Code::Unidentified), "unsupported shortcut: "),
         (Some(Code::KeyC), "Ctrl+C is Copy in most apps"),
     ] {
         let modifiers = if cfg!(target_os = "macos") {
-            Modifiers::SUPER
+            Modifiers::META
         } else {
             Modifiers::CONTROL
         };
@@ -536,11 +537,52 @@ fn uploader_readiness_rejects_whitespace_credentials_and_accepts_accountless_pro
         assert!(desktop.state.settings.uploader_ready, "{kind:?}");
     }
 
-    for kind in [UploaderKind::Vgy, UploaderKind::TransferSh] {
+    for kind in [
+        UploaderKind::Vgy,
+        UploaderKind::Uguu,
+        UploaderKind::TransferSh,
+    ] {
         let fixture = Fixture::with_config(|config| config.uploader_kind = kind);
 
         assert!(!fixture.desktop.state.settings.uploader_ready, "{kind:?}");
     }
+}
+
+/// The host of a saved profile can close between two versions. Its captures go nowhere else.
+#[test]
+fn a_host_that_closed_is_told_at_the_start_and_never_replaced() {
+    let mut fixture = Fixture::with_config(|config| config.uploader_kind = UploaderKind::Uguu);
+    let desktop = &mut fixture.desktop;
+
+    // An older version could still save both together.
+    desktop.config.behavior.auto_upload_captures = true;
+    let first = desktop.initial_status();
+
+    desktop.tell(first);
+    assert_eq!(desktop.state.page, Page::Settings);
+    assert_eq!(desktop.state.settings.section, SettingsSection::Upload);
+    assert_eq!(
+        status(desktop),
+        (
+            "Setup required",
+            "Choose a host, or turn off automatic uploads."
+        )
+    );
+
+    desktop.take_effects();
+    desktop.capture_screen();
+    assert!(
+        !desktop
+            .take_effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::CaptureScreen(_)))
+    );
+    assert_eq!(status(desktop).0, "Settings incomplete");
+    assert_eq!(
+        desktop.state.latest.outcome.detail,
+        "Uguu was shut down by its operator. Choose another host."
+    );
+    assert_eq!(fixture.saved_config().uploader_kind, UploaderKind::Uguu);
 }
 
 #[test]
@@ -824,6 +866,82 @@ fn a_running_job_keeps_the_settings_as_they_are_until_it_has_finished() {
     assert_eq!(fixture.saved_config().recording_fps, 24);
 }
 
+/// A setting was changed and is about to be saved, but the drive has not answered yet.
+fn saved_on_a_slow_drive(save: impl Fn(&mut Desktop)) -> Fixture {
+    for _ in 0..100 {
+        let mut fixture = Fixture::new();
+
+        fixture
+            .desktop
+            .edit_settings(|draft| draft.recording_fps = 24);
+        fixture.desktop.patience = Duration::ZERO;
+        save(&mut fixture.desktop);
+
+        // Now and then the drive is quick enough even for that.
+        if fixture.desktop.is_asking_a_drive() {
+            assert!(fixture.desktop.state.settings.dirty);
+
+            return fixture;
+        }
+    }
+
+    panic!("the window has waited for the drive");
+}
+
+#[test]
+fn settings_that_a_job_has_overtaken_say_that_they_are_not_saved() {
+    let save_and_quit = |desktop: &mut Desktop| {
+        desktop.quit_requested();
+        desktop.save_and_quit();
+    };
+
+    for save in [Desktop::save_settings, save_and_quit] {
+        let mut fixture = saved_on_a_slow_drive(save);
+        let before = fixture.desktop.config().clone();
+
+        fixture.effects();
+        fixture.upload_clipboard();
+        fixture.wait_for_drives();
+        let settings = &fixture.desktop.state.settings;
+
+        assert_eq!(
+            settings.refusal(),
+            "Wait until the upload is finished, then save again"
+        );
+        assert!(settings.dirty);
+        assert_eq!(settings.draft.recording_fps, 24);
+        assert_eq!(*fixture.desktop.config(), before);
+        assert_eq!(fixture.desktop.state.status.headline, "Uploading…");
+
+        // Whoever wanted to quit with everything saved is still here.
+        fail_capture(&mut fixture.desktop);
+        assert!(
+            !fixture
+                .effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Quit))
+        );
+        fixture.desktop.save_settings();
+        fixture.wait_for_drives();
+        assert_eq!(fixture.desktop.state.settings.refusal(), "");
+        assert_eq!(fixture.saved_config().recording_fps, 24);
+    }
+
+    // Whoever has gone on with the draft knows that it is not saved.
+    for change in [
+        |desktop: &mut Desktop| desktop.edit_settings(|draft| draft.recording_fps = 30),
+        Desktop::discard_settings,
+    ] {
+        let mut fixture = saved_on_a_slow_drive(Desktop::save_settings);
+
+        change(&mut fixture.desktop);
+        fixture.upload_clipboard();
+        fixture.wait_for_drives();
+        assert_eq!(fixture.desktop.state.settings.refusal(), "");
+        assert_ne!(fixture.saved_config().recording_fps, 24);
+    }
+}
+
 #[test]
 fn settings_that_cannot_be_stored_stay_a_draft() {
     let mut fixture = Fixture::new();
@@ -868,6 +986,7 @@ fn an_obstacle_to_saving_is_told_in_plain_words() {
     let mut fixture = Fixture::new();
     let database = fixture.directory.path().join("sharer.sqlite3");
     let connection = rusqlite::Connection::open(database).unwrap();
+    let saved = fixture.desktop.config().clone();
 
     connection
         .execute_batch(
@@ -895,12 +1014,15 @@ fn an_obstacle_to_saving_is_told_in_plain_words() {
     );
 
     connection.execute_batch("DROP TRIGGER full").unwrap();
-    desktop
-        .storage
-        .set_lock_wait_timeout(Duration::ZERO)
-        .unwrap();
     connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let began = Instant::now();
+
     desktop.save_settings();
+    // The window answers nobody meanwhile, but most programs are done in a moment.
+    assert!((LOCK_WAIT / 2..10 * LOCK_WAIT).contains(&began.elapsed()));
+    assert!(desktop.state.settings.dirty);
+    assert_eq!(desktop.state.settings.draft.recording_fps, 24);
+    assert_eq!(*desktop.config(), saved);
     assert_eq!(
         desktop.state.settings.refusal(),
         "Could not save settings: another program is using the ShareR database"
@@ -1128,6 +1250,70 @@ fn a_chosen_capture_folder_is_only_a_draft() {
     );
     fixture.desktop.save_settings();
     assert_eq!(Path::new(&fixture.saved_config().capture_directory), chosen);
+}
+
+/// The settings are text without spaces around it, and another folder may have that name.
+#[test]
+fn a_chosen_folder_that_cannot_be_stored_as_it_is_leaves_the_last_one() {
+    #[cfg(unix)]
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    let mut fixture = Fixture::new();
+    let folder = fixture.directory.path().to_owned();
+    let chosen = folder.join("Bilder \u{5199}\u{771f}");
+    let refused = [
+        folder.join("captures "),
+        #[cfg(unix)]
+        folder.join(OsStr::from_bytes(b"captures-\xff")),
+        #[cfg(unix)]
+        folder.join(OsStr::from_bytes(b"\xff")).join("captures"),
+    ];
+
+    for is_setup in [false, true] {
+        let drafted = |desktop: &Desktop| {
+            let state = &desktop.state;
+            let draft = if is_setup {
+                &state.wizard.draft
+            } else {
+                &state.settings.draft
+            };
+
+            draft.capture_directory.clone()
+        };
+        let choose = |desktop: &mut Desktop, path: &Path| {
+            if is_setup {
+                desktop.choose_setup_folder();
+            } else {
+                desktop.choose_capture_folder();
+            }
+
+            desktop.capture_folder_chosen(path);
+            assert!(!desktop.state.wizard.picks_folder);
+        };
+        let desktop = &mut fixture.desktop;
+
+        if is_setup {
+            desktop.discard_settings();
+            desktop.restart_setup();
+        }
+
+        let before = desktop.state.settings.dirty;
+        let last = drafted(desktop);
+
+        for path in &refused {
+            desktop.dismiss_notice();
+            choose(desktop, path);
+            let notice = desktop.state.notice.as_ref().unwrap();
+
+            assert!(notice.failed);
+            assert!(notice.text.starts_with("This folder cannot be used: "));
+            assert_eq!(drafted(desktop), last, "{}", path.display());
+            assert_eq!(desktop.state.settings.dirty, before);
+        }
+
+        choose(desktop, &chosen);
+        assert_eq!(Path::new(&drafted(desktop)), chosen);
+    }
 }
 
 #[test]

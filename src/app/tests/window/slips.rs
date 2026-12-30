@@ -8,7 +8,7 @@ use sharer::{
 
 use super::{
     super::support::{Fixture, processed},
-    capture_complete, failed, handle, opened, perform, record_region, requested_region,
+    Step, capture_complete, failed, handle, opened, perform, record_region, requested_region, row,
     saved_capture, succeeded, uploaded_capture,
 };
 use crate::{
@@ -22,6 +22,8 @@ use crate::{
             Unfinished, WindowPresence,
         },
     },
+    cli::Task,
+    single_instance::Request,
     tray::TrayAction,
 };
 
@@ -57,6 +59,7 @@ fn told(fixture: &mut Fixture) -> (Option<Slip>, String) {
             Effect::ShowSlip => "show",
             Effect::CloseSlip => "close",
             Effect::ShowWindow => "window",
+            Effect::OfferWindow => "offer",
             _ => "other",
         })
         .collect::<Vec<_>>();
@@ -124,6 +127,91 @@ fn a_recording_without_a_window_is_told_on_the_desktop() {
 
     press(&mut fixture, TrayAction::Recording);
     assert!(!is_pictured(&fixture), "nobody looks at it");
+}
+
+/// Its display can be unplugged, or somebody closes it.
+#[test]
+fn a_recording_never_loses_the_only_way_to_end_it() {
+    let mut fixture = Fixture::with_config(|config| config.shortcuts.recording.clear());
+
+    handle(&mut fixture, DesktopEvent::Tray(TrayIcon::Unseen));
+    fixture.effects();
+    record_region(&mut fixture);
+    assert_told(&mut fixture, Some(Slip::Recording), "show");
+    fixture.desktop.dismiss_slip();
+    assert_told(&mut fixture, Some(Slip::Recording), "close show");
+
+    // The display that is left is recorded as a whole.
+    fixture.desktop.dismiss_slip();
+    fixture.effects();
+    fixture.desktop.slip_failed();
+    assert_told(&mut fixture, None, "close offer");
+    assert_eq!(fixture.desktop.state.window, WindowPresence::Shown);
+}
+
+/// A panel can crash or be restarted while it has the only icon that ends the recording.
+#[test]
+fn a_recording_that_loses_the_tray_gets_another_way_to_end_it() {
+    let lose_tray = |fixture: &mut Fixture| {
+        handle(fixture, DesktopEvent::Tray(TrayIcon::Unseen));
+    };
+    let mut fixture = waiting(|config| config.shortcuts.recording.clear());
+
+    record_region(&mut fixture);
+    fixture.effects();
+    fixture.desktop.dismiss_slip();
+    assert_told(&mut fixture, None, "close");
+    lose_tray(&mut fixture);
+    assert_told(&mut fixture, Some(Slip::Recording), "show");
+
+    // One that is still there stays, and so does a refusal, which goes over into it.
+    handle(&mut fixture, DesktopEvent::Tray(TrayIcon::Ready));
+    lose_tray(&mut fixture);
+    assert_told(&mut fixture, Some(Slip::Recording), "");
+    handle(&mut fixture, DesktopEvent::Tray(TrayIcon::Ready));
+    press(&mut fixture, TrayAction::Screenshot);
+    let (refusal, _) = told(&mut fixture);
+
+    assert!(matches!(refusal, Some(Slip::Refused(_))));
+    lose_tray(&mut fixture);
+    assert_told(&mut fixture, refusal, "");
+
+    // Without slips it is the window.
+    let mut fixture = waiting(|config| {
+        config.shortcuts.recording.clear();
+        config.behavior.show_notifications = false;
+    });
+
+    record_region(&mut fixture);
+    assert_told(&mut fixture, None, "");
+    lose_tray(&mut fixture);
+    assert_told(&mut fixture, None, "offer");
+}
+
+#[test]
+fn a_recording_that_can_be_ended_without_the_tray_does_not_miss_it() {
+    // The shortcut works, or the window has a button.
+    for is_open in [false, true] {
+        let mut fixture = waiting(|config| {
+            if is_open {
+                config.shortcuts.recording.clear();
+            }
+        });
+
+        record_region(&mut fixture);
+        fixture.effects();
+
+        if is_open {
+            fixture.desktop.window_shown();
+            fixture.desktop.window_minimized(true);
+        } else {
+            fixture.desktop.dismiss_slip();
+        }
+
+        fixture.effects();
+        handle(&mut fixture, DesktopEvent::Tray(TrayIcon::Unseen));
+        assert_told(&mut fixture, None, "");
+    }
 }
 
 #[test]
@@ -266,7 +354,7 @@ fn a_failure_is_told_on_the_desktop_too() {
 /// Every failure leaves behind what is needed for another attempt.
 #[test]
 fn whatever_has_failed_can_be_tried_again_from_the_slip() {
-    let mut fixture = waiting(|config| config.uploader_kind = UploaderKind::Uguu);
+    let mut fixture = waiting(|config| config.uploader_kind = UploaderKind::Litterbox);
     let entry = saved_capture(&fixture, "capture.png");
     let failure = Failure::new(FailureStage::Upload, "No connection");
 
@@ -376,6 +464,23 @@ fn a_question_is_asked_in_the_window() {
     }
 }
 
+/// That question is about something else, and the upload may have begun long ago.
+#[test]
+fn a_failure_behind_another_question_only_offers_the_window() {
+    let mut fixture = opened(|_| {});
+
+    saved_capture(&fixture, "capture.png");
+    let token = row(&mut fixture, "capture.png");
+
+    fixture.upload_clipboard();
+    fixture.effects();
+    fixture.desktop.ask_remove_history_entry(token);
+    fixture.desktop.window_left_behind();
+    handle(&mut fixture, failed(FailureStage::Upload, "No connection"));
+    assert_told(&mut fixture, None, "offer");
+    assert!(fixture.desktop.state.confirmation.is_some());
+}
+
 #[test]
 fn a_shortcut_that_comes_too_early_says_what_to_wait_for() {
     let mut fixture = waiting(|_| {});
@@ -394,6 +499,60 @@ fn a_shortcut_that_comes_too_early_says_what_to_wait_for() {
         failed(FailureStage::UploadCancelled, "Upload canceled"),
     );
     assert_told(&mut fixture, None, "close");
+}
+
+/// The answer would leave together with the job, before anybody could read it.
+#[test]
+fn a_shortcut_shortly_before_the_result_is_answered_together_with_it() {
+    let shortcut: Step = |fixture| press(fixture, TrayAction::Screenshot);
+    let another_start: Step = |fixture| {
+        let start = Request::Start(Task::Region);
+
+        handle(fixture, DesktopEvent::Asked(start));
+    };
+    let is_told = |fixture: &Fixture| fixture.desktop.state.refused_next;
+    let begin_next = |fixture: &mut Fixture| {
+        fixture.desktop.dismiss_slip();
+        told(fixture);
+        begin_capture(fixture);
+        assert!(!is_told(fixture));
+    };
+
+    for ask in [shortcut, another_start] {
+        let mut fixture = waiting(|_| {});
+
+        begin_next(&mut fixture);
+        ask(&mut fixture);
+        let entry = saved_capture(&fixture, "capture.png");
+
+        // Nothing was drawn meanwhile.
+        handle(&mut fixture, succeeded(entry.clone()));
+        assert_eq!(told(&mut fixture).0, Some(Slip::Result));
+        assert!(is_told(&fixture));
+        assert_eq!(fixture.jobs.try_iter().count(), 1);
+
+        // The next one has its own result, and also its own way there.
+        begin_next(&mut fixture);
+        ask(&mut fixture);
+        let (refusal, _) = told(&mut fixture);
+
+        handle(&mut fixture, sending("capture.png", Some(entry.clone())));
+        assert_told(&mut fixture, refusal, "");
+        handle(&mut fixture, succeeded(entry.clone()));
+        assert_eq!(told(&mut fixture).0, Some(Slip::Result));
+        assert!(is_told(&fixture));
+
+        begin_next(&mut fixture);
+        handle(&mut fixture, succeeded(entry));
+        assert!(!is_told(&fixture));
+
+        // A failure is more important.
+        begin_next(&mut fixture);
+        ask(&mut fixture);
+        handle(&mut fixture, failed(FailureStage::Save, "The disk is full"));
+        assert_eq!(told(&mut fixture).0, Some(Slip::Failure));
+        assert!(!is_told(&fixture));
+    }
 }
 
 #[test]
@@ -456,12 +615,13 @@ fn without_notifications_whatever_must_be_seen_opens_the_window() {
     assert_told(&mut fixture, None, "");
     begin_capture(&mut fixture);
     handle(&mut fixture, failed(FailureStage::Save, "The disk is full"));
-    assert_told(&mut fixture, None, "window");
+    // The user goes on with something else, and has not asked for it.
+    assert_told(&mut fixture, None, "offer");
 }
 
 #[test]
 fn a_hidden_start_tells_about_shortcuts_that_do_nothing() {
-    for (shows, effects) in [(true, "show"), (false, "window")] {
+    for (shows, effects) in [(true, "show"), (false, "offer")] {
         let mut fixture = waiting(|config| config.behavior.show_notifications = shows);
 
         fixture.desktop.started_hidden();
@@ -507,7 +667,7 @@ fn only_what_must_be_seen_opens_the_window_where_no_slip_can_be_shown() {
     handle(&mut fixture, failed(FailureStage::Upload, "No connection"));
     assert_told(&mut fixture, Some(Slip::Failure), "show");
     fixture.desktop.slip_failed();
-    assert_told(&mut fixture, None, "close window");
+    assert_told(&mut fixture, None, "close offer");
 }
 
 #[test]

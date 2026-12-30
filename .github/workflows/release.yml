@@ -55,6 +55,17 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      # What the tag names is published as a stable release, and ShareR and Scoop offer it to everyone.
+      - name: Check that the tag names the stable version of the package
+        shell: bash
+        run: |
+          package="$(cargo pkgid --locked)"
+          version="${package##*[#@]}"
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Expected a stable vX.Y.Z tag for version $version, not $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+
       - name: Install Linux desktop dependencies
         if: runner.os == 'Linux' && matrix.cargo_features != ''
         run: |
@@ -94,6 +105,10 @@ jobs:
       - name: Test Windows desktop behavior
         if: runner.os == 'Windows'
         run: cargo test --locked --profile ci --features driver --lib --bins --tests --target "${{ matrix.target }}"
+
+      - name: Test the repaired paths of network drives
+        if: runner.os == 'Windows'
+        run: cargo test --locked --profile ci --package cap-primitives --target "${{ matrix.target }}"
 
       - name: Test macOS headless behavior
         if: runner.os == 'macOS'

@@ -57,6 +57,8 @@ const CARD: Size<Pixels> = size(px(400.), px(134.));
 const PICTURE: Size<Pixels> = size(px(96.), px(64.));
 /// Long enough to look up, read three lines, and reach for a button.
 const READING: Duration = Duration::from_secs(6);
+/// The answer to a shortcut that came just before the result.
+const NEXT_REFUSED: &str = "The next request did not start. Try again.";
 /// The pointer has left it, so it has been seen.
 const AFTERWARDS: Duration = Duration::from_secs(2);
 
@@ -282,6 +284,12 @@ impl SlipView {
         let latest = &desktop.state.latest;
         let subject = Subject::latest(&desktop.state);
         let [headline, _, name, copied] = voice::result(latest);
+        // The picture tells which capture it is, so the name can make room.
+        let (detail, more) = if desktop.state.refused_next {
+            (copied, NEXT_REFUSED.into())
+        } else {
+            (name, copied)
+        };
         let place = match LinkState::of_receipt(&latest.receipt) {
             LinkState::Private => Place::Here,
             LinkState::Unanswered | LinkState::Ended { .. } => Place::NotPublic,
@@ -293,8 +301,8 @@ impl SlipView {
             mark: Some(glyph(place, cx)),
             headline,
             time: None,
-            detail: name,
-            more: More::Words(copied),
+            detail,
+            more: More::Words(more),
             buttons: self.verbs(subject, desktop, cx),
         }
     }

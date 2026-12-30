@@ -1,3 +1,10 @@
+#[cfg(windows)]
+use std::{
+    io::{Seek as _, SeekFrom},
+    process::{Child, Stdio},
+    sync::{Arc, atomic::AtomicU64},
+};
+
 use std::{
     fs::File,
     io::{Cursor, Write as _},
@@ -8,7 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{MAX_DIAGNOSTIC_BYTES, Mp4Writer, Queue, complete_length, diagnostic_tail};
+use super::{
+    IDLE, MAX_DIAGNOSTIC_BYTES, Mp4Writer, Queue, complete_length, diagnostic_tail, is_stuck,
+};
 
 use crate::recording::{
     Added, Ending, FrameWriter, RecordingCallbacks, RecordingSettings, add_cover, cover, draft,
@@ -97,6 +106,161 @@ fn a_frame_that_a_busy_encoder_missed_is_sent_when_nothing_changes_after_it() {
 
     drop(receiver);
     assert_eq!(queue.offer(Some(vec![4])), None);
+}
+
+#[test]
+fn only_a_frame_that_is_not_taken_counts_as_a_stuck_encoder() {
+    assert!(!is_stuck(IDLE, 12), "nothing was captured for 12 seconds");
+    assert!(!is_stuck(3, 12));
+    assert!(is_stuck(2, 12));
+}
+
+#[test]
+#[ignore = "requires FFmpeg with libx264 on PATH"]
+fn a_pause_between_two_frames_does_not_end_the_recording() {
+    let mut writer =
+        Mp4Writer::new(tempfile::tempfile().unwrap(), (64, 48), 30, TEST_MAX_BYTES).unwrap();
+    let frame = || Some(vec![120; 64 * 48 * 4]);
+
+    writer.add_rgba(frame(), 0).unwrap();
+    thread::sleep(Duration::from_millis(500));
+    // The capture has stood still for longer than FFmpeg may take for one frame.
+    writer.started -= Duration::from_secs(12);
+    assert_eq!(writer.add_rgba(frame(), 0).unwrap(), Added::Kept);
+    assert!(matches!(
+        writer.finish(1).unwrap().ending,
+        Ending::Requested
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires FFmpeg with libx264 on PATH"]
+fn an_encoder_that_stops_in_a_frame_ends_the_recording() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let mut writer = Mp4Writer::new(
+        tempfile::tempfile().unwrap(),
+        (640, 480),
+        30,
+        TEST_MAX_BYTES,
+    )
+    .unwrap();
+    // A pipe holds less than this, so the frame waits until FFmpeg reads.
+    let frame = || Some(vec![120; 640 * 480 * 4]);
+
+    kill_process(Pid::from_child(&writer.child), Signal::STOP).unwrap();
+    assert_eq!(writer.add_rgba(frame(), 0).unwrap(), Added::Kept);
+    thread::sleep(Duration::from_millis(500));
+    writer.started -= Duration::from_secs(12);
+    let error = writer.add_rgba(frame(), 0).unwrap_err();
+
+    assert!(error.to_string().contains("stopped accepting"), "{error}");
+}
+
+#[cfg(windows)]
+#[test]
+fn the_program_that_ends_ffmpeg_comes_from_windows() {
+    for root in [r"C:\Windows", r"D:\WinNT"] {
+        let program = super::taskkill(Some(root.into())).unwrap();
+
+        assert!(program.is_absolute());
+        assert_eq!(program, Path::new(root).join(r"System32\taskkill.exe"));
+    }
+
+    assert!(
+        super::taskkill(std::env::var_os("SystemRoot"))
+            .unwrap()
+            .is_file()
+    );
+    assert_eq!(super::taskkill(None), None);
+    assert_eq!(super::taskkill(Some("Windows".into())), None);
+}
+
+/// A launcher like the shims of Scoop. What it starts takes its pipes along, and waits.
+#[cfg(windows)]
+fn launcher() -> Child {
+    use std::os::windows::process::CommandExt as _;
+
+    Command::new("cmd")
+        .args(["/C", "cmd", "/C", "pause"])
+        .creation_flags(0x0800_0000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn a_launcher_and_its_encoder_are_over_only_if_they_have_ended() {
+    let system_root = || std::env::var_os("SystemRoot");
+    let nowhere = tempfile::tempdir().unwrap();
+    let mut child = launcher();
+    let _input = child.stdin.take();
+    let stderr = child.stderr.take().unwrap();
+
+    assert!(!super::end_tree(None, &mut child));
+    assert!(!super::end_tree(Some(nowhere.path().into()), &mut child));
+    assert_eq!(child.try_wait().unwrap(), None);
+    assert!(super::end_tree(system_root(), &mut child));
+    // The encoder would keep this pipe open.
+    diagnostic_tail(stderr);
+    child.wait().unwrap();
+    assert!(
+        super::end_tree(system_root(), &mut child),
+        "taskkill does not find it any more"
+    );
+}
+
+/// Windows cannot end the encoder here, which still has the file and the pipes.
+#[cfg(windows)]
+#[test]
+fn an_encoder_that_nobody_can_end_keeps_its_file_and_holds_nobody_up() {
+    const INSIDE: &str = "SHARER_TEST_WITHOUT_TASKKILL";
+    const PLACE: u64 = 3;
+
+    if std::env::var_os(INSIDE).is_none() {
+        let nowhere = tempfile::tempdir().unwrap();
+        let name = thread::current().name().unwrap().to_owned();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env(INSIDE, "yes")
+            .env("SystemRoot", nowhere.path())
+            .status()
+            .unwrap();
+
+        assert!(status.success());
+
+        return;
+    }
+
+    let mut child = launcher();
+    // It waits until this is closed.
+    let input = child.stdin.take();
+    let stderr = child.stderr.take().unwrap();
+    let mut output = tempfile::tempfile().unwrap();
+    let mut encoder_output = output.try_clone().unwrap();
+
+    output.write_all(&mp4_box(*b"mdat", 100)).unwrap();
+    output.seek(SeekFrom::Start(PLACE)).unwrap();
+    let writer = Mp4Writer {
+        dimensions: (64, 48),
+        child,
+        input: None,
+        writer: None,
+        diagnostic: Some(thread::spawn(move || diagnostic_tail(stderr))),
+        output: Some(output),
+        started: Instant::now(),
+        writing_since: Arc::new(AtomicU64::new(IDLE)),
+        file_limit: TEST_MAX_BYTES,
+    };
+    let error = writer.finish(1).err().unwrap();
+
+    assert!(error.to_string().contains("timed out"), "{error}");
+    assert_eq!(encoder_output.stream_position().unwrap(), PLACE);
+    drop(input);
 }
 
 /// One box of an MP4 file with a body of the given size.

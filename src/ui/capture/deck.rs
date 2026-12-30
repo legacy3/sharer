@@ -307,14 +307,17 @@ fn recording_refusal(desktop: &Desktop) -> Option<SharedString> {
 
 /// Why nothing can be captured right now.
 pub(super) fn capture_refusal(desktop: &Desktop) -> Option<SharedString> {
+    job_refusal(&desktop.state).or_else(|| missing_destination(desktop))
+}
+
+/// What has to be chosen before a new capture has a place.
+pub(super) fn missing_destination(desktop: &Desktop) -> Option<SharedString> {
     let behavior = &desktop.config().behavior;
 
-    job_refusal(&desktop.state).or_else(|| {
-        if behavior.auto_upload_captures {
-            (!desktop.state.settings.uploader_ready)
-                .then(|| "Choose a host, or keep new captures here".into())
-        } else {
-            (!behavior.save_captures).then(|| "Choose where captures go first".into())
-        }
-    })
+    if behavior.auto_upload_captures {
+        (!desktop.state.settings.uploader_ready)
+            .then(|| "Choose a host, or keep new captures here".into())
+    } else {
+        (!behavior.save_captures).then(|| "Choose where captures go first".into())
+    }
 }

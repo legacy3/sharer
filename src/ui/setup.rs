@@ -33,7 +33,7 @@ use self::{
 use super::{
     capture::idle_scene,
     dialogs::scroll_by_key,
-    hosts::{HostDraft, HostFields, WITH_CONNECTION},
+    hosts::{HostDraft, HostFields, WITH_CONNECTION, WITHOUT_ACCOUNT},
     messages, motion,
     theme::{Palette as _, TypeRoles as _, layout},
     widgets::{
@@ -216,12 +216,7 @@ impl SetupView {
             self.answers.begin(desktop.config().uploader_kind);
         }
 
-        if let Some(host) = desktop
-            .state
-            .wizard
-            .provider
-            .filter(|host| host.is_available())
-        {
+        if let Some(host) = desktop.state.wizard.provider {
             self.answers.suggested = host;
         }
 
@@ -266,6 +261,10 @@ impl SetupView {
     /// Lead to the host that is chosen, from where the arrow keys choose another one.
     fn show_hosts(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(host) = self.draft.host {
+            // One that has closed is not listed. The first host gets the focus, but is not chosen.
+            let [first, ..] = WITHOUT_ACCOUNT;
+            let host = if host.is_available() { host } else { first };
+
             self.answers.lead_to(Opening::Hosts);
             self.answers.host(host).focus(window, cx);
         }
@@ -348,7 +347,7 @@ impl SetupView {
                 .child(scrolling_column(
                     id,
                     scroll,
-                    content.px(layout::EDGE).pt(px(20.)).pb(px(8.)),
+                    content.px(layout::EDGE).pt(layout::EDGE).pb(px(8.)),
                     cx,
                 ))
         };

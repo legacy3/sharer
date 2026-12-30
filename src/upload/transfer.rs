@@ -154,11 +154,15 @@ impl Transfer {
         self.is_sent.store(true, Ordering::Release);
     }
 
+    pub(super) fn is_sent(&self) -> bool {
+        self.is_sent.load(Ordering::Acquire)
+    }
+
     /// Tell an error from before the last byte from one after it.
     pub(super) fn explained(&self, error: anyhow::Error) -> anyhow::Error {
         let is_told = error.is::<Rejected>() || error.is::<Unanswered>();
 
-        if self.is_sent.load(Ordering::Acquire) && !is_told {
+        if self.is_sent() && !is_told {
             Unanswered::NoLink(error).into()
         } else {
             error
@@ -168,6 +172,8 @@ impl Transfer {
     /// Wait for a reason to give the upload up.
     ///
     /// The silence counts and not the time altogether, because a large file may take hours.
+    /// The system or a slow proxy can still be sending what it took, and nobody sees that here.
+    /// So an upload that ends after its last byte leaves open whether the file is public.
     pub(super) async fn given_up(
         &self,
         cancellation: &UploadCancellation,
@@ -178,7 +184,7 @@ impl Transfer {
         let mut silence = Duration::ZERO;
 
         loop {
-            let is_sent = self.is_sent.load(Ordering::Acquire);
+            let is_sent = self.is_sent();
             let steps = self.steps.load(Ordering::Relaxed);
 
             if cancellation.is_abandoned() || (cancellation.is_cancelled() && !is_sent) {

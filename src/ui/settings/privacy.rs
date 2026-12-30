@@ -44,7 +44,8 @@ impl SettingsPage {
                 draft.capture_naming.send_window_title = is_on;
             })
             .help(
-                "Anyone with a link can read it. Titles can contain names, subjects, and addresses.",
+                "Anyone with a link can read it, except on img.fish. Titles can contain names, \
+                 subjects, and addresses.",
             )
         });
         let words = SharedString::from(names(form.draft()));
@@ -81,16 +82,14 @@ impl SettingsPage {
 
 /// What a new capture is called, here and for others.
 fn names(draft: &AppConfig) -> String {
-    let in_uploads = if draft.capture_naming.hides_window_title() {
-        "Uploads get a neutral name."
-    } else {
-        "Anyone with a link can see it."
-    };
+    let is_neutral = draft.capture_naming.hides_window_title() || draft.uploader_kind.hides_names();
 
-    sample(draft).map_or_else(
-        || "Anyone with a link can see the name.".to_owned(),
-        |sample| format!("Example: {sample}. {in_uploads}"),
-    )
+    match sample(draft) {
+        Some(sample) if is_neutral => format!("Example: {sample}. Uploads get a neutral name."),
+        Some(sample) => format!("Example: {sample}. Anyone with a link can see it."),
+        None if is_neutral => "Uploads get a neutral name.".to_owned(),
+        None => "Anyone with a link can see the name.".to_owned(),
+    }
 }
 
 /// The name of a file under the drafted rule, once there is one.
@@ -136,7 +135,7 @@ fn before_upload(form: &Form) -> Div {
         })
         .help(
             "Camera, location, and comments in JPEG, PNG, WebP, and GIF. ShareR asks before it \
-             uploads photos and videos that it cannot clean.",
+             uploads photos, videos, and SVG that it cannot clean.",
         )
         .first(),
     )
@@ -150,8 +149,8 @@ fn connection(form: &Form, cx: &App) -> Div {
     } else if is_required {
         "SOCKS5 on 127.0.0.1, port 9050 or 9150. Without a proxy, nothing is uploaded."
     } else {
-        "ShareR uses a local proxy if it finds one, then your system proxy, then a direct \
-         connection."
+        "A local SOCKS5 proxy goes first if ShareR finds one. Otherwise, the proxy rules of your \
+         environment or system apply."
     };
     let row = if is_forced {
         form.locked(Setting::RequireProxy, Lock::AlwaysOn)
@@ -206,6 +205,8 @@ fn others(source: Option<&DownloadSource>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use sharer::upload::UploaderKind;
+
     use super::*;
 
     #[test]
@@ -229,7 +230,14 @@ mod tests {
             "Example: Release-checklist.png. Uploads get a neutral name."
         );
 
+        // img.fish would show the name, so it never gets one.
         draft.capture_naming.send_window_title = true;
+        assert_eq!(
+            names(&draft),
+            "Example: Release-checklist.png. Uploads get a neutral name."
+        );
+
+        draft.uploader_kind = UploaderKind::Catbox;
         assert_eq!(
             names(&draft),
             "Example: Release-checklist.png. Anyone with a link can see it."

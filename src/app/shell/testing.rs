@@ -23,6 +23,7 @@ use crate::app::{
     job::{FailureStage, Job, JobResult, ProcessedUpload},
     landing::Cut,
     picture_file::Picture,
+    settings::settings_state,
     state::{Copied, Failure, Work},
     tests::support::{Fixture, forget_tray, png, processed},
 };
@@ -62,9 +63,11 @@ impl TestDesktop {
             desktop: entity.clone(),
             native,
             window: MainWindow::Closed,
+            is_awaited: false,
             whereabouts: Whereabouts::default(),
             standing: Standing::InFront,
             arrival: async_channel::bounded(1).1,
+            display_watch: None,
             slip: SlipWindow::default(),
             tray: None,
             ticking: false,
@@ -101,11 +104,15 @@ impl TestDesktop {
         forget_tray(self.directory.path());
     }
 
-    /// Behave as if the profile uploads every capture to a host that is no longer offered.
-    pub(crate) fn retire_host(&self, cx: &mut App) {
+    /// Behave as if the profile uploads every capture to this host, which is no longer offered.
+    pub(crate) fn retire_host(&self, closed: UploaderKind, cx: &mut App) {
         self.entity.update(cx, |desktop, cx| {
-            desktop.config.uploader_kind = UploaderKind::Vgy;
+            let revision = desktop.state.settings.revision.wrapping_add(1);
+
+            // An older version has saved both together. This one refuses to.
+            desktop.config.uploader_kind = closed;
             desktop.config.behavior.auto_upload_captures = true;
+            desktop.state.settings = settings_state(&desktop.config, revision);
             cx.notify();
         });
     }

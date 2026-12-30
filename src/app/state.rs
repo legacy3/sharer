@@ -20,7 +20,7 @@ use sharer::{
 
 use super::{
     excerpt::Excerpt,
-    history::{HistoryRow, RowToken},
+    history::{HistoryRow, RowToken, display_name},
     job::{FailureStage, UploadOptions},
     landing::Landing,
     picture_file::{Head, Picture, Stamp},
@@ -380,6 +380,8 @@ pub(crate) struct Failure {
     pub reason: String,
     /// What a host or a library wrote about it. It only helps to find the cause.
     pub details: Option<String>,
+    /// A question has told the reason, so nobody needs another message about it.
+    pub is_known: bool,
 }
 
 impl Failure {
@@ -388,6 +390,7 @@ impl Failure {
             stage,
             reason: reason.into(),
             details: None,
+            is_known: false,
         }
     }
 
@@ -429,6 +432,23 @@ pub(crate) struct Receipt {
 impl Receipt {
     pub(crate) const fn is_empty(&self) -> bool {
         self.link.is_empty() && self.local_path.is_empty() && self.delete_url.is_empty()
+    }
+
+    /// Whether this row of the history stands for the same result.
+    ///
+    /// The number is not enough: once a record is gone, the next one can get it in the same second.
+    pub(crate) fn is_recorded_in(&self, row: &HistoryRow) -> bool {
+        // The history can know a file that this one has lost, and a link that is still on its way.
+        let is_same = |own: &str, listed: &str| own.is_empty() || own == listed;
+
+        self.history_saved
+            && self.entry_id != 0
+            && row.token.entry_id == self.entry_id
+            && row.created_at == self.created_at
+            && row.filename == display_name(&self.filename)
+            && row.recorded_bytes == self.size_bytes
+            && is_same(&self.local_path, &row.local_path)
+            && is_same(&self.link, &row.link)
     }
 
     /// Name shown for the result and as the target of a confirmation.
@@ -542,11 +562,15 @@ impl std::fmt::Debug for Preview {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Latest {
     pub receipt: Receipt,
+    /// The entry with its link, if the history could not keep it.
+    ///
+    /// The second one is what was known about the file before.
+    pub unrecorded: Option<(HistoryEntry, HistoryEntry)>,
     /// How the attempt that produced the receipt, or that failed without one, ended.
     pub outcome: Status,
     /// What the clipboard has of it, without being asked by a button.
     pub copied: Option<Told<Copied>>,
-    /// The newest attempt, if it was about something else and has ended without a result.
+    /// The newest attempt, if it has ended without a result or was about something else.
     ///
     /// Later messages, for example of the settings, do not change it.
     pub ended: Option<Failure>,
@@ -988,6 +1012,8 @@ pub(crate) struct UiState {
     pub notice: Option<Told<Notice>>,
     /// What the desktop tells while the main window is away.
     pub slip: Option<Told<Slip>>,
+    /// Something was refused just before the latest result, which has to tell it as well.
+    pub refused_next: bool,
     /// Lasting restrictions of this session, such as a missing tray, until they are read.
     pub warnings: Vec<Warning>,
     pub work: Work,
@@ -1055,6 +1081,25 @@ impl UiState {
         let entry_id = self.latest.receipt.entry_id;
 
         (self.is_uploading_latest() && entry_id != 0).then_some(entry_id)
+    }
+
+    /// Whether the latest result has a record, as far as the loaded rows tell.
+    ///
+    /// Another program can remove it, and the next record gets its number.
+    pub(crate) fn latest_is_recorded(&self) -> bool {
+        let receipt = &self.latest.receipt;
+        let is_another = |row: &HistoryRow| {
+            row.token.entry_id == receipt.entry_id && !receipt.is_recorded_in(row)
+        };
+
+        receipt.history_saved
+            && receipt.entry_id != 0
+            && !self
+                .history
+                .rows
+                .iter()
+                .chain(&self.history.recent)
+                .any(is_another)
     }
 }
 

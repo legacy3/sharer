@@ -244,12 +244,7 @@ fn upload_on_request(config: &AppConfig) -> SharedString {
 
 fn folder(directory: &str, error: &str) -> Folder {
     let path = storage::capture_directory_or_default(directory).ok();
-    let error = (!error.is_empty()).then(|| {
-        // The number of the error helps nobody here.
-        let error = error.split(" (os error").next().unwrap_or(error);
-
-        words::reason(error)
-    });
+    let error = (!error.is_empty()).then(|| words::reason(error));
 
     Folder {
         name: path
@@ -317,7 +312,7 @@ mod tests {
         let mut lone = LoneDesktop::new();
 
         change(lone.desktop());
-        Draft::of(lone.desktop(), UploaderKind::Uguu)
+        Draft::of(lone.desktop(), UploaderKind::Litterbox)
     }
 
     fn uploading_to(kind: UploaderKind) -> Draft {
@@ -332,7 +327,7 @@ mod tests {
     #[test]
     fn a_host_alone_makes_nothing_public() {
         let draft = draft(|desktop| {
-            desktop.edit_wizard(|wizard| wizard.provider = Some(UploaderKind::Uguu));
+            desktop.edit_wizard(|wizard| wizard.provider = Some(UploaderKind::Litterbox));
         });
 
         assert!(!draft.uploads);
@@ -343,8 +338,8 @@ mod tests {
     #[test]
     fn a_link_only_has_an_end_that_the_host_promises() {
         assert_eq!(
-            uploading_to(UploaderKind::Uguu).public(),
-            "Public for 3 hours"
+            uploading_to(UploaderKind::Litterbox).public(),
+            "Public for 3 days"
         );
         assert_eq!(uploading_to(UploaderKind::Catbox).public(), "Public");
         assert_eq!(uploading_to(UploaderKind::Sul).public(), "Public");
@@ -375,12 +370,14 @@ mod tests {
         };
 
         assert!(keep_nothing(None).saves);
-        assert!(!keep_nothing(Some(UploaderKind::Uguu)).saves);
+        assert!(!keep_nothing(Some(UploaderKind::Litterbox)).saves);
     }
 
     #[test]
     fn a_host_that_closed_promises_nothing() {
-        assert_eq!(uploading_to(UploaderKind::Vgy).public(), "Not public");
+        for closed in [UploaderKind::Vgy, UploaderKind::Uguu] {
+            assert_eq!(uploading_to(closed).public(), "Not public");
+        }
     }
 
     #[test]
@@ -402,15 +399,18 @@ mod tests {
 
     #[test]
     fn a_folder_that_cannot_be_used_says_why() {
-        let folder = folder("captures", "Permission denied (os error 13)");
+        let folder = folder("captures", "permission denied");
 
         assert_eq!(folder.error.as_deref(), Some("Permission denied."));
     }
 
     #[test]
     fn numbers_stay_beside_their_units() {
-        let uploading = uploading_to(UploaderKind::Uguu);
+        let uploading = uploading_to(UploaderKind::Litterbox);
 
-        assert_eq!(uploading.on_request, "Creates a link on Uguu, 3\u{a0}hours");
+        assert_eq!(
+            uploading.on_request,
+            "Creates a link on Litterbox, 3\u{a0}days"
+        );
     }
 }

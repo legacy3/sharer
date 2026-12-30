@@ -1,7 +1,10 @@
 //! Photos and videos whose metadata `ShareR` cannot remove. Only the user can let them go.
 
 use super::*;
-use crate::app::{state::Unfinished, tests::support::UNSAVED};
+use crate::app::{
+    state::{ConfirmedAction, EncoderPhase, Unfinished},
+    tests::support::UNSAVED,
+};
 
 const PHOTO: &[u8] = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic taken at home";
 /// A recording of `ShareR`, with nothing but numbers and pictures.
@@ -35,6 +38,15 @@ fn picked_photo(endpoint: String) -> (Fixture, tempfile::TempDir) {
 }
 
 fn picked(name: &str, photo: &[u8], endpoint: String) -> (Fixture, tempfile::TempDir) {
+    let (mut fixture, directory) = on_its_way(name, photo, endpoint);
+
+    work_off(&mut fixture);
+
+    (fixture, directory)
+}
+
+/// The same before the worker has looked at the file.
+fn on_its_way(name: &str, photo: &[u8], endpoint: String) -> (Fixture, tempfile::TempDir) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join(name);
     let mut fixture = Fixture::with_config(|config| {
@@ -44,7 +56,6 @@ fn picked(name: &str, photo: &[u8], endpoint: String) -> (Fixture, tempfile::Tem
 
     std::fs::write(&path, photo).unwrap();
     fixture.desktop.upload_file(path);
-    work_off(&mut fixture);
 
     (fixture, directory)
 }
@@ -109,6 +120,162 @@ fn a_photo_stays_here_after_a_no_and_the_reason_is_told() {
     assert!(fixture.jobs.try_recv().is_err());
 }
 
+/// The dialog that tells of a finished encoder is open while the file is on its way.
+fn finish_encoder(desktop: &mut Desktop) {
+    desktop.offer_encoder_from(None);
+    desktop.state.encoder.as_mut().unwrap().phase = EncoderPhase::Ready;
+    desktop.state.work = Work::Uploading(UploadWork::default());
+}
+
+/// A click that was meant for the other dialog would let the file go.
+#[test]
+fn nobody_is_asked_about_metadata_in_the_place_of_another_dialog() {
+    let quit: fn(&mut Desktop) = |desktop| {
+        desktop.quit_requested();
+        assert!(matches!(
+            desktop.state.confirmation.as_ref().unwrap().action,
+            ConfirmedAction::QuitDuringUpload
+        ));
+    };
+    let choose_file: fn(&mut Fixture) = |fixture| {
+        let path = fixture.directory.path().join("IMG_0001.HEIC");
+
+        std::fs::write(&path, PHOTO).unwrap();
+        fixture.desktop.upload_file(path);
+    };
+    let upload_row: fn(&mut Fixture) = |fixture| {
+        show_history(&mut fixture.desktop);
+        let token = fixture.desktop.state.history.rows[0].token;
+
+        fixture.desktop.upload(CaptureTarget::Row(token));
+    };
+
+    for (open_dialog, upload) in [
+        (quit, choose_file),
+        (quit, upload_row),
+        (finish_encoder, choose_file),
+        (finish_encoder, upload_row),
+    ] {
+        let mut fixture = Fixture::with_config(|config| {
+            use_custom_uploader(config, "http://127.0.0.1:9/".to_owned());
+            config.privacy.remove_exif = true;
+        });
+        let entry = local_history_file(
+            fixture.directory.path(),
+            &fixture.open_storage(),
+            "recording.mp4",
+            RECORDING,
+        );
+
+        std::fs::write(entry.local_path, [RECORDING, b" taken at home"].concat()).unwrap();
+        fixture.desktop.window_shown();
+        upload(&mut fixture);
+        open_dialog(&mut fixture.desktop);
+        fixture.effects();
+        work_off(&mut fixture);
+        assert!(fixture.desktop.state.confirmation.is_none());
+
+        // The click arrives now, and there is nothing that it could agree to.
+        fixture.desktop.answer_confirmation(true);
+        assert!(fixture.jobs.try_recv().is_err(), "nobody has agreed");
+        assert!(fixture.effects().is_empty());
+
+        // The page tells what has become of the upload, and how to be asked.
+        let detail = &fixture.desktop.state.status.detail;
+
+        assert!(
+            detail.ends_with(
+                " files. Nothing was sent. Upload the file again to decide about its metadata."
+            ),
+            "{detail}"
+        );
+
+        // Whoever does that is asked, and still nothing leaves before the answer.
+        fixture.desktop.cancel_encoder_setup();
+        upload(&mut fixture);
+        work_off(&mut fixture);
+        let state = &fixture.desktop.state;
+        let question = state.confirmation.as_ref().unwrap();
+
+        assert_eq!(question.title, "Upload with metadata?");
+        assert!(!question.description.contains("Nothing was sent"));
+        assert!(!state.status.detail.contains("Nothing was sent"));
+        assert!(fixture.jobs.try_recv().is_err(), "nobody has agreed yet");
+        fixture.desktop.answer_confirmation(true);
+        assert!(fixture.jobs.try_recv().is_ok());
+    }
+}
+
+/// Nothing else says that the file has stayed here.
+#[test]
+fn a_refusal_without_a_question_is_told_again_after_the_recordings_of_the_last_session() {
+    for open_dialog in [Desktop::quit_requested, finish_encoder] {
+        let (mut fixture, _directory) =
+            on_its_way("IMG_0001.HEIC", PHOTO, "http://127.0.0.1:9/".to_owned());
+        let path = fixture.directory.path().join("a.recording.webp");
+
+        std::fs::write(&path, "frames").unwrap();
+        let recording = UploadPayload::from_recording(&path, "recording.webp".to_owned()).unwrap();
+
+        fixture.desktop.take_up(vec![recording]);
+        open_dialog(&mut fixture.desktop);
+        work_off(&mut fixture);
+        fixture.desktop.cancel_encoder_setup();
+        assert_eq!(fixture.desktop.state.work, Work::Saving);
+        work_off(&mut fixture);
+        let state = &fixture.desktop.state;
+        let failure = state.latest.ended.as_ref().unwrap();
+
+        assert!(state.latest.receipt.filename.contains("recording"));
+        assert_eq!(state.status.headline, "Not uploaded");
+        assert_eq!(state.status.detail, failure.reason);
+        assert!(failure.reason.ends_with(
+            " files. Nothing was sent. Upload the file again to decide about its metadata."
+        ));
+    }
+}
+
+#[test]
+fn a_question_that_is_still_about_something_stays_open() {
+    let (mut fixture, _directory) =
+        on_its_way("IMG_0001.HEIC", PHOTO, "http://127.0.0.1:9/".to_owned());
+    let entry = local_history_capture(fixture.directory.path(), &fixture.open_storage());
+
+    show_history(&mut fixture.desktop);
+    let token = row(&fixture.desktop, &entry).token;
+
+    fixture.desktop.ask_remove_history_entry(token);
+    work_off(&mut fixture);
+    let state = &fixture.desktop.state;
+
+    assert!(matches!(
+        state.confirmation.as_ref().unwrap().action,
+        ConfirmedAction::RemoveHistoryEntry(_)
+    ));
+    assert_eq!(state.status.headline, "Not uploaded");
+    assert_eq!(
+        state.status.detail,
+        "ShareR cannot remove metadata from HEIC files. Nothing was sent. Upload the file again \
+         to decide about its metadata."
+    );
+}
+
+#[test]
+fn whoever_quits_without_the_upload_is_not_asked_about_its_metadata() {
+    let (mut fixture, _directory) =
+        on_its_way("IMG_0001.HEIC", PHOTO, "http://127.0.0.1:9/".to_owned());
+    let desktop = &mut fixture.desktop;
+
+    desktop.edit_settings(|draft| draft.behavior.completion_sound = true);
+    desktop.quit_requested();
+    desktop.answer_confirmation(true);
+    work_off(&mut fixture);
+    assert!(matches!(
+        fixture.desktop.state.confirmation.as_ref().unwrap().action,
+        ConfirmedAction::DiscardDraftAndQuit
+    ));
+}
+
 #[test]
 fn a_photo_that_is_built_in_an_unusual_way_leads_to_the_same_question() {
     // The last segment claims more than there is.
@@ -135,6 +302,70 @@ fn a_photo_that_is_built_in_an_unusual_way_leads_to_the_same_question() {
     let request = server.join().unwrap();
 
     assert!(request.windows(photo.len()).any(|part| part == photo));
+}
+
+#[test]
+fn a_video_of_a_camcorder_leads_to_the_same_question() {
+    let packet = [&b"\x0e\xbf\x46\x22G\x40\x11\x10"[..], &[0xff; 184]].concat();
+    let video = [packet.repeat(3), b"taken at home".to_vec()].concat();
+    let (endpoint, server) = fake_upload_server("200 OK", LINK);
+    let (mut fixture, _directory) = picked("00001.MTS", &video, endpoint);
+    let question = fixture.desktop.state.confirmation.as_ref().unwrap();
+
+    assert_eq!(question.target, "00001.MTS");
+    assert!(question.description.contains("metadata from MPEG files."));
+    fixture.desktop.answer_confirmation(true);
+    work_off(&mut fixture);
+
+    let request = server.join().unwrap();
+
+    assert!(request.windows(video.len()).any(|part| part == video));
+}
+
+/// A yes would only lead to the refusal of the host.
+#[test]
+fn a_file_that_the_host_never_takes_is_refused_without_a_question() {
+    let mut fixture = Fixture::with_config(|config| {
+        config.uploader_kind = UploaderKind::ImgFish;
+        config.privacy.remove_exif = true;
+    });
+
+    for (name, video, is_taken) in [
+        (
+            "film.mov",
+            &b"\0\0\0\x14ftypqt  \0\0\0\0qt  taken at home"[..],
+            true,
+        ),
+        ("film.avi", b"RIFF\0\0\0\0AVI taken at home", false),
+    ] {
+        let path = fixture.directory.path().join(name);
+
+        std::fs::write(&path, video).unwrap();
+        fixture.desktop.upload_file(path);
+        work_off(&mut fixture);
+        assert_eq!(fixture.desktop.state.confirmation.is_some(), is_taken);
+        fixture.desktop.answer_confirmation(false);
+    }
+
+    let desktop = &mut fixture.desktop;
+
+    assert_eq!(desktop.state.status.headline, "Upload failed");
+    assert_eq!(
+        desktop.state.status.detail,
+        "only images, videos, and sound in common formats can go to img.fish; choose another host \
+         for this file format"
+    );
+
+    // Another host may take it, and that is worth the question.
+    let mut next = desktop.config().clone();
+
+    use_custom_uploader(&mut next, "http://127.0.0.1:9/".to_owned());
+    desktop.apply_settings(next).unwrap();
+    desktop.retry_unsent();
+    work_off(&mut fixture);
+    let question = fixture.desktop.state.confirmation.as_ref().unwrap();
+
+    assert_eq!(question.target, "film.avi");
 }
 
 #[test]
@@ -197,16 +428,17 @@ fn a_changed_recording_goes_out_only_after_a_yes_and_still_as_that_recording() {
             "Inbox-Mail.mp4",
             RECORDING,
         );
-        let record = is_recorded.then(|| entry.clone());
-        let path = entry.local_path.clone();
+        // Without a number the history does not know it.
+        let record = HistoryEntry {
+            id: if is_recorded { entry.id } else { 0 },
+            ..entry
+        };
+        let path = record.local_path.clone();
 
         std::fs::write(&path, &video).unwrap();
         fixture.finish_job(ProcessedUpload {
             history_warning: (!is_recorded).then(|| UNSAVED.to_owned()),
-            ..processed(HistoryEntry {
-                id: record.as_ref().map_or(0, |record| record.id),
-                ..entry
-            })
+            ..processed(record.clone())
         });
 
         // Whoever says no can try it again, and gets the same question.
@@ -242,7 +474,7 @@ fn a_changed_recording_goes_out_only_after_a_yes_and_still_as_that_recording() {
 
         assert!(request.windows(video.len()).any(|part| part == video));
         assert!(String::from_utf8_lossy(&request).contains(r#"filename="recording.mp4""#));
-        assert_eq!(completed, record);
+        assert_eq!(completed, Some(record));
         assert_eq!(result.entry.local_path, path);
         assert_eq!(result.entry.link, "https://public.example/photo");
     }

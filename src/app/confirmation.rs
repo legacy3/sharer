@@ -4,16 +4,27 @@ use sharer::{history::HistoryEntry, presentation::safe_text, upload::UploadPaylo
 
 use super::{
     desktop::{Desktop, Effect},
-    job::JobSource,
-    state::{Confirmation, ConfirmedAction, WindowPresence},
+    job::{FailureStage, JobSource},
+    state::{Confirmation, ConfirmedAction, Failure, WindowPresence, append_sentence},
 };
+
+/// The way on if the question about metadata could not be asked.
+const ASK_AGAIN: &str = "Nothing was sent. Upload the file again to decide about its metadata.";
 
 impl Desktop {
     /// Ask before `confirmation.action` runs.
     ///
     /// A second question never replaces the one the user is reading.
     pub(super) fn ask(&mut self, mut confirmation: Confirmation) {
-        if self.state.confirmation.is_some() || self.state.encoder.is_some() {
+        if self.state.confirmation.is_some() {
+            return;
+        }
+
+        // Once the encoder is installed, its dialog only tells so. Whoever wants to quit would
+        // get no answer behind it.
+        self.close_finished_encoder_setup();
+
+        if self.state.encoder.is_some() {
             return;
         }
 
@@ -30,6 +41,12 @@ impl Desktop {
         file: Box<UploadPayload>,
         capture: Option<Box<HistoryEntry>>,
     ) {
+        // Whoever has given the upload up does not want to hear of it again, and whoever reads
+        // something else must not find this under the pointer.
+        if self.cancellation.is_cancelled() || self.shows_dialog() {
+            return;
+        }
+
         let Some(options) = self.current_upload_options() else {
             return;
         };
@@ -48,6 +65,17 @@ impl Desktop {
                 options: Box::new(options),
             },
         });
+
+        if let Some(failure) = &mut self.state.latest.ended {
+            failure.is_known = true;
+        }
+    }
+
+    /// Say how to go on where [`Self::ask_about_metadata`] is not going to ask.
+    pub(super) fn explain_metadata(&self, failure: &mut Failure) {
+        if failure.stage == FailureStage::Metadata && self.shows_dialog() {
+            append_sentence(&mut failure.reason, ASK_AGAIN);
+        }
     }
 
     /// Show the copied text before anybody else can read it.
@@ -133,6 +161,14 @@ impl Desktop {
 
             ConfirmedAction::DeleteLocalFile(selection) => self.delete_local_file(&selection),
         }
+    }
+
+    /// Whether a dialog is open, even one that is over by now.
+    ///
+    /// A click can still be on its way to one of its buttons.
+    /// With "Upload anyway" in the place of "Quit when done", it would make the photo public.
+    const fn shows_dialog(&self) -> bool {
+        self.state.confirmation.is_some() || self.state.encoder.is_some()
     }
 }
 

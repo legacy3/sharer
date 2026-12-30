@@ -141,7 +141,10 @@ fn provider_credentials_never_cross_provider_boundaries() {
         config.upload_target_for(UploaderKind::Custom).credential,
         ""
     );
-    assert_eq!(config.upload_target_for(UploaderKind::Uguu).credential, "");
+    assert_eq!(
+        config.upload_target_for(UploaderKind::Litterbox).credential,
+        ""
+    );
 }
 
 #[test]
@@ -187,7 +190,7 @@ fn new_configs_enable_uploads_and_sound_with_a_usable_provider() {
 
     assert!(config.behavior.save_captures);
     assert!(config.behavior.auto_upload_captures);
-    assert_eq!(config.uploader_kind, UploaderKind::Uguu);
+    assert_eq!(config.uploader_kind, UploaderKind::ImgFish);
     assert!(config.upload_target().validate().is_ok());
     assert!(config.behavior.completion_sound);
     assert!(config.behavior.copy_link_after_upload);
@@ -246,6 +249,111 @@ fn existing_configs_are_not_shown_the_first_run_setup_again() {
     assert!(!config.behavior.auto_upload_captures);
     assert_eq!(config.uploader_kind, UploaderKind::Custom);
     assert!(config.behavior.copy_link_after_upload);
+}
+
+/// Version 0.1.3 stored uploads of every capture for somebody who was never asked.
+#[test]
+fn a_setup_that_only_an_old_init_has_finished_is_open_again() {
+    let init: Value =
+        serde_json::from_str(include_str!("../tests/fixtures/settings-0.1.3-init.json")).unwrap();
+    let loaded = |stored: &Value| AppConfig::decoded(stored.to_string().as_bytes()).unwrap();
+    let mut expected: AppConfig = serde_json::from_value(init.clone()).unwrap();
+
+    assert!(expected.behavior.onboarding_complete);
+    expected.behavior.onboarding_complete = false;
+    assert_eq!(loaded(&init), expected);
+
+    for (name, value, why) in [
+        (
+            "capture_directory",
+            Some("/captures".into()),
+            "the old desktop app was used",
+        ),
+        (
+            "settings_mode",
+            Some("simple".into()),
+            "a newer version has saved it",
+        ),
+        (
+            "auto_upload_captures",
+            Some(false.into()),
+            "nothing is uploaded unasked",
+        ),
+        (
+            "onboarding_complete",
+            None,
+            "it is older than the first setup",
+        ),
+        ("capture_directory", None, "that version stores every key"),
+    ] {
+        let mut stored = init.clone();
+        let fields = stored.as_object_mut().unwrap();
+
+        fields.remove(name);
+        fields.extend(value.map(|value| (name.to_owned(), value)));
+        assert!(loaded(&stored).behavior.onboarding_complete, "{why}");
+    }
+}
+
+/// Version 0.1.0 uploaded every capture, and had no setting that could say so.
+#[test]
+fn a_profile_that_only_ever_uploaded_is_asked_again() {
+    use crate::storage::PlatformStorage;
+
+    let first: Value = serde_json::from_str(include_str!(
+        "../tests/fixtures/settings-0.1.0-upload-only.json"
+    ))
+    .unwrap();
+    let behavior = |changes: &[(&str, bool)]| {
+        let mut stored = first.clone();
+
+        for (name, value) in changes {
+            stored[*name] = (*value).into();
+        }
+
+        AppConfig::decoded(stored.to_string().as_bytes())
+            .unwrap()
+            .behavior
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let storage = PlatformStorage::open_in(directory.path()).unwrap();
+
+    storage
+        .write(CONFIG_KEY, first.to_string().as_bytes())
+        .unwrap();
+    let mut upgraded = AppConfig::load(&storage).unwrap();
+
+    upgraded.validate().unwrap();
+    assert!(!upgraded.behavior.onboarding_complete);
+    assert!(!upgraded.behavior.auto_upload_captures);
+    assert!(upgraded.behavior.save_captures);
+    assert_eq!(upgraded.capture_directory, "/captures");
+    assert_eq!(upgraded.uploader_url, "https://uploads.example.test/upload");
+
+    // The question is still open after the next start, whatever is stored until then.
+    upgraded
+        .save_history_view(&storage, HistoryView::Pictures)
+        .unwrap();
+    assert_eq!(AppConfig::load(&storage).unwrap(), upgraded);
+
+    let saving = behavior(&[("save_captures", true)]);
+
+    assert!(saving.onboarding_complete && saving.save_captures);
+    assert!(!saving.auto_upload_captures);
+
+    // Newer versions store an answer, and nobody else changes that.
+    let answered = behavior(&[("auto_upload_captures", true)]);
+
+    assert!(answered.onboarding_complete && !answered.save_captures);
+    assert!(answered.auto_upload_captures);
+
+    // This is no answer: version 0.2.0 could store it together with the view of its settings.
+    let viewed = behavior(&[
+        ("auto_upload_captures", false),
+        ("onboarding_complete", true),
+    ]);
+
+    assert_eq!(viewed, upgraded.behavior);
 }
 
 #[test]
@@ -542,14 +650,14 @@ fn a_host_that_is_changed_here_is_the_one_that_is_stored() {
         ),
         // Another host, whose address was entered before.
         (
-            chosen(UploaderKind::Uguu),
+            chosen(UploaderKind::Litterbox),
             other.clone(),
             chosen(UploaderKind::Custom),
             mine.clone(),
         ),
         // The server of the other process stays, because this is not about it.
         (
-            chosen(UploaderKind::Uguu),
+            chosen(UploaderKind::Litterbox),
             other.clone(),
             chosen(UploaderKind::Imgur),
             with_imgur(UploaderKind::Imgur, other.clone()),

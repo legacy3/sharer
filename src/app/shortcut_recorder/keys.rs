@@ -16,10 +16,8 @@ pub(in crate::app) mod x11;
 use global_hotkey::hotkey::Code;
 
 /// Punctuation keys by the character that `global-hotkey` looks for.
-///
-/// The quote key is missing because the Linux backend asks for a character no layout has.
 #[cfg(target_os = "linux")]
-const PUNCTUATION: [(char, Code); 10] = [
+const PUNCTUATION: [(char, Code); 11] = [
     ('`', Code::Backquote),
     ('\\', Code::Backslash),
     ('[', Code::BracketLeft),
@@ -28,6 +26,7 @@ const PUNCTUATION: [(char, Code); 10] = [
     ('=', Code::Equal),
     ('-', Code::Minus),
     ('.', Code::Period),
+    ('\'', Code::Quote),
     (';', Code::Semicolon),
     ('/', Code::Slash),
 ];
@@ -48,7 +47,7 @@ fn numpad_digit(digit: u32) -> Option<Code> {
     format!("Numpad{digit}").parse().ok()
 }
 
-/// `global-hotkey` knows F1 to F24.
+/// F1 to F24, because Windows has no key after them.
 fn function_key(number: u32) -> Option<Code> {
     (1..=24)
         .contains(&number)

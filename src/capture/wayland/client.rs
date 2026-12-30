@@ -4,14 +4,25 @@
 //! That is the protocol `wlr-screencopy`.
 //! GNOME and KDE do not have it, they have a desktop portal for that.
 
-use std::{fs::File, os::unix::fs::FileExt as _};
+use std::{
+    fs::File,
+    io::ErrorKind,
+    os::unix::fs::FileExt as _,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context as _, Result};
 use image::{RgbaImage, imageops};
 use num_traits::ToPrimitive as _;
-use rustix::fs::{MemfdFlags, memfd_create};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{MemfdFlags, memfd_create},
+    io::Errno,
+};
 use wayland_client::{
-    Connection, Dispatch, EventQueue, Proxy as _, QueueHandle, WEnum, delegate_noop,
+    Connection, Dispatch, EventQueue, Proxy as _, QueueHandle, WEnum,
+    backend::WaylandError,
+    delegate_noop,
     globals::{GlobalList, GlobalListContents, registry_queue_init},
     protocol::{
         wl_buffer::WlBuffer,
@@ -34,12 +45,23 @@ use super::{DesktopBounds, Pointer};
 
 /// Since this version, a frame says when it has offered all kinds of memory.
 const COMPLETE_OFFERS: u32 = 3;
+const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// Why no more pictures are taken of a display that was turned or resized.
+pub(super) const CHANGED: &str = "the display has changed";
+
+/// The compositor gives no picture of a display, for example because it is switched off.
+#[derive(Debug, thiserror::Error)]
+#[error("the compositor refused the picture")]
+pub(super) struct Refused;
 
 /// A connection of its own, next to the one of the interface.
 #[derive(Debug)]
 pub(super) struct Compositor {
     queue: EventQueue<Events>,
+    /// The displays as they were when the connection was made.
     outputs: Vec<Output>,
+    /// What was heard about them until now, in the same order.
+    events: Events,
     camera: Option<Camera>,
 }
 
@@ -105,14 +127,18 @@ struct Offer {
 
 impl Compositor {
     pub(super) fn connect() -> Option<Self> {
-        let connection = Connection::connect_to_env().ok()?;
-        let (globals, mut queue) = registry_queue_init::<Events>(&connection).ok()?;
-        let outputs = describe_outputs(&globals, &mut queue).ok()?;
+        Self::over(&Connection::connect_to_env().ok()?)
+    }
+
+    pub(super) fn over(connection: &Connection) -> Option<Self> {
+        let (globals, mut queue) = registry_queue_init::<Events>(connection).ok()?;
+        let (outputs, events) = describe_outputs(&globals, &mut queue).ok()?;
         let camera = Camera::find(&globals, &queue.handle());
 
         Some(Self {
             queue,
             outputs,
+            events,
             camera,
         })
     }
@@ -127,19 +153,39 @@ impl Compositor {
     }
 
     /// Take a picture of a display, upright and with all of its pixels.
+    ///
+    /// Nobody may ask for another one after a failure. The answer to this one could still come.
+    /// Only [`Refused`] is an answer.
     pub(super) fn capture(&mut self, index: usize, pointer: Pointer) -> Result<RgbaImage> {
+        self.capture_until(Instant::now() + FRAME_TIMEOUT, index, pointer)
+    }
+
+    fn capture_until(
+        &mut self,
+        deadline: Instant,
+        index: usize,
+        pointer: Pointer,
+    ) -> Result<RgbaImage> {
         let output = self.outputs.get(index).context("the display is gone")?;
         let Camera { manager, memory } = self
             .camera
             .as_ref()
             .context("the compositor gives no pictures")?;
         let handle = self.queue.handle();
-        let mut events = Events::default();
+        let events = &mut self.events;
         let overlay = i32::from(pointer == Pointer::Shown);
         let request = manager.capture_output(overlay, &output.handle, &handle, ());
 
-        while !events.frame.is_offered(manager.version()) && events.frame.outcome.is_none() {
-            self.queue.blocking_dispatch(&mut events)?;
+        events.frame = Frame::default();
+        wait(&mut self.queue, events, deadline, |frame| {
+            frame.is_offered(manager.version()) || frame.outcome.is_some()
+        })?;
+
+        // Whoever refuses at once has not offered any memory.
+        if events.frame.outcome.is_some() {
+            request.destroy();
+
+            return Err(Refused.into());
         }
 
         let offer = events
@@ -170,18 +216,20 @@ impl Compositor {
 
         request.copy(&buffer);
 
-        while events.frame.outcome.is_none() {
-            self.queue.blocking_dispatch(&mut events)?;
-        }
+        wait(&mut self.queue, events, deadline, |frame| {
+            frame.outcome.is_some()
+        })?;
 
         let mut bytes = vec![0; length.to_usize().context("the display is too large")?];
 
         buffer.destroy();
         pool.destroy();
         request.destroy();
+        anyhow::ensure!(events.frame.outcome == Some(true), Refused);
+        // The picture can be as large as before and show something else in the same place.
         anyhow::ensure!(
-            events.frame.outcome == Some(true),
-            "the compositor refused the picture"
+            events.outputs[index].transform() == output.transform,
+            CHANGED
         );
         file.read_exact_at(&mut bytes, 0)?;
 
@@ -213,6 +261,11 @@ impl Frame {
 }
 
 impl Described {
+    /// How the display is turned, as far as the compositor has told.
+    fn transform(&self) -> Transform {
+        self.transform.unwrap_or(Transform::Normal)
+    }
+
     /// The size in pixels, as somebody sees it who sits in front of the display.
     const fn upright(&self) -> (i32, i32) {
         let is_on_its_side = matches!(
@@ -252,7 +305,56 @@ impl Described {
     }
 }
 
-fn describe_outputs(globals: &GlobalList, queue: &mut EventQueue<Events>) -> Result<Vec<Output>> {
+/// Handle what the compositor says until the picture has come that far.
+///
+/// It may never answer for a display that is off, but still go on about other things.
+fn wait(
+    queue: &mut EventQueue<Events>,
+    events: &mut Events,
+    deadline: Instant,
+    has_come: impl Fn(&Frame) -> bool,
+) -> Result<()> {
+    while !has_come(&events.frame) {
+        if queue.dispatch_pending(events)? > 0 {
+            continue;
+        }
+
+        queue.flush()?;
+
+        let left = deadline.saturating_duration_since(Instant::now());
+
+        anyhow::ensure!(!left.is_zero(), "the display sent no picture in time");
+
+        let Some(news) = queue.prepare_read() else {
+            continue;
+        };
+        let socket = news.connection_fd();
+        let mut sockets = [PollFd::new(&socket, PollFlags::IN)];
+
+        match poll(&mut sockets, Some(&Timespec::try_from(left)?)) {
+            // The next round finds out how much time is left.
+            Ok(0) | Err(Errno::INTR) => {}
+
+            Ok(_) => match news.read() {
+                // Only a part of a message is there.
+                Err(WaylandError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
+
+                read => {
+                    read?;
+                }
+            },
+
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    Ok(())
+}
+
+fn describe_outputs(
+    globals: &GlobalList,
+    queue: &mut EventQueue<Events>,
+) -> Result<(Vec<Output>, Events)> {
     /// Since this version, a display has a name.
     const NAMED: u32 = 4;
 
@@ -285,17 +387,19 @@ fn describe_outputs(globals: &GlobalList, queue: &mut EventQueue<Events>) -> Res
 
     queue.roundtrip(&mut events)?;
 
-    Ok(handles
+    let outputs = handles
         .into_iter()
-        .zip(events.outputs)
+        .zip(&events.outputs)
         .map(|(handle, output)| Output {
             place: output.place(),
             pixels: output.pixels(),
-            transform: output.transform.unwrap_or(Transform::Normal),
-            name: output.name,
+            transform: output.transform(),
+            name: output.name.clone(),
             handle,
         })
-        .collect())
+        .collect();
+
+    Ok((outputs, events))
 }
 
 /// The places of the red, green, and blue byte of a pixel, and its length.
@@ -364,10 +468,11 @@ fn upright(picture: RgbaImage, transform: Transform) -> RgbaImage {
         picture
     };
 
+    // A quarter turn goes the other way in the mirror.
     match transform {
-        Transform::_90 | Transform::Flipped90 => imageops::rotate90(&picture),
+        Transform::_90 | Transform::Flipped270 => imageops::rotate90(&picture),
         Transform::_180 | Transform::Flipped180 => imageops::rotate180(&picture),
-        Transform::_270 | Transform::Flipped270 => imageops::rotate270(&picture),
+        Transform::_270 | Transform::Flipped90 => imageops::rotate270(&picture),
         _ => picture,
     }
 }
@@ -497,7 +602,19 @@ delegate_noop!(Events: ignore ZwlrScreencopyManagerV1);
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        super::fake::{Answer, Screen, start},
+        *,
+    };
+
+    const LEFT: Screen = Screen {
+        name: Some("FAKE-1"),
+        size: (4, 3),
+    };
+    const RIGHT: Screen = Screen {
+        name: Some("FAKE-2"),
+        size: (6, 2),
+    };
 
     fn offer(format: Format, width: u32, height: u32, stride: u32) -> Offer {
         Offer {
@@ -540,6 +657,92 @@ mod tests {
         let picture = picture(&bytes, offer(Format::Xbgr8888, 1, 2, 8)).unwrap();
 
         assert_eq!(picture.into_raw(), [1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn a_turned_display_gives_an_upright_picture() {
+        // What the compositor sends, line by line: two pixels in each of three lines.
+        let sent = [[1, 2], [3, 4], [5, 6]].concat();
+        let cases = [
+            (Transform::Normal, 2, [[1, 2], [3, 4], [5, 6]].concat()),
+            (Transform::_90, 3, [[5, 3, 1], [6, 4, 2]].concat()),
+            (Transform::_180, 2, [[6, 5], [4, 3], [2, 1]].concat()),
+            (Transform::_270, 3, [[2, 4, 6], [1, 3, 5]].concat()),
+            (Transform::Flipped, 2, [[2, 1], [4, 3], [6, 5]].concat()),
+            (Transform::Flipped90, 3, [[1, 3, 5], [2, 4, 6]].concat()),
+            (Transform::Flipped180, 2, [[5, 6], [3, 4], [1, 2]].concat()),
+            (Transform::Flipped270, 3, [[6, 4, 2], [5, 3, 1]].concat()),
+        ];
+
+        for (transform, width, expected) in cases {
+            let pixels = sent.iter().flat_map(|pixel| [*pixel, 0, 0, 255]).collect();
+            let sent = RgbaImage::from_raw(2, 3, pixels).unwrap();
+            let seen = upright(sent, transform);
+
+            assert_eq!(seen.width(), width, "{transform:?}");
+            assert_eq!(
+                seen.pixels().map(|pixel| pixel.0[0]).collect::<Vec<_>>(),
+                expected,
+                "{transform:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_chosen_display_gives_the_picture() {
+        let mut compositor = Compositor::over(&start(&[LEFT, RIGHT], &[])).unwrap();
+        let outputs = compositor.outputs().iter();
+
+        assert!(
+            outputs
+                .map(|output| output.name.as_deref())
+                .eq([LEFT.name, RIGHT.name])
+        );
+
+        for (index, screen) in [(1, RIGHT), (0, LEFT), (1, RIGHT)] {
+            let picture = compositor.capture(index, Pointer::Hidden).unwrap();
+
+            assert_eq!(picture.dimensions(), screen.size);
+        }
+    }
+
+    /// The other side goes on about other things all the time, so that the socket is never quiet.
+    #[test]
+    fn nobody_waits_for_ever_for_a_compositor_that_does_not_answer() {
+        const SHORT: Duration = Duration::from_millis(60);
+
+        for answer in [Answer::Silence, Answer::SilenceAfterOffer] {
+            let screens = start(&[LEFT], &[Answer::Picture, answer]);
+            let mut compositor = Compositor::over(&screens).unwrap();
+
+            compositor.capture(0, Pointer::Hidden).unwrap();
+
+            let started = Instant::now();
+            let error = compositor
+                .capture_until(started + SHORT, 0, Pointer::Hidden)
+                .unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                "the display sent no picture in time",
+                "{answer:?}"
+            );
+            assert!(started.elapsed() >= SHORT, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_picture_is_told_from_one_that_nobody_can_read() {
+        let answers = [Answer::Refusal, Answer::LateRefusal, Answer::OddColors];
+        let mut compositor = Compositor::over(&start(&[LEFT, RIGHT], &answers)).unwrap();
+        let mut failure = |index| compositor.capture(index, Pointer::Hidden).unwrap_err();
+
+        assert!(failure(0).is::<Refused>());
+        assert!(failure(0).is::<Refused>());
+        assert_eq!(
+            failure(1).to_string(),
+            "the compositor uses an unknown pixel format"
+        );
     }
 
     #[test]

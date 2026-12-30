@@ -80,7 +80,7 @@ impl Card {
         // One of the two is always chosen, and the focus goes with the choice.
         answer(choice, focus, self.is_chosen, choose)
             .p(INSET)
-            .py(px(11.))
+            .py(px(10.))
             .child(mark(share, cx))
             .child(words)
     }

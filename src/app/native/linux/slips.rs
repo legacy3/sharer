@@ -58,10 +58,12 @@ impl Native {
         cx: &App,
     ) -> Option<WindowOptions> {
         let Some(x11) = &self.x11 else {
-            let displays = cx.displays().into_iter().map(|display| display.id());
-            let (corner, display) = corner_beside(frame?.scene()?, card, displays)?;
+            let frame = frame?;
+            let (corner, display) = corner_beside(frame.scene()?, card, frame.other_display())?;
+            // In place of one that is gone, the compositor would take any, also the recorded one.
+            let is_there = cx.displays().iter().any(|known| known.id() == display);
 
-            return Some(self.layer(card, corner, Some(display)));
+            return is_there.then(|| self.layer(card, corner, Some(display)));
         };
         let look = self.slip_frame();
         // A corner of a whole display can have a panel, so the free area comes first.
@@ -136,7 +138,7 @@ impl Native {
 fn corner_beside(
     scene: Scene,
     card: Size<Pixels>,
-    mut displays: impl Iterator<Item = DisplayId>,
+    other: Option<DisplayId>,
 ) -> Option<(Corner, DisplayId)> {
     let (width, height) = scene.extent;
     let display = PhysicalBounds {
@@ -150,11 +152,9 @@ fn corner_beside(
         .into_iter()
         .find(|corner| !slip_bounds(display, reach, SlipFrame::Card, *corner).intersects(&region));
 
-    clear.map(|corner| (corner, scene.display)).or_else(|| {
-        displays
-            .find(|display| *display != scene.display)
-            .map(|display| (Corner::BottomRight, display))
-    })
+    clear
+        .map(|corner| (corner, scene.display))
+        .or_else(|| Some((Corner::BottomRight, other?)))
 }
 
 #[cfg(test)]
@@ -163,8 +163,8 @@ mod tests {
 
     /// Where a slip goes that must not be seen in this part of a display of 1600 × 1000 units.
     ///
-    /// The recorded display is the first of them.
-    fn place(region: [i32; 4], displays: u64) -> Option<(Corner, u64)> {
+    /// The recorded display is number zero.
+    fn place(region: [i32; 4], other: Option<u64>) -> Option<(Corner, u64)> {
         let [x, y, width, height] = region;
         let scene = Scene {
             display: DisplayId::new(0),
@@ -178,7 +178,7 @@ mod tests {
         };
         let card = size(px(400.), px(134.));
 
-        corner_beside(scene, card, (0..displays).map(DisplayId::new))
+        corner_beside(scene, card, other.map(DisplayId::new))
             .map(|(corner, display)| (corner, display.into()))
     }
 
@@ -195,7 +195,7 @@ mod tests {
             ([540, 0, 1060, 1000], Corner::BottomLeft),
             ([0, 300, 1600, 700], Corner::TopRight),
         ] {
-            assert_eq!(place(region, 1), Some((corner, 0)), "{region:?}");
+            assert_eq!(place(region, None), Some((corner, 0)), "{region:?}");
         }
     }
 
@@ -203,7 +203,7 @@ mod tests {
     fn a_slip_goes_to_another_display_if_everything_here_is_recorded() {
         let all = [0, 0, 1600, 1000];
 
-        assert_eq!(place(all, 1), None);
-        assert_eq!(place(all, 2), Some((Corner::BottomRight, 1)));
+        assert_eq!(place(all, None), None);
+        assert_eq!(place(all, Some(1)), Some((Corner::BottomRight, 1)));
     }
 }

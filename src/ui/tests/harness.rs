@@ -6,13 +6,13 @@ use std::{
 };
 
 use gpui_kit::{
-    App, AppContext as _, ElementId, InputEvent as _, MouseButton, MouseExitEvent, MouseMoveEvent,
-    Pixels, Point, SharedString, TestAppContext, VisualTestContext, WeakEntity, Window,
-    WindowHandle,
+    App, AppContext as _, Bounds, ElementId, ElementInputHandler, InputEvent as _, MouseButton,
+    MouseExitEvent, MouseMoveEvent, Pixels, Point, SharedString, TestAppContext, VisualTestContext,
+    WeakEntity, Window, WindowHandle,
     base::test_support::texts,
-    component::Root,
+    component::{Root, WindowExt as _},
     point, px, size,
-    test::{ElementSnapshot, TestEventExt as _, TestQueryExt as _, TestWindowExt},
+    test::{ElementSnapshot, TestEventExt as _, TestInput, TestQueryExt as _, TestWindowExt},
 };
 use sharer::{
     config::{AppConfig, ShortcutConfig},
@@ -274,6 +274,24 @@ impl<'a> TestApp<'a> {
         self.settle();
     }
 
+    /// Press on something and pull it away. Returns whether the pointer took it along.
+    pub(super) fn takes_along(&mut self, id: impl Into<ElementId>) -> bool {
+        self.settle();
+
+        let place = self.find(id).bounds().center();
+        let away = place + point(px(40.), px(0.));
+
+        self.with(|window, cx| window.pointer_move(place, None, cx));
+        self.with(|window, cx| window.pointer_down(place, MouseButton::Left, cx));
+        self.with(|window, cx| window.pointer_move(away, Some(MouseButton::Left), cx));
+
+        let is_in_hand = self.with(|_, cx| cx.has_active_drag());
+
+        self.with(|window, cx| window.pointer_up(away, MouseButton::Left, cx));
+        self.settle();
+        is_in_hand
+    }
+
     /// Let the pointer rest on something.
     pub(super) fn point_at(&mut self, id: &'static str) {
         self.with(|window, cx| window.hover(id, cx));
@@ -304,6 +322,22 @@ impl<'a> TestApp<'a> {
     pub(super) fn write(&mut self, text: &str) {
         self.with(|window, cx| window.input(text, cx));
         self.settle();
+    }
+
+    /// Let an input method compose a text in the focused field, as for Chinese or Japanese.
+    pub(super) fn compose(&mut self, text: &str) {
+        self.with_input_method(|input, cx| input.compose_text(None, text, None, cx));
+        self.settle();
+    }
+
+    /// Put this in the place of what was composed.
+    pub(super) fn commit(&mut self, text: &str) {
+        self.with_input_method(|input, cx| input.commit_text(text, cx));
+        self.settle();
+    }
+
+    pub(super) fn is_composing(&mut self) -> bool {
+        self.with_input_method(|input, cx| input.marked_text_range(cx).is_some())
     }
 
     /// Replace the text of the focused field.
@@ -478,6 +512,16 @@ impl<'a> TestApp<'a> {
             latest.outcome = uploaded();
             desktop.tell(uploaded());
         });
+    }
+
+    fn with_input_method<R>(&mut self, work: impl FnOnce(&mut TestInput<'_>, &mut App) -> R) -> R {
+        self.with(|window, cx| {
+            let input = window.focused_input(cx).unwrap();
+            let input = input.as_input().unwrap().clone();
+            let handler = ElementInputHandler::new(Bounds::default(), input);
+
+            work(&mut TestInput::new(handler, window), cx)
+        })
     }
 }
 

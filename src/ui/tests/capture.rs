@@ -11,13 +11,14 @@ use sharer::{
     clipboard::stand_in,
     config::AppConfig,
     history::HistoryEntry,
-    presentation::by_system,
+    presentation::{COMPUTER, by_system},
     upload::{UploadPayload, UploaderKind},
 };
 
 use super::harness::{LINK, TestApp, plain_shortcuts, recording, uploading, words};
 use crate::{
     app::{
+        capture::ACCESS_REQUIRED,
         desktop::DesktopEvent,
         job::{FailureStage, JobResult, JobSource, ProcessedUpload},
         picture_file::{HDR_JPEG, Picture},
@@ -320,7 +321,7 @@ fn unsaved_settings_are_named_but_stop_nothing(cx: &mut TestAppContext) {
 /// One place, one action: the focus never falls back to the frame of the window.
 #[gpui_kit::test]
 fn the_focus_stays_where_the_upload_was_started(cx: &mut TestAppContext) {
-    let mut app = TestApp::open_with(cx, |config| config.uploader_kind = UploaderKind::Uguu);
+    let mut app = TestApp::open_with(cx, |config| config.uploader_kind = UploaderKind::Litterbox);
 
     app.show_saved_capture();
     app.tab_to("upload-result");
@@ -466,6 +467,18 @@ fn a_picture_is_copied_as_an_image_and_a_recording_as_a_file(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn a_picture_leaves_the_bench_only_where_it_can_be_dropped(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+
+    app.show_saved_capture();
+    assert_eq!(app.takes_along("bench-picture"), !cfg!(windows));
+
+    // The menu has the way that works everywhere.
+    app.click("result-menu");
+    assert!(app.says("Copy file"));
+}
+
+#[gpui_kit::test]
 fn a_recording_can_be_played_from_its_picture(cx: &mut TestAppContext) {
     let mut app = TestApp::open(cx);
 
@@ -553,10 +566,12 @@ fn a_deletion_link_without_a_record_comes_first(cx: &mut TestAppContext) {
 fn without_access_to_the_screen_the_page_leads_to_the_system(cx: &mut TestAppContext) {
     let mut app = TestApp::open(cx);
 
-    app.fail(FailureStage::Access, ASLEEP);
+    app.resize((640., 460.));
+    app.fail(FailureStage::Access, ACCESS_REQUIRED);
 
-    assert!(app.shows("ended-attempt"));
+    assert!(app.tells_screen_reader(ACCESS_REQUIRED));
     assert!(app.says("Open System Settings"));
+    assert!(app.find("ended-attempt-action").bounds().bottom() < px(460.));
 }
 
 #[gpui_kit::test]
@@ -618,7 +633,7 @@ fn the_size_beside_a_capture_is_that_of_its_file(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_screen_reader_finds_what_stands_beside_a_capture(cx: &mut TestAppContext) {
     let mut app = TestApp::open_with(cx, |config| {
-        config.uploader_kind = UploaderKind::Uguu;
+        config.uploader_kind = UploaderKind::Litterbox;
     });
 
     app.show_saved_capture();
@@ -629,7 +644,7 @@ fn a_screen_reader_finds_what_stands_beside_a_capture(cx: &mut TestAppContext) {
     for words in [
         "PNG, 640 \u{d7} 400",
         &folder,
-        "Creates a link that anyone can open for 3\u{a0}hours.",
+        "Creates a link that anyone can open for 3\u{a0}days.",
     ] {
         assert!(app.tells_screen_reader(words), "{words}");
     }
@@ -640,7 +655,7 @@ fn a_screen_reader_finds_what_stands_beside_a_capture(cx: &mut TestAppContext) {
     let progress = app.find("upload-progress");
 
     assert_eq!(progress.role(), Some(Role::ProgressIndicator));
-    assert_eq!(progress.label(), Some("Uploading to Uguu"));
+    assert_eq!(progress.label(), Some("Uploading to Litterbox"));
     assert_eq!(progress.numeric_value(), Some(40.));
     assert!(progress.value().unwrap().starts_with("40%, "));
 
@@ -697,16 +712,13 @@ fn a_failed_upload_of_the_result_stays_failed_until_the_host_changes(cx: &mut Te
     save_another_setting(&mut app);
     assert_eq!(app.find("result-public").label(), Some("Upload failed"));
 
-    // What Uguu has refused says nothing about another host.
+    // What one host has refused says nothing about another one.
     app.change(|desktop| {
-        desktop.edit_settings(|draft| draft.uploader_kind = UploaderKind::Litterbox);
+        desktop.edit_settings(|draft| draft.uploader_kind = UploaderKind::Catbox);
         desktop.save_settings();
     });
     assert_eq!(app.find("result-public").label(), Some("Not public"));
-    assert_eq!(
-        app.find("upload-result").label(),
-        Some("Upload to Litterbox")
-    );
+    assert_eq!(app.find("upload-result").label(), Some("Upload to Catbox"));
     assert!(!app.shows("upload-failure"));
 }
 
@@ -757,10 +769,18 @@ fn the_way_out_leads_to_the_field_itself(cx: &mut TestAppContext) {
         }
     }
 
-    fn go(cx: &mut TestAppContext, change: impl FnOnce(&mut AppConfig), field: &str) {
+    fn with_login(header: impl FnOnce(&mut AppConfig)) -> impl FnOnce(&mut AppConfig) {
+        |config| {
+            header(config);
+            "https://user:password@files.example/upload".clone_into(&mut config.uploader_url);
+        }
+    }
+
+    fn go(cx: &mut TestAppContext, change: impl FnOnce(&mut AppConfig), label: &str, field: &str) {
         let mut app = TestApp::open_with(cx, change);
 
-        app.fail(FailureStage::UploadKey, "the host did not accept your key");
+        app.fail(FailureStage::UploadKey, "the host did not accept it");
+        assert_eq!(app.find("ended-attempt-action").label(), Some(label));
         app.click("ended-attempt-action");
         app.settle();
         assert_eq!(app.state(|state| state.page), Page::Settings);
@@ -768,11 +788,22 @@ fn the_way_out_leads_to_the_field_itself(cx: &mut TestAppContext) {
         app.close();
     }
 
-    go(cx, custom("X-Token", "old"), "header-value");
-    go(cx, custom("", ""), "header-value");
+    let key = "Check the key\u{2026}";
+    let login = "Check the login\u{2026}";
+
+    go(cx, custom("X-Token", "old"), key, "header-value");
+    go(cx, custom("", ""), key, "header-value");
+    go(cx, with_login(custom("", "")), login, "server-address");
+    go(
+        cx,
+        with_login(custom("X-Token", "old")),
+        key,
+        "header-value",
+    );
     go(
         cx,
         |config| config.uploader_kind = UploaderKind::Imgur,
+        key,
         "imgur-key",
     );
 }
@@ -830,7 +861,7 @@ fn a_dropped_file_that_did_not_arrive_can_be_sent_again(cx: &mut TestAppContext)
 
     // The file waits for the host that somebody chooses then.
     app.change(|desktop| {
-        desktop.edit_settings(|draft| draft.uploader_kind = UploaderKind::Litterbox);
+        desktop.edit_settings(|draft| draft.uploader_kind = UploaderKind::Catbox);
         desktop.save_settings();
     });
     assert_eq!(
@@ -839,7 +870,7 @@ fn a_dropped_file_that_did_not_arrive_can_be_sent_again(cx: &mut TestAppContext)
     );
     assert_eq!(
         app.find("ended-attempt-action").label(),
-        Some("Upload to Litterbox")
+        Some("Upload to Catbox")
     );
     assert!(!app.shows("remedy"));
 
@@ -903,6 +934,8 @@ fn a_warning_is_no_failed_upload(cx: &mut TestAppContext) {
         refused_folder: None,
         upload_failure: None,
         undecided: None,
+        unsaved: None,
+        original: None,
         lost_copy: None,
     };
 
@@ -952,17 +985,17 @@ fn waiting_for_the_host_shows_that_it_goes_on(cx: &mut TestAppContext) {
 
     // The file is not on the bench, so no line leads from there to the host.
     app.change(|desktop| desktop.state.work = sent(0));
-    assert!(app.says("Sent. Waiting for Uguu."));
+    assert!(app.says("Sent. Waiting for img.fish."));
     app.change(|desktop| desktop.state.work = sent(4));
-    assert!(app.says("Sent. Waiting for Uguu, 4 s"));
+    assert!(app.says("Sent. Waiting for img.fish, 4 s"));
 
     // On the line a light moves, which not everybody wants to see.
     app.show_saved_capture();
     app.change(|desktop| desktop.state.latest.is_source = true);
-    assert!(app.says("Sent. Waiting for Uguu, 4 s"));
+    assert!(app.says("Sent. Waiting for img.fish, 4 s"));
     app.with(|_, cx| cx.set_reduce_motion(false));
     app.change(|desktop| desktop.state.work = sent(5));
-    assert!(app.says("Sent. Waiting for Uguu."));
+    assert!(app.says("Sent. Waiting for img.fish."));
 }
 
 #[gpui_kit::test]
@@ -1082,6 +1115,29 @@ fn a_menu_tells_the_keys(cx: &mut TestAppContext) {
     }
 }
 
+/// Nothing can be captured then, so the bench asks for no click and promises no place.
+#[gpui_kit::test]
+fn the_empty_bench_says_why_nothing_can_be_captured(cx: &mut TestAppContext) {
+    const MISSING: &str = "Choose a host, or keep new captures here";
+
+    let here = format!("Click here to start. Captures stay on this {COMPUTER}.");
+    let mut app = TestApp::open(cx);
+
+    assert!(app.says("Click here, or drop a file to upload it to img.fish"));
+    assert!(!app.says(MISSING));
+
+    let test = &app.test;
+
+    app.cx.update(|cx| test.retire_host(UploaderKind::Uguu, cx));
+    app.settle();
+    assert!(app.says(MISSING));
+    assert!(!app.says(&here));
+
+    // Keeping them here is the other way out, and then a click starts one again.
+    app.change(|desktop| desktop.upload_new_captures(false));
+    assert!(app.says(&here));
+}
+
 /// No folder takes a new capture.
 pub(super) fn refuse_capture(app: &mut TestApp) {
     app.change(|desktop| {
@@ -1146,4 +1202,52 @@ fn a_capture_without_a_folder_can_be_saved_from_the_line_below_the_bench(cx: &mu
         JobSource::Prepared { .. }
     ));
     assert!(!app.shows("capture-not-saved"));
+}
+
+/// The host has it, but a link can end any day.
+#[gpui_kit::test]
+fn a_capture_with_a_link_can_still_be_saved_from_the_line_below_the_bench(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+    let result = ProcessedUpload {
+        entry: HistoryEntry {
+            id: 7,
+            link: LINK.to_owned(),
+            ..HistoryEntry::default()
+        },
+        was_unwanted: false,
+        was_rescued: false,
+        history_warning: None,
+        clipboard_warning: None,
+        copied: None,
+        local_copy: None,
+        capture_warnings: Vec::new(),
+        refused_folder: Some(RefusedFolder {
+            path: "/captures".to_owned(),
+            reason: "this drive is full".to_owned(),
+        }),
+        upload_failure: None,
+        undecided: None,
+        unsaved: Some(Box::new(UploadPayload::from_bytes(
+            vec![0; 1024],
+            "capture.png".to_owned(),
+            "image/png".to_owned(),
+        ))),
+        original: None,
+        lost_copy: None,
+    };
+
+    app.change(|desktop| {
+        let result = JobResult::Success(Box::new(result));
+
+        desktop.handle(DesktopEvent::Job(result), Instant::now());
+    });
+    assert!(app.offers("copy-link"));
+    assert!(app.shows("result-elsewhere"));
+    assert!(app.shows("capture-not-saved"));
+
+    app.click("strip-action");
+    let job = app.test.jobs.try_recv().unwrap();
+
+    assert_eq!(job.upload, None);
+    assert!(matches!(job.source, JobSource::Prepared { .. }));
 }

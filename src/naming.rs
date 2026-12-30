@@ -1,6 +1,9 @@
 //! Names of new captures, and what a host gets to know of them.
 
-use std::path::Path;
+use std::{
+    io::{self, ErrorKind},
+    path::Path,
+};
 
 use anyhow::Result;
 use sharer::{
@@ -267,6 +270,25 @@ fn neutral_name(filename: &str) -> String {
     }
 }
 
+/// Another name for a capture whose own one was refused by the drive.
+///
+/// A Mac takes no character that is newer than its system, such as a new emoji in a title.
+pub(crate) fn instead_of_refused(filename: &str, error: &anyhow::Error) -> Option<String> {
+    let is_refused = error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(|error| {
+            #[cfg(unix)]
+            if rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::ILSEQ) {
+                return true;
+            }
+
+            error.kind() == ErrorKind::InvalidFilename
+        });
+
+    is_refused.then(|| neutral_name(filename))
+}
+
 fn is_windows_reserved_stem(stem: &str) -> bool {
     let stem = stem.split('.').next().unwrap_or(stem);
     let stem = stem.to_ascii_uppercase();
@@ -286,6 +308,9 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "COM¹"
+            | "COM²"
+            | "COM³"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -295,6 +320,9 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
     )
 }
 
@@ -314,6 +342,34 @@ mod tests {
             }
 
             Ok(())
+        }
+    }
+
+    #[test]
+    fn only_a_refused_name_is_replaced() {
+        let instead = |error: io::Error| {
+            // Whoever saves something says what it was.
+            let error = anyhow::Error::from(error).context("failed to create local capture");
+
+            instead_of_refused("Inbox-(3)-Mail.mp4", &error)
+        };
+
+        assert_eq!(
+            instead(ErrorKind::InvalidFilename.into()).as_deref(),
+            Some("recording.mp4")
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            instead(rustix::io::Errno::ILSEQ.into()).as_deref(),
+            Some("recording.mp4")
+        );
+
+        for other in [
+            ErrorKind::StorageFull,
+            ErrorKind::PermissionDenied,
+            ErrorKind::NotFound,
+        ] {
+            assert_eq!(instead(other.into()), None);
         }
     }
 
@@ -424,6 +480,23 @@ mod tests {
         assert_eq!(sanitize_stem("..."), "screenshot");
         assert_eq!(sanitize_stem("CON"), "screenshot");
         assert_eq!(sanitize_stem("lpt9.txt"), "screenshot");
+
+        // Windows counts these digits as 1, 2 and 3, and no others.
+        for reserved in [
+            "COM¹",
+            "com².txt",
+            "Com³",
+            "LPT¹.tar.gz",
+            "lpt²",
+            "lPt³.txt",
+        ] {
+            assert_eq!(sanitize_stem(reserved), "screenshot", "{reserved}");
+        }
+
+        for allowed in ["COM⁴", "COM10", "COM¹0", "m³", "COMPUTER"] {
+            assert_eq!(sanitize_stem(allowed), allowed);
+        }
+
         assert!(sanitize_stem(&"\u{1f980}".repeat(80)).len() <= 80);
     }
 

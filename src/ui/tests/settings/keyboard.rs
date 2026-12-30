@@ -154,18 +154,18 @@ fn the_hosts_are_one_stop_and_change_with_the_arrow_keys(cx: &mut TestAppContext
     let mut app = on(cx, SettingsSection::Upload);
     let host = |name| one("host", name);
 
-    while app.find(host("Uguu")).focused() != Some(true) {
+    while app.find(host("img.fish")).focused() != Some(true) {
         app.press("tab");
     }
 
     for (key, name) in [
-        ("down", "Litterbox"),
         ("right", "Catbox"),
+        ("down", "Litterbox"),
         // The others are not shown, so this is the end.
-        ("down", "Uguu"),
-        ("up", "Catbox"),
-        ("home", "Uguu"),
-        ("end", "Catbox"),
+        ("down", "img.fish"),
+        ("up", "Litterbox"),
+        ("home", "img.fish"),
+        ("end", "Litterbox"),
     ] {
         app.press(key);
         assert_eq!(app.find(host(name)).focused(), Some(true), "{key}");

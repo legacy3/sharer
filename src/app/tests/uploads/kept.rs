@@ -2,11 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
-use sharer::presentation::by_system;
+use sharer::{presentation::by_system, storage::monthly_capture_directory};
 
 use super::*;
 use crate::{
     app::{
+        held::LINK_COMES_FIRST,
         job::JobFailure,
         state::{RefusedFolder, Tone},
     },
@@ -14,7 +15,7 @@ use crate::{
 };
 
 const CAPTURE: [u8; 3] = [1, 2, 3];
-const LINK: &str = r#"{"data":{"originalName":"capture.png","size":3,"link":"https://public.example/capture","deleteLink":"","expiresAt":""}}"#;
+const LINK: &str = r#"{"data":{"originalName":"capture.png","size":3,"link":"https://public.example/capture","deleteLink":"https://public.example/delete","expiresAt":""}}"#;
 
 /// A capture that is only uploaded, or saved as well.
 fn capture(folder: Option<&Path>, upload: Option<&str>) -> Job {
@@ -203,6 +204,76 @@ fn a_recording_that_cannot_be_copied_is_moved_once_its_upload_is_over() {
     }
 }
 
+/// The earlier file was taken away outside of `ShareR`, so its name was free again.
+#[test]
+fn a_new_capture_is_the_only_one_with_its_path_however_late_it_is_saved() {
+    const REFUSED: (&str, &str) = ("500 Internal Server Error", "sorry");
+
+    // A recording with such a name is only moved once its upload is over, see above.
+    let draft = format!("{}.recording.webp", "a".repeat(235));
+
+    for (name, is_saved, answer) in [
+        ("capture.png", true, None),
+        ("capture.png", true, Some(("200 OK", LINK))),
+        ("capture.png", false, Some(REFUSED)),
+        ("recording.webp", true, Some(("200 OK", LINK))),
+        ("recording.webp", true, Some(REFUSED)),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = PlatformStorage::open_in(directory.path()).unwrap();
+        let folder = directory.path().join("captures");
+        let path = monthly_capture_directory(&folder).join(name);
+        let mut earlier = HistoryEntry {
+            uploaded_at: 1,
+            link: "https://public.example/earlier".to_owned(),
+            delete_url: "https://public.example/delete/earlier".to_owned(),
+            ..HistoryEntry::local(name.to_owned(), 7, &path)
+        };
+
+        earlier.id = storage.insert_history(&earlier).unwrap();
+        let (endpoint, server) = answer
+            .map(|(status, body)| fake_upload_server(status, body))
+            .unzip();
+        let job = if name == "recording.webp" {
+            recorded(
+                &directory.path().join(&draft),
+                &folder,
+                endpoint.as_deref().unwrap(),
+            )
+        } else {
+            capture(is_saved.then_some(folder.as_path()), endpoint.as_deref())
+        };
+        let persist_history = history_writer(|| PlatformStorage::open_in(directory.path()));
+        let result = process_job_with_history(
+            job,
+            &Arc::new(UploadProgress::new()),
+            JobCallbacks {
+                refuges: std::slice::from_ref(&folder),
+                ..callbacks(persist_history)
+            },
+        )
+        .unwrap();
+
+        if let Some(server) = server {
+            server.join().unwrap();
+        }
+
+        assert_eq!(result.history_warning, None);
+        assert_eq!(result.local_copy, Some(path));
+        assert_eq!(
+            storage.history_entry(result.entry.id).unwrap(),
+            Some(result.entry)
+        );
+        assert_eq!(
+            storage.history_entry(earlier.id).unwrap(),
+            Some(HistoryEntry {
+                local_path: String::new(),
+                ..earlier
+            })
+        );
+    }
+}
+
 /// A copy in another folder could fill the same drive once more, or lie on the wrong one.
 #[test]
 fn a_recording_goes_into_no_other_folder_while_its_own_can_still_take_it() {
@@ -292,7 +363,126 @@ fn a_capture_that_reaches_its_host_is_not_saved_against_the_will_of_the_user() {
     server.join().unwrap();
     assert_eq!(result.entry.link, "https://public.example/capture");
     assert_eq!(result.local_copy, None);
+    assert!(result.unsaved.is_none());
     assert!(!refuge.exists());
+}
+
+/// It was to be saved as well, and a link can end any day.
+///
+/// A full drive often refuses the entry of that link together with the file.
+#[test]
+fn a_capture_that_only_its_host_has_is_saved_once_there_is_a_folder() {
+    for (is_recording, is_recorded) in [(false, true), (true, true), (false, false)] {
+        let directory = tempfile::tempdir().unwrap();
+        let draft = directory.path().join("a1b2c3.recording.webp");
+        let folder = unusable(directory.path());
+        // Another request would find nobody.
+        let (endpoint, server) = fake_upload_server("200 OK", LINK);
+        let mut fixture = Fixture::with_config(|config| {
+            config.capture_directory = folder.display().to_string();
+            // It would go there once more if somebody asked for all of it.
+            config.behavior.auto_upload_captures = true;
+            use_custom_uploader(config, endpoint.clone());
+        });
+        let storage = fixture.open_storage();
+        let profile = fixture.directory.path().to_owned();
+        let has_room = Cell::new(is_recorded);
+        let work = |job: Job| {
+            let persist_history = history_writer(|| {
+                anyhow::ensure!(has_room.replace(true), "this drive is full");
+
+                PlatformStorage::open_in(&profile)
+            });
+
+            process_job_with_history(
+                job,
+                &Arc::new(UploadProgress::new()),
+                callbacks(persist_history),
+            )
+            .unwrap()
+        };
+        let uploaded = work(if is_recording {
+            recorded(&draft, &folder, &endpoint)
+        } else {
+            capture(Some(&folder), Some(&endpoint))
+        });
+        let shared = uploaded.entry.clone();
+
+        server.join().unwrap();
+        assert_eq!(shared.link, "https://public.example/capture");
+        assert_eq!(draft.exists(), is_recording, "the next start would find it");
+        fixture.finish_job(uploaded);
+        let state = &fixture.desktop.state;
+
+        assert_eq!(state.latest.receipt.link, shared.link);
+        assert_eq!(state.latest.receipt.history_saved, is_recorded);
+        assert_eq!(state.status.headline, "Uploaded");
+        assert_eq!(state.held.len(), 1);
+        assert!(fixture.jobs.try_recv().is_err(), "the folder is as before");
+
+        // Quitting would only lose the one that is in no file.
+        fixture.effects();
+        fixture.desktop.quit_requested();
+        assert_eq!(fixture.desktop.state.confirmation.is_none(), is_recording);
+        assert_eq!(
+            matches!(fixture.effects()[..], [Effect::Quit]),
+            is_recording
+        );
+        fixture.desktop.answer_confirmation(false);
+
+        std::fs::remove_file(&folder).unwrap();
+
+        // Until the history has the link, no other result takes its place on the page.
+        if !is_recorded {
+            let other = rusqlite::Connection::open(profile.join("sharer.sqlite3")).unwrap();
+
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            fixture.desktop.retry_held();
+            let latest = &fixture.desktop.state.latest;
+
+            assert!(fixture.jobs.try_recv().is_err());
+            assert_eq!(latest.receipt.delete_url, shared.delete_url);
+            assert!(!latest.receipt.history_saved);
+            assert!(
+                latest
+                    .ended
+                    .as_ref()
+                    .unwrap()
+                    .reason
+                    .starts_with(LINK_COMES_FIRST)
+            );
+            assert_eq!(fixture.desktop.state.held.len(), 1);
+        }
+
+        fixture.desktop.retry_held();
+        let job = fixture.jobs.try_recv().unwrap();
+        let state = &fixture.desktop.state;
+        let shared = HistoryEntry {
+            id: state.latest.receipt.entry_id,
+            ..shared
+        };
+
+        assert_eq!(job.upload, None);
+        assert_eq!(
+            state.status.detail,
+            "ShareR only saves this capture. The host may have it already."
+        );
+        assert!(state.latest.receipt.history_saved);
+        assert_eq!(
+            state.latest.receipt.problems, [""; 0],
+            "the history has it now"
+        );
+        let saved = work(job);
+
+        assert_kept_in(&saved, &folder);
+        assert_eq!(saved.entry.link, "");
+        assert!(saved.entry.is_unanswered(), "it is not only on this PC");
+        assert!(!draft.exists());
+        fixture.finish_job(saved);
+        assert_eq!(fixture.desktop.state.held, []);
+        assert_eq!(storage.history_entry(shared.id).unwrap(), Some(shared));
+        assert_eq!(entry_count(&storage), 2);
+    }
 }
 
 #[test]

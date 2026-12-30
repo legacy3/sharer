@@ -23,7 +23,7 @@ use reqwest::{
 };
 use serde::Deserialize;
 
-use crate::validate_lifetime;
+use crate::{proxy::windows_https_proxy, validate_lifetime};
 
 mod metadata;
 mod problem;
@@ -53,6 +53,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 ///
 /// What the system still has in its buffers counts as silence, and a slow line needs time for it.
 const SILENCE_TIMEOUT: Duration = Duration::from_mins(1);
+/// How long an upload waits at its end for what the system still does.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug)]
 struct UploadTimeouts {
@@ -130,6 +132,17 @@ impl UploadTarget {
         Ok(())
     }
 
+    /// Whether the address has a login, and the custom header is another one.
+    ///
+    /// A request has room for one of them, and the header would be left out without a word.
+    #[must_use]
+    pub fn has_two_logins(&self) -> bool {
+        self.header_name
+            .trim()
+            .eq_ignore_ascii_case("authorization")
+            && self.has_login()
+    }
+
     /// Validate endpoint, credential, and custom-header requirements.
     ///
     /// # Errors
@@ -148,6 +161,10 @@ impl UploadTarget {
                     || canonical_uploader_endpoint(&self.custom_url)? == self.header_endpoint,
                 "custom request header is authorized for a different endpoint; re-enter the header for this endpoint"
             );
+            anyhow::ensure!(
+                !self.has_two_logins(),
+                "the name and password in the address fill the Authorization header already; remove them or the header"
+            );
         }
 
         anyhow::ensure!(
@@ -155,7 +172,21 @@ impl UploadTarget {
             "{} requires a credential",
             self.kind.name()
         );
+
+        if self.kind == UploaderKind::Imgur {
+            // Imgur gets its key in a header as it is, and a header does not take every letter. Here
+            // the key can still be changed.
+            let _ = self.kind.headers(self)?;
+        }
+
         Ok(())
+    }
+
+    /// Whether the address of the own server begins with a name or a password.
+    #[must_use]
+    pub fn has_login(&self) -> bool {
+        parse_uploader_url(&self.custom_url)
+            .is_ok_and(|address| !address.username().is_empty() || address.password().is_some())
     }
 }
 
@@ -537,27 +568,38 @@ impl UploadPayload {
     /// Photos and videos of other formats lead to [`MetadataStays`].
     /// A video that holds nothing but its pictures does not, like a recording of `ShareR`.
     /// So do images that are damaged, or that could look different without their metadata.
+    /// If the content is unknown, the name decides whether it is a photo or a video.
     /// Any other error is about reading the file. The payload is the same as before in both cases.
     pub fn remove_exif(&mut self) -> Result<()> {
-        let header = self.inspect(read_header)?;
+        let (header, count) = self.inspect(read_header)?;
         let Some(format) = sniff(&header) else {
             if let Some(name) = stays::format(&header) {
-                if name == "MP4" && self.inspect(tells_nothing)? {
+                let is_harmless = match name {
+                    "MP4" => self.inspect(tells_nothing)?,
+                    // Plain sound comes in the same containers, and only a name of its own tells
+                    // that. A video that is called .mp3 is still a video.
+                    "WMV" => self.mime == "audio/x-ms-wma",
+                    "RealMedia" => self.mime == "audio/x-pn-realaudio",
+                    _ => false,
+                };
+
+                if is_harmless {
                     return Ok(());
                 }
 
                 return Err(MetadataStays::Format(name).into());
             }
 
-            return match MetadataFormat::claimed(&self.mime) {
-                Some(claimed) => Err(MetadataStays::File {
+            let claimed = match MetadataFormat::claimed(&self.mime) {
+                Some(claimed) => Some(MetadataStays::File {
                     format: claimed.name(),
                     reason: "its content is something else".into(),
-                }
-                .into()),
+                }),
 
-                None => Ok(()),
+                None => stays::claimed(&self.mime, &header[..count]),
             };
+
+            return claimed.map_or(Ok(()), |stays| Err(stays.into()));
         };
         let stripped_body = match &mut self.body {
             PayloadBody::Bytes(bytes) => strip_in_place(bytes, format).map(|_| None),
@@ -590,7 +632,7 @@ impl UploadPayload {
     ///
     /// Returns an error for non-generated payloads, unsafe filenames, or filesystem failures.
     pub fn save_generated_copy(&mut self, directory: &Path) -> Result<PathBuf> {
-        self.save_generated(directory, false)
+        self.save_generated(directory, false, HAND_OVER)
     }
 
     /// The same for a capture that nobody uploads any more.
@@ -602,7 +644,7 @@ impl UploadPayload {
     ///
     /// Returns an error for non-generated payloads, unsafe filenames, or filesystem failures.
     pub fn move_generated(&mut self, directory: &Path) -> Result<PathBuf> {
-        self.save_generated(directory, true)
+        self.save_generated(directory, true, HAND_OVER)
     }
 
     /// Whether this is a recording that another start of `ShareR` finds in its file.
@@ -620,7 +662,12 @@ impl UploadPayload {
     }
 
     /// Give a generated capture a file with its name. Only a recording can be moved.
-    fn save_generated(&mut self, directory: &Path, may_move: bool) -> Result<PathBuf> {
+    fn save_generated(
+        &mut self,
+        directory: &Path,
+        may_move: bool,
+        hand_over: HandOver,
+    ) -> Result<PathBuf> {
         if matches!(self.body, PayloadBody::File { .. }) {
             bail!("only generated in-memory captures can be stored locally");
         }
@@ -643,8 +690,11 @@ impl UploadPayload {
 
             if let Some(Place(folder, recording)) = &source.recording {
                 // The last session may have ended while it was copied, and left a part behind.
-                // Its own name tells that from a part which another program is just writing.
-                part = format!(".{}.part", recording.display());
+                // The start of its own name tells that from a part which another program is just
+                // writing. The rest can be a title that this drive refuses.
+                let own = recording.file_prefix().unwrap_or_default();
+
+                part = format!(".{}.{}.part", own.display(), self.filename);
                 let _ = output.remove_file(&part);
 
                 // On another drive it has to be copied.
@@ -660,8 +710,16 @@ impl UploadPayload {
             }
         }
 
-        let (part, file) = create_new(&output, Path::new(&part))?;
-        let saved = self.write_to(file).and_then(|()| {
+        let (part, mut file) = create_new(&output, Path::new(&part))?;
+
+        // A network drive can take every byte and tell only afterwards that it is full.
+        let written = self
+            .write_to(&mut file)
+            .and_then(|()| hand_over(&file).context("failed to write local capture"));
+
+        drop(file);
+
+        let saved = written.and_then(|()| {
             publish(&output, &filename, |name| {
                 output.rename(&part, &output, name)
             })
@@ -682,11 +740,7 @@ impl UploadPayload {
         }
     }
 
-    /// Write everything into a new file, and close it.
-    fn write_to<W>(&mut self, mut file: W) -> Result<()>
-    where
-        W: Write,
-    {
+    fn write_to(&mut self, file: &mut impl Write) -> Result<()> {
         match &mut self.body {
             PayloadBody::Bytes(bytes) => file
                 .write_all(bytes)
@@ -695,7 +749,7 @@ impl UploadPayload {
             PayloadBody::Reader { reader, .. } => {
                 let copied = reader
                     .rewind()
-                    .and_then(|()| std::io::copy(reader, &mut file))
+                    .and_then(|()| std::io::copy(reader, file))
                     .context("failed to stream local capture");
                 let rewound = reader.rewind().context("failed to rewind local capture");
 
@@ -777,7 +831,9 @@ impl UploadPayload {
                 (PayloadReader::Reader(reader), length)
             }
         };
-        let reader = ProgressReader::new(reader, length, progress);
+        // The host is told this length. Another program can still be adding to the file, and more
+        // than this would take the place of the end of the request.
+        let reader = ProgressReader::new(reader.take(length), length, progress);
         let stream = futures_util::stream::unfold(Some(reader), move |state| {
             let transfer = Arc::clone(&transfer);
 
@@ -807,7 +863,9 @@ impl UploadPayload {
         let body = reqwest::Body::wrap_stream(stream);
         let part = multipart::Part::stream_with_length(body, length);
 
-        part.file_name(self.filename)
+        // In front of a line break the client only puts a backslash, and the host would read the
+        // rest of the name as headers of this part.
+        part.file_name(self.filename.replace(['\r', '\n'], "-"))
             .mime_str(&self.mime)
             .context("invalid upload MIME type")
     }
@@ -902,6 +960,27 @@ fn create_new(folder: &Dir, filename: &Path) -> Result<(PathBuf, File)> {
     bail!("too many local captures share the same filename")
 }
 
+/// Waits until the drive has taken what was written, and tells what went wrong.
+type HandOver = fn(&File) -> std::io::Result<()>;
+
+#[cfg(not(unix))]
+const HAND_OVER: HandOver = File::sync_all;
+
+/// `File::sync_all` asks a Mac for more than this, which its network drives refuse.
+#[cfg(unix)]
+const HAND_OVER: HandOver = |file| {
+    use rustix::io::Errno;
+
+    // Linux has one number for the last two, a Mac has two.
+    const UNKNOWN: [Errno; 4] = [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP];
+
+    match rustix::fs::fsync(file) {
+        // A drive that does not know the request has nothing to tell.
+        Err(error) if UNKNOWN.contains(&error) => Ok(()),
+        result => Ok(result?),
+    }
+};
+
 /// Let `rename` give a complete file the first name that is free.
 ///
 /// Some drives cannot rename a file without replacing another one.
@@ -946,7 +1025,8 @@ fn available_filename(filename: &Path, index: u32) -> PathBuf {
 #[derive(Debug)]
 pub struct UploadClient {
     client: Client,
-    runtime: tokio::runtime::Runtime,
+    /// Nothing only while the client goes away.
+    runtime: Option<tokio::runtime::Runtime>,
     silence: Duration,
     target: UploadTarget,
 }
@@ -999,15 +1079,12 @@ impl UploadClient {
             return Err(UploadCancelled.into());
         }
 
-        self.target
-            .kind
-            .validate_payload(&payload.mime, payload.len())?;
-        let filename = payload.filename.clone();
-        let size_bytes = payload.len();
+        let runtime = self.runtime.as_ref().context("the upload has ended")?;
+
+        self.target.kind.validate_payload(&payload)?;
         let url = self.target.kind.endpoint(&self.target, lifetime_seconds)?;
         let transfer = Arc::new(Transfer::default());
-        let part = payload.into_part_with_progress(Arc::clone(&transfer), progress)?;
-        let form = self.target.kind.form(part, &self.target);
+        let (form, metadata) = self.form(payload, Arc::clone(&transfer), progress)?;
         let upload = async {
             let response = self
                 .client
@@ -1037,7 +1114,7 @@ impl UploadClient {
             Ok::<_, anyhow::Error>((status, body))
         };
         let given_up = transfer.given_up(cancellation, self.silence);
-        let answer = self.runtime.block_on(async {
+        let answer = runtime.block_on(async {
             futures_util::pin_mut!(upload);
             futures_util::pin_mut!(given_up);
 
@@ -1049,17 +1126,41 @@ impl UploadClient {
         let (status, body) = answer.map_err(|error| transfer.explained(error))?;
 
         if !status.is_success() {
-            return Err(self.target.refused(status, &body));
+            return Err(match status.as_u16() {
+                // These come from a gateway, and the host behind it may have the whole file.
+                // Trying again could publish it twice, so only the answer itself is told.
+                502 | 504 | 524 if transfer.is_sent() => {
+                    transfer.explained(self.target.answered(status, &body).into())
+                }
+
+                _ => self.target.refused(status, &body),
+            });
         }
 
-        self.receipt(
-            &body,
-            providers::ResponseMetadata {
-                filename,
-                size_bytes,
-            },
-        )
-        .map_err(|error| transfer.explained(self.without_echo(error, &body)))
+        self.receipt(&body, metadata)
+            .map_err(|error| transfer.explained(self.without_echo(error, &body)))
+    }
+
+    /// What the host gets to know about a file, and what the history keeps.
+    fn form<F>(
+        &self,
+        mut payload: UploadPayload,
+        transfer: Arc<Transfer>,
+        progress: F,
+    ) -> Result<(multipart::Form, providers::ResponseMetadata)>
+    where
+        F: Fn(u64, u64) + Send + 'static,
+    {
+        let kind = self.target.kind;
+        let metadata = providers::ResponseMetadata {
+            filename: payload.filename.clone(),
+            size_bytes: payload.len(),
+        };
+
+        payload.filename = kind.name_for_host(payload.filename);
+        let part = payload.into_part_with_progress(transfer, progress)?;
+
+        Ok((kind.form(part, &self.target), metadata))
     }
 
     /// Hide what the host has sent back in an answer that could not be read.
@@ -1120,8 +1221,19 @@ impl UploadClient {
             .referer(false)
             .default_headers(default_headers)
             .user_agent(concat!("sharer/", env!("CARGO_PKG_VERSION")));
+        // Without this, reqwest lets Linux end a connection that takes nothing for 30 seconds.
+        // That would be half of the silence that a host is allowed.
+        #[cfg(target_os = "linux")]
+        let builder = builder.tcp_user_timeout(timeouts.silence);
         let builder = match route {
-            UploadRoute::Direct => builder,
+            UploadRoute::Direct => {
+                let endpoint = target.kind.endpoint(target, 0)?;
+
+                match windows_https_proxy(endpoint.as_str()) {
+                    Some(proxy) => builder.proxy(proxy),
+                    None => builder,
+                }
+            }
 
             UploadRoute::Socks5(url) => builder
                 .no_proxy()
@@ -1135,10 +1247,21 @@ impl UploadClient {
 
         Ok(Self {
             client,
-            runtime,
+            runtime: Some(runtime),
             silence: timeouts.silence,
             target: target.clone(),
         })
+    }
+}
+
+impl Drop for UploadClient {
+    /// The system may still be looking up the host, and cannot be interrupted.
+    ///
+    /// Nothing else runs beside the upload, so nobody has to wait for the end of that.
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+        }
     }
 }
 
@@ -1291,28 +1414,29 @@ pub fn web_link(value: &str) -> Result<String> {
     Ok(url.into())
 }
 
+/// Replace the lifetime in the address of a server.
+///
+/// Everything else keeps its order and its spelling, because a server can compare them.
+/// Only the parser has encoded what may not stand in a query, such as a space.
 fn endpoint_with_lifetime(endpoint: &Url, lifetime_seconds: u32) -> Url {
-    let mut url = endpoint.clone();
-    let retained_pairs = url
-        .query_pairs()
-        .filter(|(name, _value)| name != "time")
-        .map(|(name, value)| (name.into_owned(), value.into_owned()))
-        .collect::<Vec<_>>();
-
+    let is_lifetime = |parameter: &str| {
+        url::form_urlencoded::parse(parameter.as_bytes()).any(|(name, _value)| name == "time")
+    };
+    let requested = (lifetime_seconds != 0).then(|| format!("time={lifetime_seconds}"));
     // Remove all saved lifetime parameters even when no expiry is requested.
     // A bare `time=0` may have a different meaning to a custom server.
-    url.set_query(None);
+    let query = endpoint
+        .query()
+        .filter(|query| !query.is_empty())
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .filter(|parameter| !is_lifetime(parameter))
+        .chain(requested.as_deref())
+        .collect::<Vec<_>>()
+        .join("&");
+    let mut url = endpoint.clone();
 
-    if !retained_pairs.is_empty() || lifetime_seconds != 0 {
-        let mut query = url.query_pairs_mut();
-
-        query.extend_pairs(retained_pairs);
-
-        if lifetime_seconds != 0 {
-            query.append_pair("time", &lifetime_seconds.to_string());
-        }
-    }
-
+    url.set_query((!query.is_empty()).then_some(&query));
     url
 }
 

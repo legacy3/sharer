@@ -338,7 +338,7 @@ fn global_modifiers(held: gpui_kit::Modifiers) -> Modifiers {
         (held.control, Modifiers::CONTROL),
         (held.shift, Modifiers::SHIFT),
         (held.alt, Modifiers::ALT),
-        (held.platform, Modifiers::SUPER),
+        (held.platform, Modifiers::META),
     ]
     .into_iter()
     .filter_map(|(is_held, modifier)| is_held.then_some(modifier))

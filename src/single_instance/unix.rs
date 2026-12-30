@@ -16,7 +16,9 @@ use std::{
     time::Duration,
 };
 
-use super::{Request, Requests};
+use anyhow::Result;
+
+use super::{Request, Requests, Unconfirmed};
 
 const SOCKET_FILE: &str = "instance.sock";
 /// How long either side waits for the other one.
@@ -43,6 +45,7 @@ impl Listener {
             _ => {}
         }
 
+        // FAT and exFAT have no sockets. The README says what that means for a profile there.
         let socket = by_short_path(&path, |path| UnixListener::bind(path))?;
 
         // The profile keeps others out already, unless somebody has opened it to them.
@@ -77,7 +80,9 @@ impl Drop for Listener {
 }
 
 /// Ask the instance that owns the profile. An answer means that it will do it.
-pub(super) fn ask(profile: &Path, request: Request) -> io::Result<()> {
+///
+/// Fails with [`Unconfirmed`] if the request is on its way. Nothing can take it back then.
+pub(super) fn ask(profile: &Path, request: Request) -> Result<()> {
     let mut stream = connect(&profile.join(SOCKET_FILE))?;
     let question = [request.code()];
     let mut answer = [0];
@@ -85,13 +90,18 @@ pub(super) fn ask(profile: &Path, request: Request) -> io::Result<()> {
     stream.set_read_timeout(Some(PATIENCE))?;
     stream.set_write_timeout(Some(PATIENCE))?;
     stream.write_all(&question)?;
-    stream.read_exact(&mut answer)?;
+    stream
+        .read_exact(&mut answer)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Unconfirmed.into(),
+            _ => anyhow::Error::from(error),
+        })?;
+    anyhow::ensure!(
+        answer == question,
+        "the running instance gave another answer"
+    );
 
-    if answer == question {
-        Ok(())
-    } else {
-        Err(io::Error::other("the running instance gave another answer"))
-    }
+    Ok(())
 }
 
 fn connect(socket: &Path) -> io::Result<UnixStream> {

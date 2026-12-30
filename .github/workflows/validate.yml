@@ -93,4 +93,8 @@ jobs:
       - name: Test what needs FFmpeg or an X11 desktop
         run: |
           xvfb-run --auto-servernum bash -c 'openbox & cargo test --locked --profile ci --features driver --bin ShareR --target x86_64-unknown-linux-gnu -- --ignored --skip managed_download_verifies_the_release_and_installs_a_working_encoder'
+          for depth in 15 16 30; do
+            xvfb-run --auto-servernum --server-args "-screen 0 641x481x$depth" bash -c 'openbox & cargo test --locked --profile ci --features driver --bin ShareR --target x86_64-unknown-linux-gnu -- --ignored native::linux::tests::screen'
+          done
+          xvfb-run --auto-servernum --server-args '-screen 0 641x481x8' bash -c 'openbox & cargo test --locked --profile ci --features driver --bin ShareR --target x86_64-unknown-linux-gnu -- --ignored a_scaled_desktop_with_a_palette_is_not_recorded'
           xvfb-run --auto-servernum cargo test --locked --profile ci --features driver --test clipboard_lifetime --target x86_64-unknown-linux-gnu -- --ignored

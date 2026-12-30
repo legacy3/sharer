@@ -11,8 +11,8 @@ use xkeysym::key;
 
 use super::{PUNCTUATION, alphanumeric, function_key, named, numpad_digit};
 
-/// Symbols that are not characters. `NumLock` is missing because F1 would trigger it.
-const NAMED: [(u32, Code); 33] = [
+/// Symbols that are not characters.
+const NAMED: [(u32, Code); 35] = [
     (key::BackSpace, Code::Backspace),
     (key::Tab, Code::Tab),
     (key::space, Code::Space),
@@ -32,12 +32,14 @@ const NAMED: [(u32, Code); 33] = [
     (key::Pause, Code::Pause),
     (key::Scroll_Lock, Code::ScrollLock),
     (key::Caps_Lock, Code::CapsLock),
+    (key::Num_Lock, Code::NumLock),
     (key::KP_Add, Code::NumpadAdd),
     (key::KP_Subtract, Code::NumpadSubtract),
     (key::KP_Multiply, Code::NumpadMultiply),
     (key::KP_Divide, Code::NumpadDivide),
     (key::KP_Decimal, Code::NumpadDecimal),
-    (key::leftsinglequotemark, Code::Quote),
+    (key::KP_Enter, Code::NumpadEnter),
+    (key::KP_Equal, Code::NumpadEqual),
     (key::XF86_AudioLowerVolume, Code::AudioVolumeDown),
     (key::XF86_AudioRaiseVolume, Code::AudioVolumeUp),
     (key::XF86_AudioMute, Code::AudioVolumeMute),

@@ -141,6 +141,7 @@ impl CapturedScreen {
         Self {
             #[cfg(target_os = "linux")]
             wayland: Some(WaylandIdentity {
+                number: 0,
                 connector: None,
                 place: desktop_bounds,
             }),
@@ -269,6 +270,15 @@ impl CapturedScreen {
         self.wayland.as_ref()?.connector.as_deref()
     }
 
+    /// Return the place of the display in the list of its Wayland compositor.
+    ///
+    /// A display that is switched off is in that list as well, although nobody captures it.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn number(&self) -> Option<usize> {
+        self.wayland.as_ref().map(|identity| identity.number)
+    }
+
     /// Whether a click can take a window, or only the whole display.
     #[must_use]
     pub const fn offers_windows(&self) -> bool {
@@ -385,10 +395,25 @@ impl ChosenRegion {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg(target_os = "linux")]
 struct WaylandIdentity {
+    /// Its place in the list of the compositor, which also has those without a picture.
+    /// It changes when a display before it comes or goes.
+    number: usize,
     /// The connector, for example `DP-1`. Nothing if the compositor gives no names.
     connector: Option<String>,
     /// Where the display is and how large, in units of the compositor. They are no pixels.
     place: DesktopBounds,
+}
+
+#[cfg(target_os = "linux")]
+impl WaylandIdentity {
+    /// Whether both are the same display. One with a name may have another number by now.
+    ///
+    /// Several displays without a name can report the same place, so the number counts as well.
+    fn is_same_display(&self, other: &Self) -> bool {
+        self.connector == other.connector
+            && self.place == other.place
+            && (self.connector.is_some() || self.number == other.number)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -492,6 +517,15 @@ impl RegionCapturer {
         // In a Wayland session `xcap` would ask a compositor, and not the X server.
         #[cfg(target_os = "linux")]
         anyhow::ensure!(!x11::is_wayland(), DISPLAYS_CHANGED);
+
+        // `xcap` divides the bounds of a display by the scale, but not what it captures of it.
+        #[cfg(target_os = "linux")]
+        anyhow::ensure!(
+            all_monitors()?.iter().all(|monitor| monitor
+                .scale_factor()
+                .is_ok_and(|scale| (scale - 1.0).abs() < f32::EPSILON)),
+            "recording a scaled desktop needs a screen with 24-bit color"
+        );
 
         let monitor = xcap::Monitor::from_point(region.x, region.y).context(DISPLAYS_CHANGED)?;
         let bounds = monitor_bounds(&monitor)?;
@@ -683,9 +717,8 @@ pub fn ensure_recording_supported() -> Result<()> {
 #[cfg(target_os = "macos")]
 #[must_use]
 pub fn has_screen_access() -> bool {
-    let access = core_graphics::access::ScreenCaptureAccess;
-
-    access.preflight() || access.request()
+    objc2_core_graphics::CGPreflightScreenCaptureAccess()
+        || objc2_core_graphics::CGRequestScreenCaptureAccess()
 }
 
 /// Whether the system lets this process see the screen.
@@ -700,10 +733,11 @@ pub const fn has_screen_access() -> bool {
 /// Freeze the desktop, so that somebody can choose a region of it.
 ///
 /// This waits for every display, and it can ask for permission on Wayland.
+/// Some compositors there give no picture of a display that is switched off. It is left out.
 ///
 /// # Errors
 ///
-/// Returns an error when a display delivers no picture or none is connected.
+/// Returns an error when a display that is not left out delivers no picture, or when none is left.
 pub fn freeze_displays() -> Result<Vec<CapturedScreen>> {
     #[cfg(target_os = "macos")]
     let screens = vec![macos::capture_region_source(SELECTOR_PREVIEW_PIXELS)?];
@@ -723,20 +757,23 @@ fn freeze_monitors() -> Result<Vec<CapturedScreen>> {
     }
 
     let desktop = x11::Desktop::connect();
-    let mut frozen = Vec::new();
+    let frozen = match &desktop {
+        Some(desktop) => desktop.freeze()?,
 
-    for monitor in all_monitors()? {
-        let bounds = display_bounds(desktop.as_ref(), &monitor)?;
-        let picture = match &desktop {
-            Some(desktop) => desktop.capture(DesktopRegion::from_bounds(bounds), Pointer::Hidden),
-            None => monitor.capture_image().map_err(anyhow::Error::from),
-        }
-        .with_context(|| not_captured(monitor.friendly_name().ok()))?;
+        None => all_monitors()?
+            .iter()
+            .map(|monitor| {
+                let picture = monitor
+                    .capture_image()
+                    .with_context(|| not_captured(monitor.friendly_name().ok()))?;
 
-        frozen.push((bounds, picture));
-    }
-
-    let windows = all_windows()?;
+                Ok((monitor_bounds(monitor)?, picture))
+            })
+            .collect::<Result<Vec<_>>>()?,
+    };
+    let windows = desktop
+        .as_ref()
+        .map_or_else(all_windows, x11::Desktop::windows)?;
 
     Ok(frozen
         .into_iter()
@@ -904,18 +941,6 @@ fn monitor_bounds(monitor: &xcap::Monitor) -> Result<DesktopBounds> {
         width: monitor.width().context("failed to read display width")?,
         height: monitor.height().context("failed to read display height")?,
     })
-}
-
-/// A display in all its pixels. `desktop` is the one of an X server, if there is one.
-#[cfg(target_os = "linux")]
-fn display_bounds(
-    desktop: Option<&x11::Desktop>,
-    monitor: &xcap::Monitor,
-) -> Result<DesktopBounds> {
-    match desktop {
-        Some(desktop) => desktop.bounds(monitor.id().context("a display has no number")?),
-        None => monitor_bounds(monitor),
-    }
 }
 
 #[cfg(not(target_os = "macos"))]

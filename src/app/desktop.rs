@@ -54,6 +54,11 @@ use crate::{
     update::UpdateCheck,
 };
 
+/// How long another program may write before a click fails.
+///
+/// The window does nothing else meanwhile, and the user can click once more.
+pub(super) const LOCK_WAIT: Duration = Duration::from_millis(200);
+
 /// Something that happened outside the interface.
 #[derive(Debug)]
 pub(crate) enum DesktopEvent {
@@ -81,8 +86,10 @@ pub(crate) enum DesktopEvent {
 /// Work for the platform layer, performed after the controller has finished its decision.
 #[derive(Debug)]
 pub(crate) enum Effect {
-    /// Open the main window, or bring it to the front.
+    /// Open the main window, or bring it to the front. The user has just asked for it.
     ShowWindow,
+    /// Open it for news that nobody has asked for. It may have to wait behind other programs.
+    OfferWindow,
     /// Bring back the window that a capture had hidden.
     RestoreWindow,
     /// The same, unless the window would cover the region that is being recorded.
@@ -165,6 +172,10 @@ pub(super) struct Pending {
     pub left_behind: bool,
     /// The window goes away for the first time, and nobody has said yet what stays.
     pub introduction: bool,
+    /// The dialog for a file to upload is open, and has not answered yet.
+    pub file_dialog: bool,
+    /// A shortcut in the setup captures this once a slow drive has answered.
+    pub setup_capture: Option<TrayAction>,
     /// The number of the failure that the user has seen without the window.
     pub told_failure: Option<u64>,
     /// What a start of `ShareR` has asked for, as long as it has not happened.
@@ -261,6 +272,9 @@ impl Desktop {
             progress,
             require_proxy,
         } = resources;
+
+        // Only for this connection. The worker has its own, and waits longer to keep a link.
+        storage.set_lock_wait_timeout(LOCK_WAIT)?;
         let history = HistoryController::new(&storage)?;
         let settings = settings::settings_state(&config, 0);
         let mut teller = Teller::default();
@@ -270,6 +284,7 @@ impl Desktop {
             status: teller.tell(Status::default()),
             notice: None,
             slip: None,
+            refused_next: false,
             warnings: Vec::new(),
             work: Work::default(),
             job_file: None,
@@ -348,7 +363,10 @@ impl Desktop {
         // One failure can have more than one reason to bring up the window.
         let is_repeated = matches!(
             (self.effects.last(), &effect),
-            (Some(Effect::ShowWindow), Effect::ShowWindow)
+            (
+                Some(Effect::ShowWindow | Effect::OfferWindow),
+                Effect::OfferWindow
+            ) | (Some(Effect::ShowWindow), Effect::ShowWindow)
         );
 
         if !is_repeated {
@@ -359,8 +377,13 @@ impl Desktop {
     /// Hand the queued platform work to the caller.
     pub(crate) fn take_effects(&mut self) -> Vec<Effect> {
         if self.is_window_due() {
-            self.pending.window = None;
-            self.request(Effect::ShowWindow);
+            let reason = self.pending.window.take();
+
+            self.request(if reason == Some(WindowReason::Asked) {
+                Effect::ShowWindow
+            } else {
+                Effect::OfferWindow
+            });
         }
 
         std::mem::take(&mut self.effects)
@@ -624,7 +647,7 @@ impl Desktop {
     pub(crate) fn window_minimized(&mut self, is_minimized: bool) {
         match (self.state.window, is_minimized) {
             (WindowPresence::Behind | WindowPresence::Shown, true) => {
-                self.state.window = WindowPresence::Minimized;
+                self.put_away(WindowPresence::Minimized);
             }
 
             (WindowPresence::Minimized, false) => {
@@ -657,6 +680,8 @@ impl Desktop {
 
         // It was read for the window that did not come.
         self.suspend_history();
+        // Neither another start nor macOS lets this one get to `finish_before_the_end`.
+        let _ = self.record_latest();
 
         if self.pending.restart == Restart::Possible {
             let nothing_is_lost = self.held.iter().all(HeldCapture::can_wait);
@@ -698,17 +723,23 @@ impl Desktop {
     /// A capture or a preserved draft took the window off the screen.
     pub(crate) fn window_hidden(&mut self) {
         if self.state.window.is_open() {
-            self.state.window = WindowPresence::Hidden;
+            self.put_away(WindowPresence::Hidden);
         }
 
         self.introduce_tray();
+    }
+
+    /// A capture keeps a window away that was about to open. It comes back like a hidden one.
+    pub(crate) const fn window_held_back(&mut self) {
+        self.state.window = WindowPresence::Hidden;
     }
 
     /// The window is gone. Release what only it needed.
     pub(crate) fn window_closed(&mut self) {
         // Without the field that listens, nothing would ever register the shortcuts again.
         self.finish_shortcut_recording();
-        self.state.window = WindowPresence::Closed;
+        self.put_away(WindowPresence::Closed);
+
         let was_asked = self.state.confirmation.take().is_some();
         let was_set_up = self.close_finished_encoder_setup();
 
@@ -772,11 +803,7 @@ impl Desktop {
     /// Whether a window that had to wait comes now.
     pub(super) fn is_window_due(&self) -> bool {
         // The recorder may still take a last frame while the file is finished.
-        let is_filming = match self.state.work {
-            Work::Recording(_) => self.can_stop_unseen(),
-            Work::Encoding => true,
-            _ => false,
-        };
+        let is_filming = matches!(self.state.work, Work::Recording(_) | Work::Encoding);
         let is_clear = match self.pending.window {
             Some(WindowReason::Asked) => true,
             Some(WindowReason::WayBack) => self.is_unreachable() && !is_filming,
@@ -796,6 +823,13 @@ impl Desktop {
         if failed && self.state.window != WindowPresence::Shown {
             self.bring_up_window();
         }
+    }
+
+    /// The window has left the screen.
+    fn put_away(&mut self, presence: WindowPresence) {
+        self.state.window = presence;
+        // By now the screen shows something else, which nobody wanted to capture.
+        self.pending.setup_capture = None;
     }
 
     /// Begin an action, or refuse it. Returns whether it has begun.
@@ -827,10 +861,14 @@ impl Desktop {
         let opens_folder =
             action == TrayAction::OpenCaptureFolder && self.config.behavior.onboarding_complete;
 
-        if self.state.wizard.visible && !opens_folder && !self.setup_gives_way_to(action) {
-            self.request(Effect::ShowWindow);
+        if self.state.wizard.visible && !opens_folder {
+            let has_begun = self.setup_gives_way_to(action);
 
-            return false;
+            if !has_begun {
+                self.request(Effect::ShowWindow);
+            }
+
+            return has_begun;
         }
 
         self.close_finished_encoder_setup();
@@ -949,6 +987,8 @@ impl Desktop {
         } else if is_unreachable {
             self.pending.window.get_or_insert(WindowReason::WayBack);
         }
+
+        self.keep_recording_in_reach();
     }
 }
 

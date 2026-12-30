@@ -38,7 +38,7 @@ const FOCUS_SETTLES: Duration = Duration::from_millis(250);
 /// A window that has been introduced.
 fn listening(cx: &mut TestAppContext) -> TestApp<'_> {
     let mut app = TestApp::open_with(cx, |config| {
-        config.uploader_kind = UploaderKind::Uguu;
+        config.uploader_kind = UploaderKind::Litterbox;
         plain_shortcuts(config);
     });
 
@@ -78,7 +78,7 @@ fn the_steps_of_an_upload_are_told_and_not_its_percents(cx: &mut TestAppContext)
     let mut app = listening(cx);
 
     work(&mut app, uploading());
-    politely(&mut app, "Uploading to Uguu");
+    politely(&mut app, "Uploading to Litterbox");
 
     work(
         &mut app,
@@ -87,7 +87,7 @@ fn the_steps_of_an_upload_are_told_and_not_its_percents(cx: &mut TestAppContext)
             ..UploadWork::default()
         }),
     );
-    politely(&mut app, "Uploading to Uguu");
+    politely(&mut app, "Uploading to Litterbox");
 
     work(
         &mut app,
@@ -97,7 +97,7 @@ fn the_steps_of_an_upload_are_told_and_not_its_percents(cx: &mut TestAppContext)
             ..UploadWork::default()
         }),
     );
-    politely(&mut app, "Sent. Waiting for Uguu.");
+    politely(&mut app, "Sent. Waiting for Litterbox.");
 
     app.change(|desktop| finish_capture(desktop, Some(Copied::Link), LINK));
 

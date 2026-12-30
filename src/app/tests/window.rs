@@ -52,7 +52,7 @@ fn perform(fixture: &mut Fixture) -> Vec<Effect> {
 
     for effect in &effects {
         match effect {
-            Effect::ShowWindow => desktop.window_shown(),
+            Effect::ShowWindow | Effect::OfferWindow => desktop.window_shown(),
 
             Effect::RestoreWindow | Effect::StandBeside(_)
                 if desktop.state.window == WindowPresence::Hidden =>
@@ -119,6 +119,8 @@ fn succeeded(entry: HistoryEntry) -> DesktopEvent {
         refused_folder: None,
         upload_failure: None,
         undecided: None,
+        unsaved: None,
+        original: None,
         lost_copy: None,
     })))
 }

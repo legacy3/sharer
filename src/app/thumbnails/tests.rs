@@ -290,7 +290,7 @@ fn a_recent_record_returns_to_the_capture_page_with_its_actions() {
 /// An upload sends the file as it is now, and nobody may see another picture beside the button.
 #[test]
 fn a_file_that_another_program_has_changed_is_shown_as_it_is_now() {
-    let mut fixture = Fixture::with_config(|config| config.uploader_kind = UploaderKind::Uguu);
+    let mut fixture = Fixture::with_config(|config| config.uploader_kind = UploaderKind::Litterbox);
     let entry_id = add_picture(&fixture, "photo.png", 30);
 
     fixture.desktop.window_shown();

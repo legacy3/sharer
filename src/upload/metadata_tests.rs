@@ -299,6 +299,121 @@ fn photos_and_videos_that_keep_their_metadata_are_not_passed_on_silently() {
     }
 }
 
+/// The same content behind a name: as a file, as a reader, and in memory.
+fn payloads(directory: &std::path::Path, name: &str, content: &[u8]) -> [UploadPayload; 3] {
+    let path = directory.join(name);
+
+    std::fs::write(&path, content).unwrap();
+    let file = UploadPayload::from_path(&path).unwrap();
+    let mime = file.mime.clone();
+    let length = file.len();
+    let reader = Cursor::new(content.to_vec());
+
+    [
+        file,
+        UploadPayload::from_reader(reader, length, name.into(), mime.clone()),
+        UploadPayload::from_bytes(content.to_vec(), name.into(), mime),
+    ]
+}
+
+/// A video in packets, which begin with a `G`. Camcorders put the time in front of each.
+fn packets(time: &[u8]) -> Vec<u8> {
+    [time, b"G\x40\x11\x10", &[0xff; 184]].concat().repeat(4)
+}
+
+#[test]
+fn a_video_or_photo_is_known_by_its_content_or_else_by_its_name() {
+    let directory = tempfile::tempdir().unwrap();
+    let camcorder = packets(b"\x0e\xbf\x46\x22");
+    let shifted = [&b"\x10"[..], &packets(b"")].concat();
+    let windows_media = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9";
+    let real_media = b".RMF\0\0\0\x12";
+    let drawing = br#"<svg inkscape:export-filename="/home/somebody/plan.png"/>"#;
+    // More text than ShareR reads to find out what a file is.
+    let light = [
+        b"#?RADIANCE\n",
+        &b"hdrgen /home/somebody/IMG_0001.JPG\n".repeat(20)[..],
+        b"LATLONG= 48.2 16.3\n",
+    ]
+    .concat();
+    let theora = [b"OggS\0\x02", &[0; 22][..], b"\x80theora\x03\x02\x01"].concat();
+
+    for (name, content, words) in [
+        ("00001.MTS", &camcorder[..], "MPEG files"),
+        ("00001", &camcorder, "MPEG files"),
+        ("dashcam.ts", &packets(b""), "MPEG files"),
+        ("dashcam.txt", &packets(b""), "MPEG files"),
+        ("clip.wmv", windows_media, "WMV files"),
+        ("clip.txt", windows_media, "WMV files"),
+        ("clip.rm", real_media, "RealMedia files"),
+        // The names of other sounds do not make one out of a video.
+        ("clip.mp3", windows_media, "WMV files"),
+        ("clip.wav", windows_media, "WMV files"),
+        ("clip.ra", windows_media, "WMV files"),
+        ("clip.mp3", real_media, "RealMedia files"),
+        ("clip.wma", real_media, "RealMedia files"),
+        ("photo.crw", b"II\x1a\0\0\0HEAPCCDR", "CRW files"),
+        ("plan.svg", drawing, "SVG files"),
+        ("photo.hdr", &light, "Radiance HDR files"),
+        ("clip.ogg", &theora, "Ogg video files"),
+        ("clip.m2v", b"\0\0\x01\xb3\x14\0\xf0", "MPEG files"),
+        // Nothing but the name tells what these are.
+        ("dashcam.ts", &shifted, "this video file"),
+        ("photo.tga", b"\0\0\x0a\0\0\0\0\0", "this image file"),
+    ] {
+        for mut payload in payloads(directory.path(), name, content) {
+            let error = payload.remove_exif().unwrap_err();
+
+            assert!(error.is::<MetadataStays>(), "{name}");
+            assert_eq!(
+                error.to_string(),
+                format!("ShareR cannot remove metadata from {words}"),
+                "{name}"
+            );
+            assert_eq!(payload_bytes(&mut payload), content, "{name}");
+        }
+    }
+}
+
+#[test]
+fn sources_texts_and_sounds_lead_to_no_question() {
+    let directory = tempfile::tempdir().unwrap();
+    // Every line has its first letter where a packet of a video would begin.
+    let table = format!("G{}\n", "x".repeat(92)).repeat(8);
+
+    for (name, content) in [
+        ("index.ts", &b"Grid.show();\n"[..]),
+        ("module.mts", b"export const name = \"\xc3\xa4\";\r\n"),
+        // UTF-16 has zeros between its letters.
+        ("shell.ts", b"\xff\xfel\0e\0t\0 \0a\0;\0"),
+        ("shell.mts", b"\xfe\xff\0l\0e\0t\0 \0a\0;"),
+        ("colors.ts", b"const red = '\x1b[31m';\n"),
+        ("table.ts", table.as_bytes()),
+        ("empty.mts", b""),
+        ("go.mod", b"module example.org/tool\n"),
+        ("letter.txt", b"Good morning"),
+        ("table.txt", table.as_bytes()),
+        ("short.ts", &table.as_bytes()[..380]),
+        ("drawing.xpm", b"/* XPM */\nstatic char *drawing[] = {\n"),
+        ("song.wma", b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9"),
+        ("SONG.WMA", b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9"),
+        ("song.ra", b".RMF\0\0\0\x12"),
+        ("song.ram", b".RMF\0\0\0\x12"),
+        ("song.ogg", b"OggS\0\x02\0\0\0\0"),
+        ("song.mp3", b"ID3\x04\0\0\0\0"),
+        ("song.mpa", b"\xff\xfd\x84\x04\x55\x33"),
+        ("song.mod", b"my song\0\0\0\0\0"),
+        ("icon.ico", b"\0\0\x01\0\x01\0\x20\x20"),
+        ("picture.bmp", b"BM\x36\x84\x03\0"),
+        ("archive.bin", &[0; 1000]),
+    ] {
+        for mut payload in payloads(directory.path(), name, content) {
+            payload.remove_exif().expect(name);
+            assert_eq!(payload_bytes(&mut payload), content, "{name}");
+        }
+    }
+}
+
 #[test]
 fn webp_xmp_and_exif_are_removed_and_flags_and_length_are_updated() {
     let mut webp = b"RIFF\0\0\0\0WEBP".to_vec();
@@ -1029,19 +1144,11 @@ fn an_hdr_motion_photo_keeps_its_gain_map_and_loses_its_film() {
     assert_eq!(photo, expected);
 }
 
-/// Clean a photo as bytes and as a file, or nothing if somebody has to decide about it.
+/// Clean a photo as a file, as a reader, and in memory, or nothing if somebody has to decide about it.
 fn cleaned(photo: &[u8]) -> Option<Vec<u8>> {
-    let length = u64::try_from(photo.len()).unwrap();
-    let [bytes, file] = [
-        UploadPayload::from_bytes(photo.to_vec(), "photo".into(), "image/jpeg".into()),
-        UploadPayload::from_reader(
-            Cursor::new(photo.to_vec()),
-            length,
-            "photo".into(),
-            "image/jpeg".into(),
-        ),
-    ]
-    .map(|mut payload| {
+    let directory = tempfile::tempdir().unwrap();
+    let name = "photo.jpg";
+    let [file, reader, bytes] = payloads(directory.path(), name, photo).map(|mut payload| {
         let result = payload.remove_exif();
         let bytes = payload_bytes(&mut payload);
 
@@ -1057,7 +1164,9 @@ fn cleaned(photo: &[u8]) -> Option<Vec<u8>> {
         }
     });
 
+    assert_eq!(std::fs::read(directory.path().join(name)).unwrap(), photo);
     assert_eq!(bytes, file);
+    assert_eq!(bytes, reader);
     bytes
 }
 
@@ -1194,6 +1303,176 @@ fn a_preview_beside_the_gain_map_goes_and_the_gain_map_stays() {
         cleaned(&[picture, SDR, &gain_map].concat()),
         cleaned(&photo)
     );
+}
+
+/// The same photo with the smallest bytes first in the table of [`photo_with_mpf`].
+fn little_endian(mut photo: Vec<u8>, entries: usize) -> Vec<u8> {
+    let tags = [2, 2, 4, 1, 1, 1, 1, 2, 2, 4, 4, 2, 2, 4, 4];
+    let mut position = 14;
+
+    photo[10..position].copy_from_slice(b"II*\0");
+
+    for size in [4, 2]
+        .into_iter()
+        .chain(tags)
+        .chain([4])
+        .chain([4, 4, 4, 2, 2].repeat(entries))
+    {
+        photo[position..position + size].reverse();
+        position += size;
+    }
+
+    photo
+}
+
+#[test]
+fn a_table_of_images_stays_only_if_everything_in_it_is_known() {
+    let (picture, gain_map) = hdr_images();
+    let located = [
+        &picture[..2],
+        &jpeg_segment(0xe1, b"Exif\0\0location"),
+        &picture[2..],
+    ]
+    .concat();
+
+    for little in [false, true] {
+        let in_order = |photo| {
+            if little {
+                little_endian(photo, 2)
+            } else {
+                photo
+            }
+        };
+        // Zeros are where the entries of images were that are gone.
+        let expected = in_order(photo_with_mpf(&[&picture, &gain_map], 1));
+
+        for picture in [&picture, &located] {
+            let photo = photo_with_mpf(&[picture, &gain_map], 1);
+            // The entries begin on the last four bytes of the directory, and those are zeros.
+            let shifted = [&b"\0\0\0\x2e\0\0\0\0"[..], &photo[64..92], &[0; 4]].concat();
+
+            assert_eq!(cleaned(&in_order(photo.clone())).as_ref(), Some(&expected));
+
+            for (what, place, bytes) in [
+                ("a list of names", 20, &b"\xb0\x03"[..]),
+                ("two versions", 32, b"\xb0\0\0\x07\0\0\0\x040100"),
+                ("another version", 28, b"0200"),
+                ("another number of images", 40, b"\0\0\0\x03"),
+                ("entries on their directory", 52, &shifted),
+                ("one more directory", 56, b"\0\0\0\x54"),
+                ("a note behind the entries", 95, b"location"),
+            ] {
+                let mut photo = photo.clone();
+
+                photo[place..place + bytes.len()].copy_from_slice(bytes);
+                assert_eq!(cleaned(&in_order(photo)), None, "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_entry_without_an_image_of_its_own_goes_from_the_table() {
+    let (picture, gain_map) = hdr_images();
+    let located = [
+        &picture[..2],
+        &jpeg_segment(0xe1, b"Exif\0\0location"),
+        &picture[2..],
+    ]
+    .concat();
+    let expected = photo_with_mpf(&[&picture, &gain_map], 1);
+
+    for picture in [&picture, &located] {
+        // The first text leads to nowhere, the second one leads to the picture once more.
+        for text in [b"name of somebody", b"a name\0\0\0\0\0\0name"] {
+            let mut photo = photo_with_mpf(&[picture, &gain_map], 1);
+
+            // The table counts three images, and the text is the entry of the third one.
+            photo[43] = 3;
+            photo[51] = 48;
+            photo[92..108].copy_from_slice(text);
+            assert_eq!(cleaned(&photo).as_ref(), Some(&expected));
+        }
+    }
+}
+
+#[test]
+fn a_note_in_a_table_that_leads_to_no_gain_map_goes_with_it() {
+    let (picture, gain_map) = hdr_images();
+
+    for other in [SDR, &gain_map] {
+        let mut photo = photo_with_mpf(&[&picture, other], 1);
+
+        photo[95..103].copy_from_slice(b"location");
+
+        if other != SDR {
+            // Another program has taken the gain map away.
+            photo.truncate(photo.len() - other.len());
+        }
+
+        assert_eq!(cleaned(&photo).as_ref(), Some(&picture));
+    }
+}
+
+#[test]
+fn a_table_on_its_own_directory_is_not_written_again() {
+    // It is as long as the place of the second directory below says.
+    let gain_map = [
+        &[0xff, 0xd8][..],
+        &jpeg_segment(0xe2, &[ISO_GAIN_MAP, &[1; 12]].concat()),
+        &[0xff, 0xd9],
+    ]
+    .concat();
+    let picture = [
+        &[0xff, 0xd8][..],
+        &jpeg_segment(0xe1, b"Exif\0\0location"),
+        &jpeg_segment(0xe2, &[ISO_GAIN_MAP, &[0; 4]].concat()),
+        &[0xff, 0xd9],
+    ]
+    .concat();
+    let entry = |attribute: &[u8; 4], size: u32, place: u32| {
+        [
+            &attribute[..],
+            &size.to_be_bytes(),
+            &place.to_be_bytes(),
+            &[0; 4],
+        ]
+        .concat()
+    };
+    let nowhere = 0x0010_0000;
+    let directory = [
+        &b"\0\x03\xb0\0\0\x07\0\0\0\x040100"[..],
+        b"\xb0\x01\0\x04\0\0\0\x01\0\0\0\x05",
+        b"\xb0\x02\0\x07\0\0\0\x50\0\0\0\0",
+        &[0; 4],
+    ]
+    .concat();
+    let table = |gain_map: u32| {
+        [
+            b"MPF\0",
+            // The first entry is the header as well, and its size is the place of the directory.
+            &entry(b"MM\0*", 80, gain_map)[..],
+            &entry(&[0; 4], 0, 0),
+            &entry(&[0; 4], 0, nowhere),
+            // With the size of the gain map it leads here, to a directory with one image.
+            &entry(b"\0\x01\xb0\x02", 0x0007_0000, nowhere),
+            &entry(&[0; 4], 0, nowhere),
+            &directory,
+        ]
+        .concat()
+    };
+    let photo = |place: u32| {
+        [
+            &picture[..2],
+            &jpeg_segment(0xe2, &table(place)),
+            &picture[2..],
+        ]
+        .concat()
+    };
+    let place = u32::try_from(photo(0).len() - 10).unwrap();
+
+    assert_eq!(gain_map.len(), 48);
+    assert_eq!(cleaned(&[&photo(place)[..], &gain_map].concat()), None);
 }
 
 /// The two images of an HDR photo that tells of its gain map only as ISO 21496-1 wants it.

@@ -84,6 +84,7 @@ impl Screen {
 ///
 /// Every capture has a new graphics device.
 /// One that was kept would be of no use any more after an update of its driver.
+/// `windows-capture` asks for a hardware device, with Direct3D feature level 11.0 or newer.
 struct Capture<H>(Option<CaptureControl<H, anyhow::Error>>)
 where
     H: GraphicsCaptureApiHandler + Send + 'static;
@@ -154,6 +155,11 @@ fn supported_pointer(wanted: Pointer) -> CursorCaptureSettings {
     }
 }
 
+/// Windows 11 can draw the border nevertheless.
+///
+/// Leaving it out needs a permission that nobody asks for here.
+/// Microsoft ties that permission to the manifest of a package.
+/// Another program that captures the same display can also demand the border.
 fn supported_border() -> DrawBorderSettings {
     if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
         DrawBorderSettings::WithoutBorder

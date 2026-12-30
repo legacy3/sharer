@@ -32,7 +32,7 @@ const PREVIOUS_DELETION: &str = "https://delete.example/previous-private-capabil
 
 /// The latest capture was saved on this computer and is listed in the history.
 fn local_capture(bytes: &[u8]) -> (Fixture, HistoryEntry) {
-    let mut fixture = Fixture::with_config(|config| config.uploader_kind = UploaderKind::Uguu);
+    let mut fixture = Fixture::with_config(|config| config.uploader_kind = UploaderKind::Litterbox);
     let entry = local_history_file(
         fixture.directory.path(),
         &fixture.open_storage(),
@@ -137,7 +137,7 @@ fn latest_upload_reuses_history_and_honors_busy_onboarding_and_invalid_settings(
     assert!(refusal(&fixture).contains("Finish setting up the upload host in Settings"));
     assert_eq!(fixture.desktop.state.latest.outcome.headline, SAVED);
 
-    choose_uploader(&mut fixture, UploaderKind::Uguu);
+    choose_uploader(&mut fixture, UploaderKind::Litterbox);
     fixture.desktop.upload(CaptureTarget::Latest);
     let job = fixture.jobs.try_recv().unwrap();
     let JobSource::History(uploading) = job.source else {
@@ -145,7 +145,7 @@ fn latest_upload_reuses_history_and_honors_busy_onboarding_and_invalid_settings(
     };
 
     assert_eq!(uploading, entry);
-    assert_eq!(job.upload.unwrap().uploader.kind, UploaderKind::Uguu);
+    assert_eq!(job.upload.unwrap().uploader.kind, UploaderKind::Litterbox);
     assert!(fixture.desktop.state.work.is_uploading());
     assert_eq!(fixture.desktop.state.notice, None);
     assert_eq!(entry_count(&fixture.desktop.storage), 1);
@@ -203,6 +203,26 @@ fn latest_upload_rejects_changed_history_and_missing_files_without_losing_receip
     refused_because(&mut fixture, "Your history has changed");
 
     fixture.desktop.storage.remove_history(entry.id).unwrap();
+    refused_because(&mut fixture, "Your history has changed");
+
+    // The next capture can get the number of a removed record, and the free name as well.
+    for newer in [
+        HistoryEntry {
+            created_at: entry.created_at + 1,
+            ..entry.clone()
+        },
+        HistoryEntry {
+            size_bytes: 5,
+            ..entry.clone()
+        },
+    ] {
+        let id = fixture.desktop.storage.insert_new_capture(&newer).unwrap();
+
+        assert_eq!(id, entry.id);
+        refused_because(&mut fixture, "Your history has changed");
+        fixture.desktop.storage.remove_history(id).unwrap();
+    }
+
     fixture.finish_job(processed(HistoryEntry {
         link: "https://public.example/already-uploaded".to_owned(),
         ..entry.clone()
@@ -292,6 +312,7 @@ fn unpersisted_artifact_keeps_its_original_file_and_history_after_upload_cancell
     let (mut fixture, entry) = local_capture(&[1, 2, 3]);
 
     fixture.desktop.storage.remove_history(entry.id).unwrap();
+    fixture.desktop.history_entry_removed(entry.id);
     fixture.desktop.upload(CaptureTarget::Latest);
     let mut job = fixture.jobs.try_recv().unwrap();
 
@@ -307,8 +328,14 @@ fn unpersisted_artifact_keeps_its_original_file_and_history_after_upload_cancell
         JobCallbacks {
             refuges: &[],
             persist_history: |entry: &mut HistoryEntry, original: Option<&HistoryEntry>| {
-                assert!(original.is_none());
-                entry.id = fixture.desktop.storage.insert_history(entry).unwrap();
+                let original = original.unwrap();
+
+                assert_eq!(original.id, 0);
+                fixture
+                    .desktop
+                    .storage
+                    .complete_history_upload(original, entry)
+                    .unwrap();
                 None
             },
             capture_complete: || {},
@@ -406,7 +433,10 @@ fn malformed_existing_artifact_preserves_local_receipt_when_metadata_cleanup_fai
 
     for source in [
         JobSource::History(entry.clone()),
-        JobSource::ExistingLocal(entry.clone()),
+        JobSource::ExistingLocal(HistoryEntry {
+            id: 0,
+            ..entry.clone()
+        }),
     ] {
         let persisted = matches!(source, JobSource::History(_));
         let callbacks_run = Cell::new(0);
@@ -423,10 +453,13 @@ fn malformed_existing_artifact_preserves_local_receipt_when_metadata_cleanup_fai
             JobCallbacks {
                 refuges: &[],
                 persist_history: |entry: &mut HistoryEntry, original: Option<&HistoryEntry>| {
-                    assert!(!persisted);
-                    assert!(original.is_none());
+                    assert_eq!(original.unwrap().id != 0, persisted);
                     callbacks_run.set(callbacks_run.get() + 1);
-                    entry.id = 42;
+
+                    if !persisted {
+                        entry.id = 42;
+                    }
+
                     None
                 },
                 capture_complete: || {},
@@ -437,7 +470,7 @@ fn malformed_existing_artifact_preserves_local_receipt_when_metadata_cleanup_fai
 
         assert_eq!(result.entry.local_path, entry.local_path);
         assert_eq!(result.entry.id, if persisted { entry.id } else { 42 });
-        assert_eq!(callbacks_run.get(), i32::from(!persisted));
+        assert_eq!(callbacks_run.get(), 1);
         assert_eq!(result.upload_failure.unwrap().stage, FailureStage::Metadata);
         assert_eq!(std::fs::read(&entry.local_path).unwrap(), [1, 2, 3]);
     }
@@ -562,7 +595,7 @@ fn failed_new_attempt_preserves_unsaved_previous_receipt() {
     assert_eq!(fixture.desktop.state.work, Work::Idle);
     assert_unsaved_upload_is_previous(&fixture, &entry);
 
-    choose_uploader(&mut fixture, UploaderKind::Uguu);
+    choose_uploader(&mut fixture, UploaderKind::Litterbox);
     fixture.desktop.upload_clipboard();
     fixture.fail_job(FailureStage::UploadCancelled, "New upload canceled");
     assert_eq!(fixture.desktop.state.status.headline, "Upload canceled");

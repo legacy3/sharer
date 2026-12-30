@@ -176,7 +176,7 @@ fn a_double_click_on_the_slip_does_not_upload_a_file_that_has_just_changed(
     cx: &mut TestAppContext,
 ) {
     let mut app = TestApp::open_with(cx, |config| {
-        config.uploader_kind = UploaderKind::Uguu;
+        config.uploader_kind = UploaderKind::Litterbox;
     });
     let name = "capture.png";
     let entry = HistoryEntry::local(name.to_owned(), 3, &app.test.file(name));

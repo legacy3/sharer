@@ -42,6 +42,8 @@ pub(crate) struct HostFields {
     slots: [Slot; HostField::ALL.len()],
     /// Where the fields were shown last. A revealed key is hidden again somewhere else.
     place: Whereabouts,
+    /// The draft of the settings that was followed last, see `SettingsState::revision`.
+    revision: u64,
     /// What was missing when the fields were drawn last.
     problem: Option<Problem>,
     _subscription: Subscription,
@@ -103,6 +105,7 @@ impl HostFields {
 
         Self {
             place: place(desktop.read(cx), draft),
+            revision: desktop.read(cx).state.settings.revision,
             problem: draft.connection(desktop.read(cx)).problem(),
             _subscription: cx.observe_in(&desktop, window, |fields, _, window, cx| {
                 fields.follow(window, cx);
@@ -220,8 +223,11 @@ impl HostFields {
         let problem = self.draft.connection(self.desktop.read(cx)).problem();
         let has_moved = place != self.place;
         let mut has_changed = has_moved || problem != self.problem;
+        let revision = self.desktop.read(cx).state.settings.revision;
+        let was_replaced = revision != self.revision;
 
         self.place = place;
+        self.revision = revision;
         self.problem = problem;
 
         for slot in &mut self.slots {
@@ -230,8 +236,11 @@ impl HostFields {
             let input = slot.input.read(cx);
             let has_focus =
                 input.focus_handle(cx).is_focused(window) || slot.reveal.is_focused(window);
+            // The draft hears of a composed text only when the input method is done.
+            let is_composed = input.is_composing() && !has_moved && !was_replaced;
             // Whoever has just emptied the name is about to type another one.
-            let is_typed = has_focus && connection.value(slot.field) == input.value().as_ref();
+            let is_typed =
+                is_composed || has_focus && connection.value(slot.field) == input.value().as_ref();
             // Setting the same value again would move the cursor to the end.
             let news = (!is_typed && input.value() != value).then(|| value.to_owned());
             let is_new = has_moved || news.is_some();

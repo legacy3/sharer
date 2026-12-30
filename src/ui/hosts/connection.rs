@@ -295,10 +295,21 @@ impl<'a> Connection<'a> {
         !self.header_name.trim().is_empty() || !self.header_value.is_empty()
     }
 
-    /// Where the key for the chosen host is typed. The own server gets it in a header.
+    /// Where the key for the chosen host is typed.
+    ///
+    /// The own server gets it in a header, unless there is only a login in its address.
     pub(crate) fn key_field(&self) -> Option<HostField> {
         match self.kind? {
-            UploaderKind::Custom => Some(HostField::HeaderValue),
+            kind @ UploaderKind::Custom => {
+                let has_only_login = !self.has_header() && self.target(kind).has_login();
+
+                Some(if has_only_login {
+                    HostField::Address
+                } else {
+                    HostField::HeaderValue
+                })
+            }
+
             kind => HostField::key_of(kind),
         }
     }
@@ -375,8 +386,13 @@ impl<'a> Connection<'a> {
 
         // The core has the last word, so a rule that is unknown here is not lost.
         self.target(kind).validate().err().map(|error| Problem {
-            field: None,
-            words: words::reason(&error.to_string()),
+            field: HostField::key_of(kind),
+            words: if kind == UploaderKind::Imgur {
+                // It is sent in a header, and that does not take every letter.
+                "Remove unsupported characters from the Imgur client ID".into()
+            } else {
+                words::headline(&error.to_string())
+            },
         })
     }
 
@@ -443,16 +459,22 @@ impl<'a> Connection<'a> {
             return Some(problem);
         }
 
+        let target = self.target(UploaderKind::Custom);
+
+        if target.has_two_logins() {
+            return problem(
+                HostField::HeaderName,
+                "Remove this header, or the name and password in the address",
+            );
+        }
+
         // All that is left is a header that was entered for another address.
-        self.target(UploaderKind::Custom)
-            .validate()
-            .err()
-            .and_then(|_| {
-                problem(
-                    HostField::HeaderName,
-                    "Enter the header again for this address",
-                )
-            })
+        target.validate().err().and_then(|_| {
+            problem(
+                HostField::HeaderName,
+                "Enter the header again for this address",
+            )
+        })
     }
 
     fn target(&self, kind: UploaderKind) -> UploadTarget {
@@ -598,6 +620,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_second_login_is_not_taken_for_a_header_of_another_address() {
+        let credentials = ProviderCredentials::default();
+        let address = "https://user:password@uploads.example/upload";
+        let both = Connection {
+            address,
+            header_name: "authorization",
+            header_value: "token",
+            header_endpoint: address,
+            ..connection(&credentials)
+        };
+
+        assert_eq!(field(&both), Some(HostField::HeaderName));
+        assert!(both.problem().unwrap().words.starts_with("Remove this"));
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_sent_is_named_at_its_field() {
+        let credentials = ProviderCredentials {
+            imgur: "client\nid".to_owned(),
+            ..ProviderCredentials::default()
+        };
+        let imgur = Connection {
+            kind: Some(UploaderKind::Imgur),
+            ..connection(&credentials)
+        };
+        let words = imgur.problem().unwrap().words;
+
+        assert_eq!(field(&imgur), Some(HostField::ImgurKey));
+        assert!(words.starts_with("Remove unsupported"), "{words}");
+    }
+
     /// The core sends an empty value, and would take a key for the name of a header.
     #[test]
     fn a_header_needs_both_halves() {
@@ -656,13 +710,20 @@ mod tests {
     #[test]
     fn a_retired_host_can_only_be_replaced() {
         let credentials = ProviderCredentials::default();
-        let retired = Connection {
-            kind: Some(UploaderKind::Vgy),
-            ..connection(&credentials)
-        };
 
-        assert_eq!(field(&retired), None);
-        assert!(retired.problem().unwrap().words.contains("another host"));
+        for kind in [
+            UploaderKind::Vgy,
+            UploaderKind::Uguu,
+            UploaderKind::TransferSh,
+        ] {
+            let retired = Connection {
+                kind: Some(kind),
+                ..connection(&credentials)
+            };
+
+            assert_eq!(field(&retired), None);
+            assert!(retired.problem().unwrap().words.contains("another host"));
+        }
     }
 
     #[test]

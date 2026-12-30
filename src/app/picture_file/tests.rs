@@ -136,6 +136,31 @@ fn a_region_becomes_a_picture_without_a_copy_of_it() {
 }
 
 #[test]
+fn a_picture_of_a_display_is_shown_in_srgb() {
+    use image::ImageEncoder as _;
+
+    let mut bytes = Vec::new();
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+    let profile = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+
+    encoder.set_icc_profile(profile).unwrap();
+    encoder
+        .write_image(&[234, 51, 35, 255], 1, 1, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    let picture = picture(&bytes, SMALL);
+    // The renderer takes blue first.
+    let [blue, green, red, alpha] = picture.levels[0].as_bytes(0).unwrap()[..4] else {
+        panic!("a pixel has four numbers");
+    };
+
+    assert!(
+        red >= 253 && green <= 3 && blue <= 3,
+        "{red} {green} {blue}"
+    );
+    assert_eq!(alpha, 255);
+}
+
+#[test]
 fn small_and_extremely_narrow_pictures_keep_every_pixel() {
     for (width, height) in [(1, 1), (64, 3), (200, 1), (1, 100)] {
         let picture = picture(&png(RgbaImage::new(width, height)), SMALL);
@@ -344,6 +369,44 @@ fn huge_pictures_are_refused_by_their_head_which_still_tells_their_size() {
     assert_eq!(refused_size(many_pixels), Some((16_384, 8192)));
     assert_eq!(refused_size(deep_pixels), Some((4096, 8192)));
     assert_eq!(measured(long), Some((32_769, 1)));
+}
+
+#[test]
+fn only_the_head_of_a_large_jpeg_is_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("large.jpg");
+    let mut plain = Vec::new();
+
+    image::codecs::jpeg::JpegEncoder::new(&mut plain)
+        .encode_image(&RgbImage::new(4, 3))
+        .unwrap();
+    // More comments in front of the size than anybody looks through.
+    let comment = [&[0xff, 0xfe, 0xff, 0xff], " ".repeat(0xfffd).as_bytes()].concat();
+    let distant = [&plain[..2], &comment.repeat(17), &plain[2..]].concat::<u8>();
+
+    for (bytes, extent) in [(plain, Some((4, 3))), (distant, None)] {
+        std::fs::write(&path, bytes).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_SOURCE_BYTES + 1)
+            .unwrap();
+        let allocations = allocation_counter::measure(|| {
+            let head = measure(&path).ok().flatten();
+
+            assert_eq!(head.map(|head| head.extent), extent);
+            assert!(matches!(
+                load(&path, SMALL),
+                Ok(Contents::TooLarge { natural, .. }) if natural == extent
+            ));
+        });
+
+        assert!(
+            allocations.bytes_max < 4 * JPEG_HEAD_BYTES,
+            "{allocations:?}"
+        );
+    }
 }
 
 #[test]

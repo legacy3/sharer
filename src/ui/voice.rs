@@ -428,11 +428,11 @@ mod tests {
     #[test]
     fn only_what_is_new_is_said() {
         let mut voice = Voice::default();
-        let uploading = told(Tone::Working, "Uploading to Uguu");
+        let uploading = told(Tone::Working, "Uploading to Litterbox");
 
         assert!(!voice.hear(news([]), Ear::Open));
         assert!(voice.hear(news([uploading.clone()]), Ear::Open));
-        assert_eq!(last(&voice), "Uploading to Uguu");
+        assert_eq!(last(&voice), "Uploading to Litterbox");
         assert!(!voice.hear(news([uploading.clone()]), Ear::Open));
         assert!(!voice.hear(news([News::Pending]), Ear::Open));
         assert!(!voice.hear(news([uploading.clone()]), Ear::Open));

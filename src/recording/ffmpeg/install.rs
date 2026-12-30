@@ -2,7 +2,7 @@
 
 use std::{
     future::Future,
-    io::{Read, Seek as _, SeekFrom, Write},
+    io::{ErrorKind, Read, Seek as _, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -18,7 +18,7 @@ use tempfile::NamedTempFile;
 
 use super::EXECUTABLE;
 use sharer::{
-    proxy::preferred_upload_route,
+    proxy::{preferred_upload_route, windows_https_proxy},
     upload::{UploadRoute, ensure_tls_provider},
 };
 
@@ -42,9 +42,10 @@ fn source_for(os: &str, architecture: &str) -> Result<DownloadSource> {
     // Release URLs and vendor checksums are pinned together. Updating ShareR can
     // update this manifest without trusting a mutable upstream download alias.
     let (provider, archive_url, sha256) = match (os, architecture) {
+        // The site of Gyan only has the latest builds. The archive on GitHub keeps them all.
         ("windows", "x86_64") => (
-            "gyan.dev",
-            "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essentials_build.zip",
+            "Gyan on GitHub",
+            "https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-essentials_build.zip",
             "60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba",
         ),
 
@@ -104,6 +105,22 @@ fn install_into(
     check_cancelled(cancelled)?;
     std::fs::create_dir_all(directory)
         .context("failed to create the FFmpeg installation folder")?;
+    let destination = directory.join(EXECUTABLE);
+
+    // Nothing replaces it after the download either, so nobody has to wait for that first.
+    match destination.symlink_metadata() {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+
+        Err(error) => {
+            return Err(error).context("failed to look into the FFmpeg installation folder");
+        }
+
+        Ok(_) => anyhow::bail!(
+            "another file is in the way; delete {} and try again",
+            destination.display()
+        ),
+    }
+
     let staging = tempfile::Builder::new()
         .prefix(".download-")
         .tempdir_in(directory)?;
@@ -129,7 +146,6 @@ fn install_into(
             source.archive_url, source.sha256, source.provider
         ),
     )?;
-    let destination = directory.join(EXECUTABLE);
 
     candidate
         .persist_noclobber(&destination)
@@ -168,9 +184,13 @@ async fn download(
         // Only silence ends a download. A slow line may take as long as it needs.
         .read_timeout(Duration::from_secs(10))
         .user_agent(concat!("ShareR/", env!("CARGO_PKG_VERSION")));
-    let builder = match preferred_upload_route(require_proxy)? {
-        UploadRoute::Direct => builder,
-        UploadRoute::Socks5(proxy) => builder.proxy(reqwest::Proxy::all(proxy)?),
+    let proxy = match preferred_upload_route(require_proxy)? {
+        UploadRoute::Direct => windows_https_proxy(source.archive_url),
+        UploadRoute::Socks5(proxy) => Some(reqwest::Proxy::all(proxy)?),
+    };
+    let builder = match proxy {
+        Some(proxy) => builder.proxy(proxy),
+        None => builder,
     };
     let client = builder
         .build()

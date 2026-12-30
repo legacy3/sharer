@@ -5,6 +5,7 @@ use std::{mem, sync::mpsc, thread, time::Duration};
 use sharer::{
     config::ShortcutConfig,
     history::{HistoryFilter, HistorySort, HistorySortColumn},
+    upload::UploadPayload,
 };
 
 use super::{
@@ -16,12 +17,13 @@ use super::{
 use crate::{
     app::{
         desktop::{Desktop, DesktopEvent, Effect, TrayIcon},
-        job::{FailureStage, JobSource},
+        ffmpeg_setup::EncoderEvent,
+        job::{FailureStage, JobResult, JobSource},
         quitting::BLOCKED_BY_ENCODER,
         slip::Slip,
         state::{
-            HistoryLoad, NoticeArea, Page, Receipt, SettingsSection, ShortcutSlot, UpdateState,
-            WindowPresence, Work,
+            Failure, HistoryLoad, NoticeArea, Page, Receipt, SettingsSection, ShortcutSlot,
+            UpdateState, WindowPresence, Work,
         },
     },
     tray::TrayAction,
@@ -157,6 +159,54 @@ fn the_encoder_setup_is_the_only_work_that_refuses_to_quit() {
     }
 }
 
+/// The dialog only tells that the download is over, so it must not swallow the question.
+#[test]
+fn quitting_with_the_finished_encoder_setup_open_asks_at_once() {
+    let edit_settings = |fixture: &mut Fixture| {
+        fixture
+            .desktop
+            .edit_custom_endpoint(UNSAVED_ENDPOINT.to_owned());
+    };
+    let refuse_capture = |fixture: &mut Fixture| {
+        save_region(fixture);
+        let failure = JobResult::Error {
+            failure: Failure::new(FailureStage::Save, "The disk is full"),
+            payload: Some(Box::new(UploadPayload::from_bytes(
+                vec![1],
+                "region.png".to_owned(),
+                "image/png".to_owned(),
+            ))),
+        };
+
+        handle(fixture, DesktopEvent::Job(failure));
+    };
+
+    for (lose, title) in [
+        (edit_settings as Step, "Save your changes before you quit?"),
+        (refuse_capture, "Quit without this capture?"),
+    ] {
+        let mut fixture = opened(|_| {});
+
+        lose(&mut fixture);
+        offer_encoder(&mut fixture);
+        let finished = EncoderEvent::Finished {
+            cancelled: false,
+            result: Ok("ffmpeg".into()),
+        };
+
+        handle(&mut fixture, DesktopEvent::Encoder(finished));
+        assert!(fixture.desktop.state.encoder.is_some());
+        fixture.effects();
+
+        fixture.desktop.quit_requested();
+        assert_eq!(asked(&fixture), title);
+        assert_eq!(fixture.desktop.state.encoder, None);
+        assert!(matches!(fixture.effects().as_slice(), [Effect::ShowWindow]));
+        fixture.desktop.answer_confirmation(true);
+        assert!(matches!(fixture.effects().as_slice(), [Effect::Quit]));
+    }
+}
+
 #[test]
 fn quitting_waits_until_a_file_is_complete() {
     for start in FINISHING {
@@ -188,7 +238,7 @@ fn quitting_waits_until_a_file_is_complete() {
         handle(&mut fixture, failed(FailureStage::Save, "The disk is full"));
         assert!(matches!(
             perform(&mut fixture).as_slice(),
-            [Effect::ShowWindow]
+            [Effect::OfferWindow]
         ));
         assert!(!fixture.desktop.quits_when_done());
     }
@@ -308,6 +358,64 @@ fn quitting_during_an_upload_offers_to_wait_for_the_link() {
     assert!(fixture.effects().is_empty());
 }
 
+/// "Discard and quit" would come under a click that was meant for "Quit when done".
+#[test]
+fn the_end_of_an_upload_asks_nothing_in_the_place_of_the_question_about_it() {
+    let hold: fn(&mut Desktop) = |desktop| {
+        let capture = UploadPayload::from_bytes(
+            vec![1, 2, 3],
+            "capture.png".to_owned(),
+            "image/png".to_owned(),
+        );
+
+        desktop.hold(capture, FailureStage::Save);
+    };
+    let write_draft: fn(&mut Desktop) =
+        |desktop| desktop.edit_custom_endpoint(UNSAVED_ENDPOINT.to_owned());
+    let end_upload = |prepare: fn(&mut Desktop), is_minimized| {
+        let mut fixture = opened(|_| {});
+
+        prepare(&mut fixture.desktop);
+        fixture.upload_clipboard();
+        fixture.desktop.quit_requested();
+        fixture.desktop.quit_when_done();
+        fixture.desktop.quit_requested();
+        perform(&mut fixture);
+        assert_eq!(asked(&fixture), "Quit before the upload is finished?");
+        fixture.desktop.window_minimized(is_minimized);
+        let entry = uploaded_capture(&fixture, "latest.png");
+
+        handle(&mut fixture, succeeded(entry));
+        // The click arrives now.
+        fixture.desktop.answer_confirmation(true);
+        fixture
+    };
+
+    for (prepare, question) in [
+        (hold, "Quit without this capture?"),
+        (write_draft, "Save your changes before you quit?"),
+    ] {
+        let mut fixture = end_upload(prepare, false);
+
+        assert!(fixture.effects().is_empty());
+        assert!(fixture.desktop.state.confirmation.is_none());
+
+        // The next request asks, so everything is still there.
+        fixture.desktop.quit_requested();
+        assert_eq!(asked(&fixture), question);
+
+        // Whoever does not see the window learns that it is still there.
+        let mut fixture = end_upload(prepare, true);
+
+        assert!(matches!(fixture.effects()[..], [Effect::OfferWindow]));
+        assert!(fixture.desktop.state.confirmation.is_none());
+    }
+
+    let mut fixture = end_upload(|_| {}, false);
+
+    assert!(matches!(fixture.effects()[..], [Effect::Quit]));
+}
+
 /// "Quit" after "Cancel upload" does not ask for the same decision again.
 #[test]
 fn quitting_a_canceled_upload_no_longer_waits_for_its_links() {
@@ -339,9 +447,10 @@ fn a_draft_written_during_an_upload_is_not_lost_when_quitting_after_it() {
         &mut fixture,
         failed(FailureStage::UploadCancelled, "The upload was canceled"),
     );
+    // Meanwhile the user can work with another program, which keeps the keyboard.
     assert!(matches!(
         perform(&mut fixture).as_slice(),
-        [Effect::ShowWindow]
+        [Effect::OfferWindow]
     ));
     assert_asks_about_the_draft(&fixture);
     fixture.desktop.answer_confirmation(true);
@@ -564,6 +673,7 @@ fn a_closed_window_forgets_the_view_but_keeps_the_latest_result() {
     assert_eq!(
         state.latest.receipt,
         Receipt {
+            entry_id: 0,
             history_saved: false,
             ..receipt
         }

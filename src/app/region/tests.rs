@@ -176,7 +176,7 @@ fn a_recording_keeps_the_options_with_which_it_was_started() {
     for uploads in [true, false] {
         for stops_by_itself in [true, false] {
             let mut fixture = Fixture::with_config(|config| {
-                config.uploader_kind = UploaderKind::Uguu;
+                config.uploader_kind = UploaderKind::Litterbox;
                 config.behavior.auto_upload_captures = uploads;
             });
             let recording = record(&mut fixture);
@@ -213,7 +213,7 @@ fn a_recording_keeps_the_options_with_which_it_was_started() {
 fn a_recording_that_no_folder_has_taken_keeps_its_destination() {
     for uploads in [true, false] {
         let mut fixture = Fixture::with_config(|config| {
-            config.uploader_kind = UploaderKind::Uguu;
+            config.uploader_kind = UploaderKind::Litterbox;
             config.behavior.auto_upload_captures = uploads;
         });
 

@@ -219,6 +219,7 @@ AccessKit, what a window tells screen readers. Apache License 2.0 or MIT License
 Crates: accesskit, accesskit_atspi_common, accesskit_consumer, accesskit_macos,
 accesskit_unix, accesskit_windows
 
+    Copyright 2015 The Chromium Authors. All rights reserved.
     Copyright 2017, 2018, 2021 The Chromium Authors. All rights reserved.
 
 In the license of Chromium, the third condition names Google instead of the copyright

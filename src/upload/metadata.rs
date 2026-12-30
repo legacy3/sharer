@@ -5,7 +5,7 @@ use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use anyhow::{Context, Result, bail};
 
 use self::xmp::{Lengths, Rest, Role};
-use super::ReadSeek;
+use super::{ReadSeek, stays::HEADER_BYTES};
 
 mod exif;
 mod video;
@@ -125,7 +125,7 @@ impl MetadataFormat {
     }
 }
 
-pub(super) fn sniff(header: &[u8; 16]) -> Option<MetadataFormat> {
+pub(super) fn sniff(header: &[u8; HEADER_BYTES]) -> Option<MetadataFormat> {
     if header.starts_with(&[0xff, 0xd8]) {
         Some(MetadataFormat::Jpeg)
     } else if header.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -139,17 +139,20 @@ pub(super) fn sniff(header: &[u8; 16]) -> Option<MetadataFormat> {
     }
 }
 
-/// The first bytes of a file, followed by zeros if it has less.
-pub(super) fn read_header(reader: &mut dyn ReadSeek, length: u64) -> Result<[u8; 16]> {
+/// The first bytes of a file, and how many there are. Zeros follow if it has less.
+pub(super) fn read_header(
+    reader: &mut dyn ReadSeek,
+    length: u64,
+) -> Result<([u8; HEADER_BYTES], usize)> {
     verify_length(reader, length)?;
-    let mut header = [0; 16];
-    let count = usize::try_from(length.min(16)).unwrap_or(16);
+    let mut header = [0; HEADER_BYTES];
+    let count = usize::try_from(length).map_or(HEADER_BYTES, |length| length.min(HEADER_BYTES));
 
     reader
         .read_exact(&mut header[..count])
         .context("failed to inspect image signature")?;
     reader.seek(SeekFrom::Start(0))?;
-    Ok(header)
+    Ok((header, count))
 }
 
 /// Copy only changed file/reader payloads to a private, automatically deleted file.
@@ -412,6 +415,19 @@ fn prepare(reader: &mut dyn ReadSeek, length: u64, format: MetadataFormat) -> Re
                 start: piece.start,
                 bytes,
             });
+        }
+    }
+
+    // Neither unknown parts of a table can stay nor entries without an image of their own, even if
+    // there is nothing else to remove.
+    if let Some(mpf) = &mpf {
+        let places = mpf.places().unwrap_or_default();
+
+        changed |= validate_mpf_index(&mpf.bytes).is_err();
+
+        for (index, start) in places.iter().enumerate() {
+            changed =
+                changed || places[..index].contains(start) || is_dropped(reader, length, *start)?;
         }
     }
 
@@ -794,7 +810,7 @@ impl Announced {
             PieceKind::Mpf => {
                 let bytes = segment(marker, data)?;
 
-                // A broken table leads to nothing. It is an error as soon as it has to change.
+                // A broken table leads to nothing here. Later it is an error.
                 self.places = Mpf { start, bytes }.places().unwrap_or_default();
             }
 
@@ -1283,13 +1299,21 @@ impl Mpf {
 /// Write the new places and lengths of the images that stay into the table.
 fn repair_mpf(reader: &mut dyn ReadSeek, length: u64, mpf: &mut Mpf) -> Result<()> {
     let (offset, count, little) = mpf_entries(&mpf.bytes)?;
+    // This matters only if the table stays. But it can lie on its own directory, so look at it
+    // before the first entry is written.
+    let is_known = validate_mpf_index(&mpf.bytes);
     let tiff_position = mpf.start + u64::try_from(MPF_TIFF)?;
     let new_tiff = tiff_position - removed_before(reader, length, tiff_position)?;
+    let places = mpf.places()?;
     let mut kept = 0;
 
-    for index in 0..count {
+    for (index, start) in places.iter().copied().enumerate() {
         let entry = offset + index * 16;
-        let start = mpf.image_start(entry, little)?;
+
+        if places[..index].contains(&start) {
+            // One entry is enough for an image. Anything could be in the others.
+            continue;
+        }
 
         if is_dropped(reader, length, start)? {
             anyhow::ensure!(
@@ -1328,14 +1352,20 @@ fn repair_mpf(reader: &mut dyn ReadSeek, length: u64, mpf: &mut Mpf) -> Result<(
     if kept < 2 {
         // It leads to nothing but the picture itself.
         mpf.bytes.clear();
-    } else if kept < count {
+
+        return Ok(());
+    }
+
+    is_known?;
+
+    if kept < count {
         shorten_mpf(&mut mpf.bytes, kept)?;
     }
 
     Ok(())
 }
 
-/// Leave only the first entries of an MPF table.
+/// Leave only the first entries of an MPF table that [`validate_mpf_index`] accepts.
 fn shorten_mpf(bytes: &mut [u8], images: usize) -> Result<()> {
     let (offset, count, little) = mpf_entries(bytes)?;
     let (ifd, tags, _) = mpf_directory(bytes)?;
@@ -1349,16 +1379,8 @@ fn shorten_mpf(bytes: &mut [u8], images: usize) -> Result<()> {
 
     for tag in (0..tags).map(|index| ifd + 2 + index * 12) {
         match read_u16(bytes, tag, little)? {
-            0xb001 => {
-                anyhow::ensure!(
-                    read_u16(bytes, tag + 2, little)? == 4,
-                    "MPF image count has an invalid type"
-                );
-                write_u32(bytes, tag + 8, u32::try_from(images)?, little);
-            }
-
+            0xb001 => write_u32(bytes, tag + 8, u32::try_from(images)?, little),
             0xb002 => write_u32(bytes, tag + 4, u32::try_from(images * 16)?, little),
-
             _ => {}
         }
     }
@@ -1395,6 +1417,74 @@ fn mpf_directory(bytes: &[u8]) -> Result<(usize, usize, bool)> {
         "MPF directory is truncated"
     );
     Ok((ifd, count, little))
+}
+
+/// Check that the table of all images has only parts that are known.
+///
+/// It has its version, the number of images and their entries, and around them only zeros.
+/// Such zeros are where [`shorten_mpf`] has taken entries away.
+/// The entries can still have anything in them.
+/// Because of that, [`repair_mpf`] leaves only one for each image that stays.
+fn validate_mpf_index(bytes: &[u8]) -> Result<()> {
+    let (ifd, count, little) = mpf_directory(bytes)?;
+    let (entries, images, _) = mpf_entries(bytes)?;
+    let next = ifd + 2 + count * 12;
+    let mut seen = Vec::with_capacity(count);
+
+    for index in 0..count {
+        let tag = ifd + 2 + index * 12;
+        let name = read_u16(bytes, tag, little)?;
+        let valid = match name {
+            0xb000 => {
+                read_u16(bytes, tag + 2, little)? == 7
+                    && read_u32(bytes, tag + 4, little)? == 4
+                    && &bytes[tag + 8..tag + 12] == b"0100"
+            }
+
+            0xb001 => {
+                read_u16(bytes, tag + 2, little)? == 4
+                    && read_u32(bytes, tag + 4, little)? == 1
+                    && usize::try_from(read_u32(bytes, tag + 8, little)?)? == images
+            }
+
+            0xb002 => true,
+
+            _ => false,
+        };
+
+        anyhow::ensure!(
+            valid && !seen.contains(&name),
+            "JPEG MP Index table has unsupported fields or values"
+        );
+        seen.push(name);
+    }
+
+    let mut parts = [
+        0..MPF_TIFF + 8,
+        ifd..next + 4,
+        entries..entries + images * 16,
+        bytes.len()..bytes.len(),
+    ];
+    let mut position = 0;
+
+    parts.sort_by_key(|part| part.start);
+
+    for part in parts {
+        // There is no such slice if a part begins before the last one ends.
+        anyhow::ensure!(
+            bytes
+                .get(position..part.start)
+                .is_some_and(|between| between.iter().all(|byte| *byte == 0)),
+            "JPEG MP Index table has unknown contents, or parts that overlap"
+        );
+        position = part.end;
+    }
+
+    anyhow::ensure!(
+        read_u32(bytes, next, little)? == 0,
+        "JPEG MP Index table leads to another directory"
+    );
+    Ok(())
 }
 
 fn validate_mpf_attributes(bytes: &[u8], image_number: usize) -> Result<()> {

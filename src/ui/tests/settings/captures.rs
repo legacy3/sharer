@@ -33,7 +33,7 @@ fn a_chosen_folder_appears_in_its_field(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn captures_always_have_a_place(cx: &mut TestAppContext) {
     let mut app = configured(cx, SettingsSection::Capture, |config| {
-        config.uploader_kind = UploaderKind::Uguu;
+        config.uploader_kind = UploaderKind::Litterbox;
         config.behavior.auto_upload_captures = true;
         config.behavior.save_captures = false;
     });

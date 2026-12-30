@@ -1,10 +1,18 @@
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    mem,
+    path::PathBuf,
+    sync::{Arc, mpsc},
+    thread,
+    time::Instant,
+};
 
 use image::RgbaImage;
 use sharer::{
     capture::CapturedScreen,
     config::AppConfig,
     history::HistoryEntry,
+    presentation::by_system,
+    storage::PlatformStorage,
     upload::{UploadCancellation, UploadPayload, UploaderKind},
 };
 
@@ -14,9 +22,9 @@ use crate::{
         ffmpeg_setup::EncoderEvent,
         job::{
             FailureStage, JobCallbacks, JobResult, JobSource, ProcessedUpload, UploadProgress,
-            process_job_with_history, record,
+            history_writer, process_job_with_history,
         },
-        quitting::Quitting,
+        quitting::{LAST_MOMENTS, Quitting},
         region::RegionRequest,
         result::SAVED,
         state::{EncoderPhase, Failure, SelectionPurpose, WindowPresence, Work},
@@ -42,10 +50,14 @@ fn give_back(fixture: &mut Fixture, name: &str, stage: FailureStage) {
         "image/png".to_owned(),
     );
 
+    give_payload_back(fixture, capture, stage);
+}
+
+fn give_payload_back(fixture: &mut Fixture, payload: UploadPayload, stage: FailureStage) {
     fixture.desktop.handle(
         DesktopEvent::Job(JobResult::Error {
             failure: Failure::new(stage, "This drive is full"),
-            payload: Some(Box::new(capture)),
+            payload: Some(Box::new(payload)),
         }),
         Instant::now(),
     );
@@ -139,16 +151,13 @@ fn destination(fixture: &Fixture) -> (Option<String>, Option<PathBuf>) {
 fn work_off(fixture: &mut Fixture) -> HistoryEntry {
     let job = fixture.jobs.try_recv().unwrap();
     let storage = fixture.open_storage();
+    let persist_history = history_writer(|| Ok(fixture.open_storage()));
     let result = process_job_with_history(
         job,
         &Arc::new(UploadProgress::new()),
         JobCallbacks {
             refuges: &[],
-            persist_history: |entry: &mut HistoryEntry, original: Option<&HistoryEntry>| {
-                record(&storage, entry, original)
-                    .err()
-                    .map(|error| format!("{error:#}"))
-            },
+            persist_history,
             capture_complete: || {},
             file_ready: |_, _| {},
         },
@@ -223,7 +232,10 @@ fn a_second_attempt_uploads_only_what_still_goes_to_the_same_host() {
             true,
         ),
         (|config| config.behavior.auto_upload_captures = false, false),
-        (|config| config.uploader_kind = UploaderKind::Uguu, false),
+        (
+            |config| config.uploader_kind = UploaderKind::Litterbox,
+            false,
+        ),
     ];
 
     for (index, (change, is_uploaded)) in changes.into_iter().enumerate() {
@@ -409,7 +421,7 @@ fn a_window_that_never_opens_ends_nothing_before_every_capture_is_saved() {
         }
 
         assert_eq!(held(&fixture), NONE);
-        assert!(matches!(fixture.effects()[..], [Effect::ShowWindow]));
+        assert!(matches!(fixture.effects()[..], [Effect::OfferWindow]));
         assert!(matches!(fail_window(&mut fixture)[..], [Effect::Abort(_)]));
     }
 }
@@ -499,20 +511,14 @@ fn recordings_of_the_last_session_do_not_keep_another_start_from_opening_the_win
             if is_saved {
                 fixture.finish_job(processed(HistoryEntry::default()));
             } else {
-                fixture.desktop.handle(
-                    DesktopEvent::Job(JobResult::Error {
-                        failure: Failure::new(FailureStage::Save, "This drive is full"),
-                        payload: Some(Box::new(recording)),
-                    }),
-                    Instant::now(),
-                );
+                give_payload_back(&mut fixture, recording, FailureStage::Save);
             }
 
             assert!(
                 fixture
                     .effects()
                     .iter()
-                    .any(|effect| matches!(effect, Effect::ShowWindow))
+                    .any(|effect| matches!(effect, Effect::OfferWindow))
             );
             assert!(matches!(fail_window(&mut fixture)[..], [Effect::Abort(_)]));
             assert_eq!(held(&fixture).is_empty(), is_saved);
@@ -790,7 +796,7 @@ fn a_held_capture_that_the_host_may_have_is_recorded_as_perhaps_public() {
         },
         // Uploads go somewhere else by now, so a click only saves it as well.
         |fixture| {
-            fixture.desktop.config.uploader_kind = UploaderKind::Uguu;
+            fixture.desktop.config.uploader_kind = UploaderKind::Litterbox;
             fixture.desktop.retry_held();
         },
     ];
@@ -934,7 +940,10 @@ fn quitting_asks_about_every_capture_without_a_folder() {
             &["capture.png"][..],
             [
                 "Quit without this capture?",
-                "No folder has taken it, so you cannot get it back.",
+                by_system(
+                    "No folder has taken it, so this Mac has no other copy.",
+                    "No folder has taken it, so this PC has no other copy.",
+                ),
                 "capture.png",
             ],
         ),
@@ -942,7 +951,10 @@ fn quitting_asks_about_every_capture_without_a_folder() {
             &["first.png", "second.png"],
             [
                 "Quit without these captures?",
-                "No folder has taken them, so you cannot get them back.",
+                by_system(
+                    "No folder has taken them, so this Mac has no other copies.",
+                    "No folder has taken them, so this PC has no other copies.",
+                ),
                 "2 captures",
             ],
         ),
@@ -1232,4 +1244,145 @@ fn a_failed_upload_stays_in_view_before_the_recordings_of_the_last_session() {
     send_to_host(&mut fixture);
     fixture.finish_job(processed(HistoryEntry::default()));
     assert_eq!(sent(&fixture).filename, "recording.webp");
+}
+
+/// The history has refused the link, so another result would make the user lose it.
+#[test]
+fn recordings_of_the_last_session_wait_for_a_link_that_only_the_page_has() {
+    let mut fixture = Fixture::new();
+    let recordings = left_behind(&fixture);
+    let mut shared = HistoryEntry {
+        link: "https://files.example/region.png".to_owned(),
+        delete_url: "https://files.example/delete".to_owned(),
+        uploaded_at: 1,
+        ..HistoryEntry::default()
+    };
+    let other =
+        rusqlite::Connection::open(fixture.directory.path().join("sharer.sqlite3")).unwrap();
+
+    fixture.finish_job(ProcessedUpload {
+        history_warning: Some(UNSAVED.to_owned()),
+        ..processed(shared.clone())
+    });
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    take_up(&mut fixture, &recordings);
+    other.execute_batch("COMMIT").unwrap();
+    let latest = &fixture.desktop.state.latest;
+
+    assert!(fixture.jobs.try_recv().is_err());
+    assert_eq!(latest.receipt.delete_url, shared.delete_url);
+    assert_eq!(latest.ended, None, "nobody has asked for the recordings");
+
+    fixture.desktop.turn_to_left_behind();
+    assert!(matches!(destination(&fixture), (None, Some(_))));
+    shared.id = fixture.desktop.state.latest.receipt.entry_id;
+    assert_eq!(
+        fixture.open_storage().history_entry(shared.id).unwrap(),
+        Some(shared)
+    );
+}
+
+/// Let a worker do everything that it gets until the session ends, and return the records.
+fn end_session(fixture: &mut Fixture) -> Vec<HistoryEntry> {
+    let jobs = mem::replace(&mut fixture.jobs, mpsc::channel().1);
+    let profile = fixture.directory.path().to_owned();
+    let (at_work, worker_end) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let _at_work = at_work;
+
+        jobs.iter()
+            .map(|job| {
+                assert_eq!(job.upload, None, "nobody would get a link");
+                assert!(!job.copy_image);
+                assert!(
+                    job.cancellation.is_abandoned(),
+                    "the job before it has the same cancellation"
+                );
+                let open = || PlatformStorage::open_in(&profile);
+                let persist_history = history_writer(open);
+
+                process_job_with_history(
+                    job,
+                    &Arc::new(UploadProgress::new()),
+                    JobCallbacks {
+                        refuges: &[],
+                        persist_history,
+                        capture_complete: || {},
+                        file_ready: |_, _| {},
+                    },
+                )
+                .unwrap()
+                .entry
+            })
+            .collect()
+    });
+
+    fixture.desktop.worker_end = worker_end;
+    fixture.desktop.finish_before_the_end();
+    worker.join().unwrap()
+}
+
+/// There is room again by now, and nobody can be asked any more.
+#[test]
+fn the_end_of_the_session_saves_every_capture_that_would_be_gone() {
+    let mut fixture = Fixture::with_config(use_host);
+    let [path, _] = left_behind(&fixture);
+    let recording = UploadPayload::from_recording(&path, "recording.webp".to_owned()).unwrap();
+
+    send_to_host(&mut fixture);
+    give_back(&mut fixture, "first.png", FailureStage::UploadUnanswered);
+    give_payload_back(&mut fixture, recording, FailureStage::Save);
+    refuse_upload(&mut fixture, "second.png");
+
+    let saved = end_session(&mut fixture);
+
+    assert_eq!(
+        saved
+            .iter()
+            .map(|entry| (entry.filename.as_str(), entry.is_unanswered()))
+            .collect::<Vec<_>>(),
+        [("first.png", true), ("second.png", false)]
+    );
+
+    for entry in &saved {
+        assert_eq!(
+            std::fs::read(&entry.local_path).unwrap(),
+            entry.filename.as_bytes()
+        );
+        assert_eq!(
+            fixture
+                .open_storage()
+                .history_entry(entry.id)
+                .unwrap()
+                .as_ref(),
+            Some(entry)
+        );
+    }
+
+    // The next start finds this one.
+    assert_eq!(held(&fixture), ["recording.webp"]);
+    assert!(path.exists());
+}
+
+#[test]
+fn the_end_of_the_session_saves_nothing_that_was_given_up() {
+    let mut fixture = with_held_captures(&["first.png", "second.png"]);
+
+    fixture.desktop.quit_requested();
+    fixture.desktop.answer_confirmation(true);
+    assert!(matches!(fixture.effects()[..], [.., Effect::Quit]));
+    assert_eq!(end_session(&mut fixture), []);
+}
+
+/// The system does not wait longer because there is more to save.
+#[test]
+fn a_worker_that_is_stuck_does_not_hold_up_the_end_of_the_session() {
+    let mut fixture = with_held_captures(&["first.png", "second.png"]);
+    let (_at_work, worker_end) = mpsc::channel();
+    let began = Instant::now();
+
+    fixture.desktop.worker_end = worker_end;
+    fixture.desktop.finish_before_the_end();
+    assert!(began.elapsed() < 2 * LAST_MOMENTS);
+    assert_eq!(fixture.jobs.iter().count(), 2);
 }

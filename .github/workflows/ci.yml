@@ -101,6 +101,10 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --locked --profile ci --features driver --lib --bins --tests --target "${{ matrix.target }}"
 
+      - name: Test the repaired paths of network drives
+        if: runner.os == 'Windows'
+        run: cargo test --locked --profile ci --package cap-primitives --target "${{ matrix.target }}"
+
       - name: Test macOS headless behavior
         if: runner.os == 'macOS'
         run: cargo test --locked --profile ci --lib --bins --tests --target "${{ matrix.target }}"

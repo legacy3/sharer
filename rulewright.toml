@@ -40,6 +40,8 @@ ignore = [
     # Asks for the display server, and removes the picture that the desktop portal hands over.
     "src/capture/wayland.rs",
     "src/capture/wayland/portal.rs",
+    # Gives up when a compositor does not answer in time.
+    "src/capture/wayland/client.rs",
     # Asks for the display server, as `xcap` does for the pixels.
     "src/capture/x11.rs",
     "src/recording/ffmpeg.rs",

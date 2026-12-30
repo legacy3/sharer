@@ -19,11 +19,14 @@ use crate::{
         job::{FailureStage, JobResult, JobSource},
         shell::testing::{finish_capture, take_effects},
         slip::Slip,
-        state::{Failure, RecordingWork, SelectionPurpose, UiState, UploadWork, Work},
+        state::{Failure, NoticeArea, RecordingWork, SelectionPurpose, UiState, UploadWork, Work},
     },
-    tray::TrayAction,
+    tray::{TrayAction, TrayClick},
     ui::{picture::render_image, selection::RegionOverlay},
 };
+
+#[cfg(target_os = "linux")]
+mod displays;
 
 const CHOICE: Decision = Decision::Chosen {
     screen: 0,
@@ -458,6 +461,7 @@ fn a_tool_without_overlays_hears_that_nobody_waits_for_it(cx: &mut TestAppContex
 #[derive(Clone, Copy, Debug)]
 enum Sight {
     Nothing,
+    TrayClick,
     TrayMenu,
     Slip,
     Window,
@@ -471,12 +475,16 @@ impl Sight {
         match self {
             Self::Nothing => {}
 
-            Self::TrayMenu => {
+            Self::TrayClick | Self::TrayMenu => {
                 let (tray, events) = async_channel::unbounded();
+                let event = if matches!(self, Self::TrayClick) {
+                    DesktopEvent::TrayClick(TrayClick::Released)
+                } else {
+                    DesktopEvent::TrayMenu(TrayAction::Region)
+                };
 
                 cx.update(|cx| forward(cx, events, |event| event));
-                tray.try_send(DesktopEvent::TrayMenu(TrayAction::Region))
-                    .unwrap();
+                tray.try_send(event).unwrap();
             }
 
             Self::Slip => {
@@ -507,7 +515,7 @@ impl Sight {
 
     const fn windows(self) -> usize {
         match self {
-            Self::Nothing | Self::TrayMenu => 0,
+            Self::Nothing | Self::TrayClick | Self::TrayMenu => 0,
             Self::Slip | Self::Window | Self::FullScreen | Self::WindowAndTrayMenu => 1,
         }
     }
@@ -515,19 +523,33 @@ impl Sight {
 
 #[gpui_kit::test]
 fn nothing_of_sharer_is_left_when_the_desktop_is_frozen(cx: &mut TestAppContext) {
-    for (sight, delay) in [
+    // Compositors of X11 fade a slip and a menu, but not a window that asks them not to.
+    let sights = [
         // A shortcut takes the moment in which it was pressed.
-        (Sight::Nothing, Duration::ZERO),
-        (Sight::TrayMenu, CAPTURE_HIDE_DELAY),
-        (Sight::Slip, CLOSE_ANIMATION),
-        (Sight::Window, CAPTURE_HIDE_DELAY),
-        (Sight::FullScreen, CLOSE_ANIMATION),
-        (Sight::WindowAndTrayMenu, CAPTURE_HIDE_DELAY),
-    ] {
+        (Sight::Nothing, Duration::ZERO, Duration::ZERO),
+        (Sight::TrayClick, CAPTURE_HIDE_DELAY, CAPTURE_HIDE_DELAY),
+        (Sight::TrayMenu, CAPTURE_HIDE_DELAY, MENU_FADE.on_x11),
+        (Sight::Slip, CLOSE_ANIMATION, SLIP_FADE.on_x11),
+        (Sight::Window, CAPTURE_HIDE_DELAY, CAPTURE_HIDE_DELAY),
+        (Sight::FullScreen, CLOSE_ANIMATION, CLOSE_ANIMATION),
+        (
+            Sight::WindowAndTrayMenu,
+            CAPTURE_HIDE_DELAY,
+            MENU_FADE.on_x11,
+        ),
+    ];
+
+    for (sight, delay, compositor) in sights
+        .into_iter()
+        .flat_map(|(sight, usual, on_x11)| [(sight, usual, "Wayland"), (sight, on_x11, "X11")])
+    {
         let test = cx.update(|cx| {
             ui::init(cx);
 
-            TestDesktop::start(cx, |_| {})
+            let test = TestDesktop::start(cx, |_| {});
+
+            cx.global_mut::<Shell>().afterglow = Afterglow::under(compositor);
+            test
         });
 
         sight.appear(cx);
@@ -580,6 +602,34 @@ fn a_minimized_window_stays_minimized_during_a_capture(cx: &mut TestAppContext) 
     assert!(cx.read_global(|shell: &Shell, _| matches!(shell.window, MainWindow::Open(_))));
 }
 
+/// What follows the answer must not take the window for one that somebody looks at.
+#[gpui_kit::test]
+fn a_window_that_is_minimized_while_the_setup_waits_is_known_to_be(cx: &mut TestAppContext) {
+    let (_test, window) = open_main_window(cx);
+    let (answer, awaited) = mpsc::channel::<()>();
+
+    cx.update(|cx| {
+        act(cx, |desktop| {
+            desktop.state.wizard.visible = true;
+            desktop.patience = Duration::ZERO;
+            desktop.ask_drive(NoticeArea::Application, move || {
+                let _ = awaited.recv();
+
+                |_: &mut Desktop| {}
+            });
+        });
+    });
+    cx.simulate_window_visibility_change(window, WindowVisibility::Hidden);
+    cx.executor().advance_clock(TICK);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| desktop(cx).read(cx).state.window),
+        WindowPresence::Minimized
+    );
+
+    drop(answer);
+}
+
 /// Let a capture take everything off the screen, and tell what it learns about the window.
 fn leaving(absence: Absence, cx: &TestAppContext) -> async_channel::Receiver<bool> {
     let (gone, left) = async_channel::bounded(1);
@@ -614,7 +664,7 @@ fn a_capture_waits_for_what_is_about_to_open_and_takes_it_away(cx: &mut TestAppC
             if is_slip {
                 show_slip(&mut cx).await;
             } else {
-                present_window(&mut cx).await;
+                present_window(true, &mut cx).await;
             }
         })
         .detach();
@@ -868,7 +918,7 @@ fn a_window_in_full_screen_is_closed_and_comes_back_in_full_screen(cx: &mut Test
     assert!(!cx.windows().contains(&window));
 
     for is_large in [true, false] {
-        cx.spawn(async move |cx| present_window(&mut cx.clone()).await)
+        cx.spawn(async move |cx| present_window(true, &mut cx.clone()).await)
             .detach();
         cx.run_until_parked();
 
@@ -933,6 +983,13 @@ fn only_a_window_that_was_in_use_comes_back_with_the_keyboard(cx: &mut TestAppCo
     }
 }
 
+fn refused_upload() -> JobResult {
+    JobResult::Error {
+        failure: Failure::new(FailureStage::Upload, "the host does not answer"),
+        payload: None,
+    }
+}
+
 /// An upload takes long enough to go on with something else, over the open window.
 #[gpui_kit::test]
 fn whoever_works_elsewhere_hears_how_an_upload_ends(cx: &mut TestAppContext) {
@@ -951,12 +1008,7 @@ fn whoever_works_elsewhere_hears_how_an_upload_ends(cx: &mut TestAppContext) {
             VisualTestContext::from_window(window, cx).deactivate_window();
         }
 
-        worker
-            .try_send(JobResult::Error {
-                failure: Failure::new(FailureStage::Upload, "the host does not answer"),
-                payload: None,
-            })
-            .unwrap();
+        worker.try_send(refused_upload()).unwrap();
         cx.run_until_parked();
 
         cx.update(|cx| {

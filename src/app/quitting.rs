@@ -16,7 +16,7 @@ pub(super) const BLOCKED_BY_ENCODER: &str =
     "ShareR cannot quit yet. Cancel the FFmpeg setup first.";
 
 /// Windows gives a program five seconds at the end of a session.
-const LAST_MOMENTS: Duration = Duration::from_secs(4);
+pub(super) const LAST_MOMENTS: Duration = Duration::from_secs(4);
 
 /// The capture has no file yet. If its upload does not end well, it gets one.
 const ONLY_COPY_IS_SENT: &str = by_system(
@@ -73,7 +73,7 @@ impl Desktop {
         }
 
         match &self.state.work {
-            Work::Idle => self.quit_unless_drafting(),
+            Work::Idle => self.quit_unless_drafting(Effect::ShowWindow),
 
             Work::Uploading(upload) if upload.cancelling => self.quit_anyway(),
 
@@ -149,7 +149,7 @@ impl Desktop {
         if self.state.work.is_busy() {
             self.pending.quit = Some(Quitting::WhenDone);
         } else {
-            self.quit_unless_drafting();
+            self.quit_unless_drafting(Effect::ShowWindow);
         }
     }
 
@@ -165,16 +165,22 @@ impl Desktop {
     /// Save what is being recorded before the system ends `ShareR`.
     ///
     /// At the end of a session nobody can be asked any more, and nobody would get a link.
+    /// Links that only the Capture page has get into the history, if it takes them by now.
     /// The worker writes the file and its record, and this waits for it.
+    /// After that it tries once more to save the captures that are only in memory.
     /// A recording that needs longer is saved at the next start.
     pub(super) fn finish_before_the_end(&mut self) {
+        let _ = self.record_latest();
+
         self.cancellation.abandon();
 
         if let Some(stop) = self.recording_stop.take() {
             let _ = stop.send(());
         }
 
-        // Without anybody who could send another job, the worker ends after this one.
+        self.save_held_at_the_end();
+
+        // Without anybody who could send another job, the worker ends after the last one.
         self.jobs = mpsc::channel().0;
         let _ = self.worker_end.recv_timeout(LAST_MOMENTS);
     }
@@ -197,9 +203,11 @@ impl Desktop {
     }
 
     /// Quit, or ask first about unsaved settings or captures without a file.
-    pub(super) fn quit_unless_drafting(&mut self) {
+    ///
+    /// `show` brings up the window for the question.
+    pub(super) fn quit_unless_drafting(&mut self, show: Effect) {
         if self.state.held_in_memory().next().is_some() {
-            self.request(Effect::ShowWindow);
+            self.request(show);
 
             return self.ask_discard_held_and_quit();
         }
@@ -209,7 +217,7 @@ impl Desktop {
         }
 
         self.state.page = Page::Settings;
-        self.request(Effect::ShowWindow);
+        self.request(show);
         self.ask(Confirmation {
             title: "Save your changes before you quit?",
             description: "If you do not save, your changes are lost.".into(),
@@ -246,20 +254,27 @@ impl Desktop {
             return;
         }
 
-        self.withdraw_work_question();
+        let was_asked = self.withdraw_work_question();
+
         self.withdraw_wait();
 
+        // A click can still be on its way to the question that is over. It must not agree to lose
+        // something, so only the next request to quit asks about that.
+        let must_wait = was_asked
+            && (self.state.settings.dirty || self.state.held_in_memory().next().is_some());
+
         match self.pending.quit.take() {
-            Some(Quitting::Anyway) => self.quit_unless_drafting(),
+            Some(Quitting::Anyway) => self.quit_unless_drafting(Effect::ShowWindow),
 
             // Nobody would ever hear of a failure, and a capture could be lost with it.
-            Some(Quitting::WhenDone) if !self.state.status.tone.needs_attention() => {
-                self.quit_unless_drafting();
+            Some(Quitting::WhenDone) if !must_wait && !self.state.status.tone.needs_attention() => {
+                // The user may work with another program by now, which keeps the keyboard.
+                self.quit_unless_drafting(Effect::OfferWindow);
             }
 
             // Whoever wanted to quit sees in the window why `ShareR` is still there.
             Some(Quitting::WhenDone) if self.state.window != WindowPresence::Shown => {
-                self.request(Effect::ShowWindow);
+                self.request(Effect::OfferWindow);
             }
 
             Some(Quitting::WhenDone) => {}
@@ -267,7 +282,7 @@ impl Desktop {
             // Now nothing would be lost any more if it does not open.
             None if self.held.is_empty() && self.pending.saved_unseen.is_some() => {
                 self.pending.saved_unseen = None;
-                self.request(Effect::ShowWindow);
+                self.request(Effect::OfferWindow);
             }
 
             None => {
@@ -281,14 +296,16 @@ impl Desktop {
         }
     }
 
-    /// The work that a question is about has ended by itself.
-    fn withdraw_work_question(&mut self) {
-        self.state.confirmation.take_if(|question| {
+    /// The work that a question is about has ended by itself. Returns whether it was open.
+    fn withdraw_work_question(&mut self) -> bool {
+        let question = self.state.confirmation.take_if(|question| {
             matches!(
                 question.action,
                 ConfirmedAction::QuitDuringUpload | ConfirmedAction::StopRecordingAndQuit
             )
         });
+
+        question.is_some()
     }
 
     fn explain_encoder(&mut self) {

@@ -1,0 +1,35 @@
+# A copy of accesskit_macos 0.26.3 from crates.io, README.md says why it is here.
+[package]
+name = "accesskit_macos"
+version = "0.26.3"
+authors = ["The AccessKit contributors"]
+edition = "2024"
+rust-version = "1.85"
+description = "AccessKit UI accessibility infrastructure: macOS adapter"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/AccessKit/accesskit"
+readme = "README.md"
+publish = false
+
+[dependencies]
+accesskit = "0.24.1"
+accesskit_consumer = "0.38.0"
+hashbrown = { version = "0.16", default-features = false, features = ["default-hasher"] }
+objc2 = "0.5.1"
+objc2-app-kit = { version = "0.2.0", features = [
+    "NSAccessibility",
+    "NSAccessibilityConstants",
+    "NSAccessibilityElement",
+    "NSAccessibilityProtocols",
+    "NSColor",
+    "NSResponder",
+    "NSText",
+    "NSView",
+    "NSWindow",
+] }
+objc2-foundation = { version = "0.2.0", features = [
+    "NSArray",
+    "NSDictionary",
+    "NSValue",
+    "NSThread",
+] }

@@ -46,10 +46,16 @@ pub(super) fn windows_command(executable: &str) -> Result<String> {
     Ok(format!("{} --background", windows_executable(executable)?))
 }
 
+/// The entry of version 0.1.0, which has put no quotes around the program.
+#[cfg(any(windows, target_os = "linux", test))]
+fn first_command(executable: &str) -> String {
+    format!("{executable} --background")
+}
+
 /// The entry is approved. `Windows` starts it.
 #[cfg(any(windows, test))]
 pub(super) fn windows_entry(command: &str, executable: &str) -> Result<LoginEntry> {
-    if command == windows_command(executable)? {
+    if command == windows_command(executable)? || command == first_command(executable) {
         return Ok(LoginEntry::ThisCopy);
     }
 
@@ -143,6 +149,9 @@ pub(super) fn linux_desktop_entry(executable: &str) -> Result<String> {
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn linux_entry(data: &str, executable: &str) -> Result<LoginEntry> {
     let (before, after) = linux_launcher()?;
+    // Desktops split other paths, or read them in another way, so this has never started them.
+    let first =
+        (!executable.contains([' ', '"', '\'', '\\', '%'])).then(|| first_command(executable));
     let mut in_entry = false;
     let mut program = None;
     let mut enabled = true;
@@ -152,6 +161,10 @@ pub(super) fn linux_entry(data: &str, executable: &str) -> Result<LoginEntry> {
             in_entry = line == "[Desktop Entry]";
         } else if in_entry && let Some((key, value)) = line.split_once('=') {
             match key.trim() {
+                "Exec" if first.as_deref() == Some(value.trim()) => {
+                    program = Some(executable.to_owned());
+                }
+
                 "Exec" => {
                     program = value
                         .trim()

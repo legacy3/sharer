@@ -13,11 +13,11 @@ pub(super) async fn ask(
     parent: Option<AnyWindowHandle>,
     cx: &mut AsyncApp,
 ) -> Result<Option<PathBuf>> {
+    // Without a parent the dialog crate would fall back to a modal loop.
     #[cfg(target_os = "macos")]
-    if parent.is_none() {
-        // Without a parent the dialog crate would fall back to a modal loop.
+    let Some(window) = parent else {
         return ask_without_parent(&wanted, cx).await;
-    }
+    };
 
     let mut dialog = rfd::AsyncFileDialog::new().set_title(wanted.title());
 
@@ -26,12 +26,18 @@ pub(super) async fn ask(
     }
 
     let dialog = with_parent(dialog, parent, cx);
-    let chosen = match wanted {
-        Wanted::File => dialog.pick_file().await,
-        Wanted::Folder(_) => dialog.pick_folder().await,
+    let choice = async move {
+        match wanted {
+            Wanted::File => dialog.pick_file().await,
+            Wanted::Folder(_) => dialog.pick_folder().await,
+        }
     };
+    // On a Mac it is a sheet of the window. What it says after the window was closed does not
+    // count any more.
+    #[cfg(target_os = "macos")]
+    let choice = super::while_open(window, choice, cx);
 
-    Ok(chosen.map(|chosen| chosen.path().to_owned()))
+    Ok(choice.await.map(|chosen| chosen.path().to_owned()))
 }
 
 fn with_parent(

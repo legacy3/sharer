@@ -149,7 +149,7 @@ fn global_modifiers(flags: NSEventModifierFlags) -> Modifiers {
         (NSEventModifierFlags::Control, Modifiers::CONTROL),
         (NSEventModifierFlags::Shift, Modifiers::SHIFT),
         (NSEventModifierFlags::Option, Modifiers::ALT),
-        (NSEventModifierFlags::Command, Modifiers::SUPER),
+        (NSEventModifierFlags::Command, Modifiers::META),
     ]
     .into_iter()
     .filter_map(|(flag, modifier)| flags.contains(flag).then_some(modifier))

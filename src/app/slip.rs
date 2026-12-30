@@ -9,7 +9,7 @@ use sharer::storage::Storage as _;
 use super::{
     artifact::CaptureTarget,
     desktop::{Desktop, Effect, WindowReason},
-    state::{NoticeArea, Page, Unfinished, WindowPresence},
+    state::{ConfirmedAction, NoticeArea, Page, Unfinished, WindowPresence},
 };
 
 /// Set as soon as the user has heard that `ShareR` goes on without its window.
@@ -38,7 +38,7 @@ impl Desktop {
     /// The application has started without a window, so nobody hears of dead shortcuts there.
     pub(crate) fn started_hidden(&mut self) {
         if !self.state.settings.dead_shortcuts.is_empty() && !self.put_slip(Slip::DeadShortcuts) {
-            self.request(Effect::ShowWindow);
+            self.request(Effect::OfferWindow);
         }
     }
 
@@ -69,14 +69,14 @@ impl Desktop {
 
     /// The slip has been read, or its window is gone.
     ///
-    /// A refusal can have taken the place of the only slip that ends the recording.
+    /// It can have been the only way to end the recording, or a refusal in the place of that.
     pub(crate) fn dismiss_slip(&mut self) {
-        let was_refusal = matches!(self.state.slip.as_deref(), Some(Slip::Refused(_)));
+        let was_way_out = self.is_slip_way_out();
 
         self.close_slip();
 
-        if was_refusal && !self.can_stop_unseen() && !self.state.window.is_open() {
-            self.tell_of_recording();
+        if was_way_out {
+            self.keep_recording_in_reach();
         }
     }
 
@@ -89,12 +89,9 @@ impl Desktop {
         self.close_slip();
 
         match slip {
-            Some(Slip::Failure | Slip::Refused(_) | Slip::DeadShortcuts) => {
-                self.request(Effect::ShowWindow);
-            }
-
+            Some(Slip::Refused(_)) => self.request(Effect::ShowWindow),
+            Some(Slip::Failure | Slip::DeadShortcuts) => self.request(Effect::OfferWindow),
             Some(Slip::Recording) => self.keep_a_way_out(),
-
             Some(Slip::Result | Slip::Sending | Slip::StillRunning) | None => {}
         }
     }
@@ -150,6 +147,13 @@ impl Desktop {
         }
     }
 
+    /// Tell of a recording that nothing can end any more. The icon in the tray may be gone.
+    pub(super) fn keep_recording_in_reach(&mut self) {
+        if !self.is_slip_way_out() && !self.can_stop_unseen() && !self.state.window.is_open() {
+            self.tell_of_recording();
+        }
+    }
+
     /// A job has ended well. In the main window everybody sees that.
     pub(super) fn hand_out_result(&mut self) {
         if !self.state.status.tone.needs_attention() {
@@ -158,11 +162,13 @@ impl Desktop {
     }
 
     /// A file goes to the host. A slip from which that was started tells it already.
+    ///
+    /// So does one that has just refused a shortcut, because it shows the progress as well.
     pub(super) fn hand_out_sending(&mut self) {
         let has_begun_here =
             self.state.latest.is_source && matches!(self.state.slip.as_deref(), Some(Slip::Result));
 
-        if self.state.work.is_uploading() && !has_begun_here {
+        if self.state.work.is_uploading() && !has_begun_here && !self.says_to_wait() {
             self.put_slip(Slip::Sending);
         }
     }
@@ -189,8 +195,15 @@ impl Desktop {
 
         self.pending.told_failure = Some(serial);
 
-        if self.is_covered() || !self.put_slip(Slip::Failure) {
+        let asks_about_it = self.state.confirmation.as_ref().is_some_and(|question| {
+            matches!(question.action, ConfirmedAction::UploadAsItIs { .. })
+        });
+
+        if asks_about_it {
+            // Nothing goes on without an answer, and the user has just started the upload.
             self.request(Effect::ShowWindow);
+        } else if self.is_covered() || !self.put_slip(Slip::Failure) {
+            self.request(Effect::OfferWindow);
         }
     }
 
@@ -207,6 +220,11 @@ impl Desktop {
         } else if !self.put_slip(Slip::Refused(reason)) {
             self.request(Effect::ShowWindow);
         }
+    }
+
+    /// Whether a slip refuses what somebody has just asked for.
+    pub(super) fn says_to_wait(&self) -> bool {
+        matches!(self.state.slip.as_deref(), Some(Slip::Refused(_)))
     }
 
     /// The work that a slip is about has ended.
@@ -237,12 +255,25 @@ impl Desktop {
         }
     }
 
+    /// Whether the slip can end the recording, or refuses something in the place of that.
+    fn is_slip_way_out(&self) -> bool {
+        matches!(
+            self.state.slip.as_deref(),
+            Some(Slip::Refused(_) | Slip::Recording)
+        )
+    }
+
     /// Bring the window back if no slip can end the recording.
     ///
     /// It may cover the region then.
     fn keep_a_way_out(&mut self) {
         if self.state.work.is_recording() && !self.can_stop_unseen() {
-            self.request(Effect::RestoreWindow);
+            // Only a window that a capture has hidden can be restored.
+            self.request(if self.state.window == WindowPresence::Closed {
+                Effect::OfferWindow
+            } else {
+                Effect::RestoreWindow
+            });
         }
     }
 
@@ -259,7 +290,7 @@ impl Desktop {
             || self
                 .effects
                 .iter()
-                .any(|effect| matches!(effect, Effect::ShowWindow));
+                .any(|effect| matches!(effect, Effect::ShowWindow | Effect::OfferWindow));
 
         if !is_away || is_coming || !self.config.behavior.show_notifications {
             return false;

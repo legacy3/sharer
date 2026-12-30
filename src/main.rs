@@ -27,7 +27,10 @@ mod ui;
 #[cfg(feature = "desktop")]
 mod update;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser as _;
@@ -39,7 +42,7 @@ use sharer::{
     history::HistoryEntry,
     presentation::safe_text,
     proxy::preferred_upload_route,
-    storage::{PlatformStorage, config_directory},
+    storage::{PlatformStorage, capture_directory_needs_default, config_directory},
     upload::{
         UploadClient, UploadPayload, UploadTarget, UploaderKind, is_upload_unanswered,
         validate_uploader_url,
@@ -195,8 +198,7 @@ fn run_headless(cli: &Cli, output: &mut impl std::io::Write) -> Result<()> {
         "--time is only supported by the Custom uploader"
     );
 
-    let lifetime = cli.time.unwrap_or(config.lifetime_seconds);
-    let mut payload = if let Some(path) = &cli.file {
+    let payload = if let Some(path) = &cli.file {
         UploadPayload::from_path(path)?
     } else if cli.clipboard {
         clipboard::read_payload()?
@@ -206,8 +208,21 @@ fn run_headless(cli: &Cli, output: &mut impl std::io::Write) -> Result<()> {
         bail!("no headless upload source was selected");
     };
 
+    send(cli, &storage, &config, &target, payload, output)
+}
+
+/// Upload what a command has captured or found, and record it.
+fn send(
+    cli: &Cli,
+    storage: &PlatformStorage,
+    config: &AppConfig,
+    target: &UploadTarget,
+    mut payload: UploadPayload,
+    output: &mut impl std::io::Write,
+) -> Result<()> {
+    let lifetime = cli.time.unwrap_or(config.lifetime_seconds);
     let refuges = refuges(&config_directory()?);
-    let mut saved = if cli.screenshot && config.behavior.save_captures {
+    let saved = if cli.screenshot && config.behavior.save_captures {
         save_screenshot(&mut payload, &config.capture_directory, &refuges)
     } else {
         None
@@ -219,9 +234,19 @@ fn run_headless(cli: &Cli, output: &mut impl std::io::Write) -> Result<()> {
         )?;
     }
 
-    let mut filename = payload.filename.clone();
+    let filename = payload.filename.clone();
     let size_bytes = payload.len();
+    // The first record follows the file at once: later, another capture can have its name.
+    // The upload goes on without it, and is recorded at its end then.
+    let first_record = |filename: &str, path: &Path| {
+        let mut entry = HistoryEntry::local(filename.to_owned(), size_bytes, path);
+
+        entry.id = storage.insert_new_capture(&entry).unwrap_or_default();
+        entry
+    };
+    let mut screenshot = saved.as_deref().map(|path| first_record(&filename, path));
     // Nothing on this computer has it, so it has to outlive an upload that fails.
+    // A signal ends the process without coming back here, as the README says.
     let only_copy = (cli.screenshot && saved.is_none())
         .then(|| payload.share())
         .flatten();
@@ -235,31 +260,42 @@ fn run_headless(cli: &Cli, output: &mut impl std::io::Write) -> Result<()> {
     let receipt = (|| -> Result<_> {
         let route = preferred_upload_route(cli.require_tor || config.privacy.require_tor)?;
 
-        UploadClient::for_target(&target, &route)?.upload(payload, lifetime)
+        UploadClient::for_target(target, &route)?.upload(payload, lifetime)
     })();
-    let record = |entry: &HistoryEntry| storage.insert_history(entry).map(|_id| ());
     let entry = match receipt {
         Ok(receipt) => HistoryEntry {
             filename,
+            size_bytes,
             ..HistoryEntry::from_receipt(receipt, saved.as_deref())
         },
 
         Err(error) => {
-            if let Some(mut screenshot) = only_copy {
-                saved = keep(&mut screenshot, &refuges, UploadPayload::move_generated).path;
-                filename = screenshot.filename;
+            if let Some(mut capture) = only_copy {
+                let kept = keep(&mut capture, &refuges, UploadPayload::move_generated);
+
+                screenshot = tell_refusal(kept).map(|path| first_record(&capture.filename, &path));
             }
 
-            let entry = saved.map(|path| HistoryEntry::local(filename, size_bytes, &path));
+            return Err(failed_upload(error, screenshot, |entry| {
+                // The first record says all that there is to say about an ordinary failure.
+                if entry.id != 0 && !entry.is_unanswered() {
+                    return Ok(());
+                }
 
-            return Err(failed_upload(error, entry, record));
+                storage.complete_history_upload(entry, &mut entry.clone())
+            }));
         }
     };
 
-    persist_and_write_upload_result(output, &entry, record)?;
+    persist_and_write_upload_result(output, &entry, |entry| match &screenshot {
+        Some(first) => storage.complete_history_upload(first, &mut entry.clone()),
+        None => storage.insert_history(entry).map(drop),
+    })?;
 
-    if !cli.no_copy {
-        let _ = clipboard::copy_link(&entry.link);
+    if !cli.no_copy
+        && let Err(error) = clipboard::copy_link(&entry.link)
+    {
+        remark(&format!("The link could not be copied: {error:#}"));
     }
 
     Ok(())
@@ -307,13 +343,18 @@ fn save_screenshot(
     chosen: &str,
     refuges: &[PathBuf],
 ) -> Option<PathBuf> {
-    let chosen = (!chosen.trim().is_empty()).then(|| PathBuf::from(chosen));
-    let Kept { path, refusal } = keep(
+    // The first refuge is the default folder. It takes the place of a folder without a full path.
+    let chosen = (!capture_directory_needs_default(chosen)).then(|| PathBuf::from(chosen.trim()));
+
+    tell_refusal(keep(
         screenshot,
         chosen.iter().chain(refuges),
         UploadPayload::save_generated_copy,
-    );
+    ))
+}
 
+/// Say why a folder has not taken the screenshot. Returns where it is.
+fn tell_refusal(Kept { path, refusal }: Kept) -> Option<PathBuf> {
     if let Some(error) = refusal {
         let place = path
             .as_ref()
@@ -350,14 +391,12 @@ fn failed_upload(
 
     let place = &entry.local_path;
 
+    // Somebody can have taken the file or its record away meanwhile.
     error.context(if record(&entry).is_ok() {
-        format!(
-            "the screenshot is saved at {place} and recorded in the upload history, but the \
-             upload failed"
-        )
+        format!("the screenshot was saved at {place}, but the upload failed")
     } else {
         format!(
-            "the screenshot is saved at {place}, but it could not be recorded in the upload \
+            "the screenshot was saved at {place}, but it could not be recorded in the upload \
              history, and the upload failed"
         )
     })
@@ -532,7 +571,7 @@ mod tests {
             ..AppConfig::default()
         };
         let imgur = Cli::try_parse_from(["ShareR", "--uploader", "imgur"]).unwrap();
-        let uguu = Cli::try_parse_from(["ShareR", "--uploader", "uguu"]).unwrap();
+        let litterbox = Cli::try_parse_from(["ShareR", "--uploader", "litterbox"]).unwrap();
 
         assert_eq!(
             upload_target_for_command(&imgur, &config)
@@ -541,7 +580,7 @@ mod tests {
             "imgur-secret"
         );
         assert_eq!(
-            upload_target_for_command(&uguu, &config)
+            upload_target_for_command(&litterbox, &config)
                 .unwrap()
                 .credential,
             ""
@@ -633,15 +672,15 @@ mod tests {
         assert_eq!(entry.link, "");
         assert_eq!(
             format!("{error:#}"),
-            "the screenshot is saved at /x/capture.png and recorded in the upload history, but \
-             the upload failed: the host does not answer"
+            "the screenshot was saved at /x/capture.png, but the upload failed: the host does not \
+             answer"
         );
 
         let error = failed_upload(refused(), Some(screenshot()), |_| anyhow::bail!("secret"));
 
         assert_eq!(
             format!("{error:#}"),
-            "the screenshot is saved at /x/capture.png, but it could not be recorded in the \
+            "the screenshot was saved at /x/capture.png, but it could not be recorded in the \
              upload history, and the upload failed: the host does not answer"
         );
 
@@ -651,6 +690,36 @@ mod tests {
             format!("{error:#}"),
             "upload failed: the host does not answer"
         );
+    }
+
+    /// It would end up wherever the command runs, and the history could not find it later.
+    #[test]
+    fn a_screenshot_never_goes_into_a_folder_without_a_full_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let refuge = directory.path().join("refuge");
+        let relative = "folder-of-a-test-for-screenshots";
+        let chosen = directory.path().join("chosen").display().to_string();
+
+        for (folder, expected) in [
+            ("", "refuge"),
+            ("  ", "refuge"),
+            (relative, "refuge"),
+            (&chosen, "chosen"),
+            (&format!(" {chosen} "), "chosen"),
+        ] {
+            let mut payload =
+                UploadPayload::from_bytes(vec![1, 2, 3], "a.png".into(), "image/png".into());
+            let saved = save_screenshot(&mut payload, folder, std::slice::from_ref(&refuge));
+
+            assert!(
+                saved
+                    .as_ref()
+                    .is_some_and(|path| path.starts_with(directory.path().join(expected))),
+                "{folder:?}: {saved:?}"
+            );
+        }
+
+        assert!(!Path::new(relative).exists());
     }
 
     #[test]

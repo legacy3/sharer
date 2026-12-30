@@ -1,6 +1,9 @@
 //! Paginated history: loading, searching, and row actions with stable identities.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result};
 use cap_std::{ambient_authority, fs::Dir};
@@ -12,7 +15,7 @@ use sharer::{
 };
 
 use super::{
-    desktop::Desktop,
+    desktop::{Desktop, LOCK_WAIT},
     launch::Opening,
     picture_file::Stamp,
     state::{
@@ -37,6 +40,11 @@ pub(crate) const FILE_NOT_FOUND: &str = "The file no longer exists: it was moved
 /// Its file is being read, and its record is about to receive the link.
 pub(crate) const RECORD_IS_SENT: &str = "Wait until the upload is finished, or cancel it first";
 
+/// How long another program may write before a deleted file keeps its records.
+///
+/// Another click could not make up for that, because the file is gone.
+const CLEANUP_WAIT: Duration = Duration::from_secs(5);
+
 /// Identity of a row on screen. It expires as soon as another page is requested.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub(crate) struct RowToken {
@@ -52,6 +60,8 @@ pub(crate) struct HistoryRow {
     pub filename: SharedString,
     /// The size of the file as it is now. Only without a file it is that of the record.
     pub size_bytes: u64,
+    /// The size in the record, whatever has become of the file.
+    pub recorded_bytes: u64,
     pub size: SharedString,
     pub expires: SharedString,
     /// Unix seconds, if the host has promised an end.
@@ -474,20 +484,30 @@ impl Desktop {
         });
     }
 
-    /// A job has changed this record. Its row tells that before the page is loaded again.
+    /// This record was stored. The rows tell that before the page is loaded again.
     ///
-    /// Otherwise it would offer for a moment what has just been done.
-    pub(super) fn renew_row(&mut self, entry: &HistoryEntry) {
+    /// Otherwise they would offer for a moment what has just been done.
+    /// `original` is what was known about the file before.
+    /// The first record of a capture takes the path from older ones, as in the storage.
+    pub(super) fn renew_rows(&mut self, entry: &HistoryEntry, original: Option<&HistoryEntry>) {
+        let path = Path::new(&entry.local_path);
+
+        match original {
+            None => self.forget_path(path, i64::MAX),
+            // It comes late, so another record of the same capture can have the path as well.
+            Some(original) if original.id == 0 => self.forget_path(path, entry.created_at),
+            Some(_) => {}
+        }
+
         let history = &mut self.state.history;
         let stamp = history.stamps.get(&entry.id);
+        let rows = history.rows.iter_mut().chain(&mut history.recent);
 
-        for row in history.rows.iter_mut().chain(&mut history.recent) {
-            if row.token.entry_id == entry.id {
-                *row = HistoryRow {
-                    file: row.file,
-                    ..row_from_entry(entry, stamp, row.token.generation)
-                };
-            }
+        for row in rows.filter(|row| row.token.entry_id == entry.id) {
+            *row = HistoryRow {
+                file: row.file,
+                ..row_from_entry(entry, stamp, row.token.generation)
+            };
         }
     }
 
@@ -563,34 +583,36 @@ impl Desktop {
         let _ = self.follow_history();
     }
 
+    /// Take a file out of the rows from before `end`, as in the storage.
+    fn forget_path(&mut self, path: &Path, end: i64) {
+        let history = &mut self.state.history;
+        let rows = history.rows.iter_mut().chain(&mut history.recent);
+
+        for row in rows.filter(|row| row.created_at < end && Path::new(&row.local_path) == path) {
+            row.local_path.clear();
+            row.file = LocalFile::default();
+        }
+    }
+
     /// The file is deleted, as the user wanted. Its records must not claim it any longer.
     ///
     /// The list shows at once what is left of them.
     /// Nothing may say in between that a file cannot be found, because it was never lost.
     fn local_file_deleted(&mut self, path: &Path) {
+        let _ = self.storage.set_lock_wait_timeout(CLEANUP_WAIT);
         let cleanup = self.storage.forget_deleted_file(&path.to_string_lossy());
+        let _ = self.storage.set_lock_wait_timeout(LOCK_WAIT);
 
         if let Ok(removed) = &cleanup {
             for id in removed {
                 self.history_entry_removed(*id);
             }
 
-            self.forget_path(path);
+            self.forget_path(path, i64::MAX);
         }
 
         self.withdraw_file(path);
         self.finish_local_deletion(cleanup.map(drop));
-    }
-
-    /// Take a file out of the rows, as out of the stored records.
-    fn forget_path(&mut self, path: &Path) {
-        let history = &mut self.state.history;
-        let rows = history.rows.iter_mut().chain(&mut history.recent);
-
-        for row in rows.filter(|row| Path::new(&row.local_path) == path) {
-            row.local_path.clear();
-            row.file = LocalFile::default();
-        }
     }
 
     /// The request that is shown, or the one that is still on its way.
@@ -847,6 +869,7 @@ fn row_from_entry(entry: &HistoryEntry, stamp: Option<&Stamp>, generation: u64) 
         created_at: entry.created_at,
         filename: display_name(&entry.filename),
         size_bytes,
+        recorded_bytes: entry.size_bytes,
         size: format_size(size_bytes).into(),
         expires: if entry.expires_at.is_empty() {
             if entry.link.is_empty() {
@@ -867,7 +890,7 @@ fn row_from_entry(entry: &HistoryEntry, stamp: Option<&Stamp>, generation: u64) 
 }
 
 /// Older versions have recorded files from the clipboard without a name.
-fn display_name(filename: &str) -> SharedString {
+pub(super) fn display_name(filename: &str) -> SharedString {
     if filename.trim().is_empty() {
         UNNAMED.into()
     } else {

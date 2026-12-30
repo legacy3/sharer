@@ -25,11 +25,17 @@ pub(crate) const CAPTURE_OUTPUT_REQUIRED: &str = by_system(
     "Save captures on this Mac, upload them, or both.",
     "Save captures on this PC, upload them, or both.",
 );
-const ACCESS_REQUIRED: &str = "Allow ShareR under Privacy & Security, Screen Recording. \
-     Then quit ShareR and start it again.";
+/// macOS can take an update for another program. The switch is still on then, but does nothing.
+/// Without an entry in the list, macOS asks again only for a capture.
+///
+/// The slip has room for three lines of this.
+pub(crate) const ACCESS_REQUIRED: &str = "Allow ShareR under Privacy & Security, Screen \
+     Recording. Then quit ShareR and start it again. If it is already allowed there, quit it, \
+     remove it from the list, start it, and capture again.";
 pub(super) const WORKER_STOPPED: &str = "The background worker has stopped. Restart ShareR.";
 /// The button has named another host than the one that would get the file now.
 pub(super) const HOST_CHANGED: &str = "The upload host has changed. Start the upload again.";
+const DIALOG_IS_OPEN: &str = "The file dialog is already open. It may be behind another window.";
 /// Somebody has agreed to an upload that would be another one now.
 const OPTIONS_CHANGED: &str = "The upload settings have changed. Start the upload again.";
 
@@ -172,29 +178,45 @@ impl Desktop {
         self.queue_upload(JobSource::Clipboard);
     }
 
+    /// Let the user choose a file to upload, in one dialog at a time.
     pub(crate) fn choose_file(&mut self) {
-        if self.can_start_job() {
-            let host = Box::new(self.config.upload_target());
-
-            self.request(Effect::PickUploadFile(host));
+        if !self.can_start_job() {
+            return;
         }
+
+        // The dialog does not block, so the tray can ask for it again.
+        if std::mem::replace(&mut self.pending.file_dialog, true) {
+            return self.notify(NoticeArea::Application, DIALOG_IS_OPEN, true);
+        }
+
+        let host = Box::new(self.config.upload_target());
+
+        self.request(Effect::PickUploadFile(host));
     }
 
-    /// The desktop could not even ask for a file.
-    pub(crate) fn no_file_dialog(&mut self) {
-        self.notify(
-            NoticeArea::Application,
-            "No file dialog is available. Install xdg-desktop-portal, or drop the file here.",
-            true,
-        );
-    }
+    /// The dialog has given a file, was canceled, or could not even open.
+    ///
+    /// The file is not uploaded if another host than `host` was chosen meanwhile.
+    pub(crate) fn file_chosen(&mut self, chosen: Result<Option<PathBuf>>, host: &UploadTarget) {
+        self.pending.file_dialog = false;
+        self.state
+            .notice
+            .take_if(|notice| notice.text == DIALOG_IS_OPEN);
 
-    /// Upload what the dialog has given, unless another host than `host` was chosen meanwhile.
-    pub(crate) fn upload_chosen_file(&mut self, path: PathBuf, host: &UploadTarget) {
-        if self.config.upload_target().is_same_host(host) {
-            self.upload_file(path);
-        } else {
-            self.notify(NoticeArea::Application, HOST_CHANGED, true);
+        match chosen {
+            Ok(Some(path)) if self.config.upload_target().is_same_host(host) => {
+                self.upload_file(path);
+            }
+
+            Ok(Some(_)) => self.notify(NoticeArea::Application, HOST_CHANGED, true),
+
+            Ok(None) => {}
+
+            Err(_) => self.notify(
+                NoticeArea::Application,
+                "No file dialog is available. Install xdg-desktop-portal, or drop the file here.",
+                true,
+            ),
         }
     }
 
@@ -405,9 +427,16 @@ pub(super) fn capture_upload_options(config: &AppConfig) -> Result<Option<Upload
 pub(crate) fn upload_options(config: &AppConfig) -> Result<UploadOptions> {
     validate_lifetime(config.lifetime_seconds)?;
 
+    let uploader = settings::upload_target(config);
+    let uploader = if config.uploader_kind.is_available() {
+        uploader.context("Finish setting up the upload host in Settings")?
+    } else {
+        // There is nothing to finish for a host that has closed, and the error names the way on.
+        uploader?
+    };
+
     Ok(UploadOptions {
-        uploader: settings::upload_target(config)
-            .context("Finish setting up the upload host in Settings")?,
+        uploader,
         lifetime_seconds: config.lifetime_seconds,
         require_tor: config.privacy.require_tor,
         copy_link: config.behavior.copy_link_after_upload,

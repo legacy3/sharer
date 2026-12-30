@@ -1,7 +1,10 @@
 //! A copied text goes out only after somebody has seen it, because it can be a password.
 
 use super::*;
-use crate::app::state::{ConfirmedAction, StatusKind, WindowPresence};
+use crate::app::{
+    job::unseen,
+    state::{ConfirmedAction, StatusKind, WindowPresence},
+};
 
 const TEXT: &str = "Meeting notes\n\n1. Costs\n2. Dates";
 const LINK: &str = r#"{"data":{"originalName":"clipboard.txt","size":32,"link":"https://public.example/text","deleteLink":"","expiresAt":""}}"#;
@@ -18,22 +21,22 @@ fn copied_text(endpoint: String) -> Fixture {
 fn read_text(fixture: &mut Fixture) {
     fixture.desktop.upload_clipboard();
     assert_eq!(fixture.desktop.state.work, Work::ReadingClipboard);
-    assert!(matches!(
-        fixture.jobs.try_recv().unwrap().source,
-        JobSource::Clipboard
-    ));
+    let job = fixture.jobs.try_recv().unwrap();
+
+    assert!(matches!(job.source, JobSource::Clipboard));
 
     let text = UploadPayload::from_bytes(
         TEXT.into(),
         "clipboard.txt".to_owned(),
         "text/plain; charset=utf-8".to_owned(),
     );
+    let failure = unseen(text, job.upload.as_ref());
 
     finish_job(
         &mut fixture.desktop,
         JobResult::Error {
-            failure: Failure::new(FailureStage::Unseen, "nobody reads this"),
-            payload: Some(Box::new(text)),
+            failure: failure.failure,
+            payload: failure.payload,
         },
     );
 }
@@ -68,6 +71,36 @@ fn a_copied_text_is_shown_before_it_is_sent_and_stays_with_its_link() {
 
     assert_eq!(latest.receipt.link, "https://public.example/text");
     assert_eq!(latest.excerpt.as_ref().unwrap().text(), TEXT);
+}
+
+/// The text is still on the clipboard, so another host is all that is missing.
+#[test]
+fn a_host_that_takes_no_text_refuses_it_without_a_question() {
+    let mut fixture = Fixture::with_config(|config| config.uploader_kind = UploaderKind::ImgFish);
+
+    read_text(&mut fixture);
+    let desktop = &mut fixture.desktop;
+
+    assert!(desktop.state.confirmation.is_none());
+    assert!(!desktop.state.work.is_busy());
+    assert_eq!(desktop.state.status.headline, "Upload failed");
+    assert_eq!(
+        desktop.state.status.detail,
+        "only images, videos, and sound in common formats can go to img.fish; choose another host \
+         for this file format"
+    );
+
+    let mut next = desktop.config().clone();
+
+    use_custom_uploader(&mut next, "http://127.0.0.1:9/".to_owned());
+    desktop.apply_settings(next).unwrap();
+    read_text(&mut fixture);
+    let question = fixture.desktop.state.confirmation.as_ref().unwrap();
+
+    assert!(matches!(
+        question.action,
+        ConfirmedAction::UploadText { .. }
+    ));
 }
 
 /// Settings that waited for a slow drive can be saved while the question is on screen.

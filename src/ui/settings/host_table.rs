@@ -43,9 +43,9 @@ use crate::ui::{
 
 /// In the order of the table.
 pub(super) const HOSTS: [UploaderKind; WITHOUT_ACCOUNT.len() + WITH_CONNECTION.len()] = [
-    UploaderKind::Uguu,
-    UploaderKind::Litterbox,
+    UploaderKind::ImgFish,
     UploaderKind::Catbox,
+    UploaderKind::Litterbox,
     UploaderKind::Imgur,
     UploaderKind::Pixeldrain,
     UploaderKind::Sul,
@@ -354,6 +354,7 @@ fn note(kind: UploaderKind, host: &Facts, connection: &Connection<'_>) -> &'stat
         Some(HostField::Address) if connection.has(HostField::Address) => "Check the address",
         Some(HostField::HeaderName) if kind == UploaderKind::Custom => "Check the header name",
         Some(HostField::HeaderValue) => "Check the header value",
+        Some(HostField::ImgurKey) if connection.has(HostField::ImgurKey) => "Check the client ID",
         _ => host.note,
     }
 }
@@ -362,7 +363,7 @@ fn note(kind: UploaderKind, host: &Facts, connection: &Connection<'_>) -> &'stat
 ///
 /// The own server only gets a wish, and the others count from the last view.
 pub(super) const fn has_fixed_time(kind: UploaderKind) -> bool {
-    matches!(kind, UploaderKind::Uguu | UploaderKind::Litterbox)
+    matches!(kind, UploaderKind::Litterbox)
 }
 
 /// When a link of this length would end: "until 15:06 if uploaded now".

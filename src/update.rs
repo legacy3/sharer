@@ -6,7 +6,10 @@ use anyhow::{Context as _, Result};
 use reqwest::{StatusCode, blocking::Client, header};
 use semver::Version;
 use serde::Deserialize;
-use sharer::{proxy::TorProxy, upload::ensure_tls_provider};
+use sharer::{
+    proxy::{TorProxy, windows_https_proxy},
+    upload::ensure_tls_provider,
+};
 use url::Url;
 
 const MAX_RELEASE_RESPONSE_BYTES: usize = 64 * 1024;
@@ -69,10 +72,13 @@ fn newer_release(proxy_url: Option<&str>) -> Result<Option<UpdateInfo>> {
         .timeout(Duration::from_secs(8))
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none());
-    let builder = if let Some(proxy) = proxy_url {
-        builder.proxy(reqwest::Proxy::all(proxy).context("invalid proxy URL")?)
-    } else {
-        builder
+    let proxy = match proxy_url {
+        Some(proxy) => Some(reqwest::Proxy::all(proxy).context("invalid proxy URL")?),
+        None => windows_https_proxy(endpoint.as_str()),
+    };
+    let builder = match proxy {
+        Some(proxy) => builder.proxy(proxy),
+        None => builder,
     };
     let client = builder.build().context("failed to create update client")?;
     let response = client

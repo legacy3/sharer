@@ -1,7 +1,12 @@
-//! The software driver, the X server, and what the window manager makes of a hidden window.
+//! The software driver, the displays of a Wayland compositor, the X server, and what the window
+//! manager makes of a hidden window.
+
+mod screen;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use gpui_kit::DisplayId;
+use image::RgbaImage;
 use x11rb::protocol::{
     Event,
     xproto::{
@@ -15,6 +20,9 @@ use super::*;
 const ICONIC_STATE: u32 = 3;
 
 /// Reach the X server, and keep the other tests from moving the focus and the windows meanwhile.
+///
+/// What a test changes for the whole display it takes back with `sync` and not with `flush`.
+/// Otherwise the X server can answer the next test first.
 ///
 /// The guard knows whether the window manager was seen at work.
 fn connect() -> (MutexGuard<'static, bool>, Rc<X11>) {
@@ -33,6 +41,10 @@ fn connect() -> (MutexGuard<'static, bool>, Rc<X11>) {
 
     *alone = *alone || has_window_manager(&x11);
     assert!(*alone, "no window manager is running");
+    // The frame around a window of the test before can stay for a moment and cover what comes next.
+    wait_until("empty", || {
+        x11.stacking().is_ok_and(|windows| windows.is_empty())
+    });
 
     (alone, x11)
 }
@@ -171,6 +183,52 @@ fn the_software_driver_of_the_running_architecture_is_preferred() {
     }
 }
 
+/// A display of a compositor that gives no names.
+#[derive(Debug)]
+struct Nameless(u64);
+
+impl PlatformDisplay for Nameless {
+    fn id(&self) -> DisplayId {
+        DisplayId::new(self.0)
+    }
+
+    fn uuid(&self) -> Result<Uuid> {
+        anyhow::bail!("it has no name")
+    }
+
+    fn bounds(&self) -> Bounds<Pixels> {
+        Bounds::default()
+    }
+
+    fn refresh_interval(&self) -> Option<Duration> {
+        None
+    }
+}
+
+fn nameless<const COUNT: usize>(ids: [u64; COUNT]) -> [Rc<dyn PlatformDisplay>; COUNT] {
+    ids.map(|id| Rc::new(Nameless(id)) as Rc<dyn PlatformDisplay>)
+}
+
+#[test]
+fn a_display_without_a_name_is_found_by_its_number() {
+    // The interface can list them in another order than the compositor.
+    let displays = nameless([9, 4]);
+    let found = |number| numbered(&displays, number).map(|display| u64::from(display.id()));
+
+    assert_eq!([0, 1, 2].map(found), [Some(4), Some(9), None]);
+}
+
+#[test]
+fn a_slip_never_goes_to_a_display_that_gave_no_picture() {
+    let displays = nameless([4, 9]);
+    // This is the first one. The other one is switched off.
+    let screens = [CapturedScreen::from_preview(RgbaImage::new(2, 1), (0, 0))];
+    let beside = |recorded| frame::another(DisplayId::new(recorded), &screens, &displays);
+
+    assert_eq!(beside(4), None);
+    assert_eq!(beside(9), Some(DisplayId::new(4)));
+}
+
 #[test]
 fn another_attempt_repeats_the_first_action_only_if_it_has_not_happened() {
     let repeated =
@@ -272,6 +330,18 @@ fn a_hidden_window_leaves_no_fading_picture_and_comes_back_opaque() {
     }
 }
 
+/// Nobody can hide it before it closes, so `KWin` has to know that before.
+#[test]
+#[ignore = "requires an X server with a window manager"]
+fn a_slip_asks_for_no_animation_at_its_end() {
+    let (_alone, x11) = connect();
+    let slip = open_window(&x11);
+
+    wait_until("shown", || slip.is_on_screen());
+    slip.float(false);
+    assert_eq!(x11.number(slip.id, WITHOUT_ANIMATION), Some(1));
+}
+
 /// The picture of a region flies to this place, while the window is on its way back there.
 #[test]
 #[ignore = "requires an X server with a window manager"]
@@ -335,14 +405,19 @@ fn a_window_that_filled_the_screen_remembers_its_smaller_place() {
 
 /// Three windows on top of each other, the first one at the bottom.
 fn pile(x11: &Rc<X11>) -> [NativeWindow; 3] {
-    [(); 3].map(|()| {
+    let windows = [(); 3].map(|()| {
         let window = open_window(x11);
 
-        wait_until("shown", || {
-            window.is_on_screen() && x11.stacking().unwrap().last() == Some(&window.id)
-        });
+        wait_until("shown", || window.is_on_screen() && is_listed(&window));
+        // Some window managers put a new window behind the one in use.
+        ask_window_manager(&window, "_NET_ACTIVE_WINDOW", [2, 0, 0, 0, 0]);
+        wait_until("in use", || window.has_keyboard() == Some(true));
         window
-    })
+    });
+    let ids = windows.each_ref().map(|window| window.id);
+
+    wait_until("in a pile", || order(&windows) == ids);
+    windows
 }
 
 /// The order of these windows among each other, from the lowest to the topmost.
@@ -429,6 +504,42 @@ fn a_window_that_comes_back_leaves_the_program_in_use_in_front() {
     }
 }
 
+/// Xfwm4 has no message for that, and puts every window in a frame.
+#[test]
+#[ignore = "requires an X server with a window manager"]
+fn a_window_goes_below_another_one_without_the_message_of_pagers() {
+    let (_alone, x11) = connect();
+    let windows = pile(&x11);
+    let [first, second, third] = windows.each_ref().map(|window| window.id);
+
+    x11.restack(third, first).unwrap();
+    wait_until("below", || order(&windows) == [third, first, second]);
+
+    // A program can end at any moment.
+    x11.connection.destroy_window(first).unwrap();
+    wait_until("gone", || !is_listed(&windows[0]));
+    x11.restack(second, first).unwrap();
+    x11.restack(first, second).unwrap();
+    assert_eq!(order(&windows), [third, second]);
+}
+
+#[test]
+#[ignore = "requires an X server with a window manager"]
+fn a_window_that_is_gone_does_not_keep_the_others_from_their_places() {
+    let (_alone, x11) = connect();
+    let windows = pile(&x11);
+    let [window, behind, gone] = windows.each_ref().map(|window| window.id);
+    let mut surroundings = Surroundings {
+        in_front: None,
+        behind: vec![behind, gone],
+    };
+
+    x11.connection.destroy_window(gone).unwrap();
+    wait_until("gone", || !is_listed(&windows[2]));
+    x11.stand_between(window, &mut surroundings).unwrap();
+    wait_until("behind", || order(&windows) == [behind, window]);
+}
+
 /// A shortcut grabs the keyboard, and the server tells that like a change of the focus.
 #[test]
 #[ignore = "requires an X server with a window manager"]
@@ -487,10 +598,41 @@ fn a_window_on_another_desktop_is_not_on_the_screen_until_it_is_brought_here() {
 
     ask_window_manager(&window, "_NET_WM_DESKTOP", [here + 1, 2, 0, 0, 0]);
     wait_until("gone", || !window.is_on_screen());
-    window.come_here();
+    window.come_here(false);
     wait_until("here", || {
         window.is_on_screen() && x11.desktop(window.id) == Some(here)
     });
+}
+
+/// A message from the program itself would only make the taskbar point at the window.
+#[test]
+#[ignore = "requires an X server with a window manager"]
+fn a_window_that_was_asked_for_comes_to_the_front() {
+    let (_alone, x11) = connect();
+    let windows = pile(&x11);
+    let [window, _, front] = &windows;
+
+    for is_minimized in [false, true] {
+        ask_window_manager(front, "_NET_ACTIVE_WINDOW", [2, 0, 0, 0, 0]);
+        wait_until("another one in use", || {
+            front.has_keyboard() == Some(true) && order(&windows).last() == Some(&front.id)
+        });
+
+        if is_minimized {
+            minimize(window);
+            wait_until("minimized", || !window.is_on_screen());
+        }
+
+        window.come_here(false);
+        std::thread::sleep(SETTLE_INTERVAL);
+        assert_eq!(front.has_keyboard(), Some(true));
+        window.come_here(true);
+        wait_until("in front", || {
+            window.is_on_screen()
+                && window.has_keyboard() == Some(true)
+                && order(&windows).last() == Some(&window.id)
+        });
+    }
 }
 
 /// A compositor in a window of an X11 desktop can have a display with the same place and size.

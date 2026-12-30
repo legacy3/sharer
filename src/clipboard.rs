@@ -13,7 +13,10 @@ use anyhow::{Context, Result, bail, ensure};
 use arboard::{Clipboard, ImageData};
 use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, RgbaImage};
 
-use crate::upload::{UploadPayload, web_link};
+use crate::{
+    color::to_srgb,
+    upload::{UploadPayload, web_link},
+};
 
 const UNREADABLE: &str = "it is damaged, or it is not an image";
 const NO_LONGER_THERE: &str = "it no longer exists";
@@ -226,7 +229,7 @@ fn copied_file(path: &Path) -> Result<UploadPayload> {
 /// What the clipboard has in one of its forms, if it has that one.
 ///
 /// An app often offers the same in several forms, so a broken one only counts as `failure`.
-/// While another app holds the clipboard, nobody knows what is in it.
+/// While another app holds the clipboard or does not answer, nobody knows what is in it.
 fn offered<T>(
     content: Result<T, arboard::Error>,
     failure: &mut Option<arboard::Error>,
@@ -238,6 +241,11 @@ fn offered<T>(
 
         Err(arboard::Error::ClipboardOccupied) => {
             bail!("{UNREAD}: another app is using it. Try again")
+        }
+
+        // It would not answer for the other forms either, and each of them takes as long.
+        Err(arboard::Error::TimedOut) => {
+            bail!("{UNREAD}: the app you copied from does not answer. Copy it again")
         }
 
         Err(error) => {
@@ -304,6 +312,11 @@ fn taken(result: Result<(), arboard::Error>) -> Result<()> {
     result.map_err(|error| match error {
         arboard::Error::ClipboardOccupied => {
             anyhow::anyhow!("another app is using the clipboard. Try again")
+        }
+
+        // An X server passes on 16 MiB. A photo that fills a large screen can have more.
+        arboard::Error::TooLarge => {
+            anyhow::anyhow!("it is too large for the clipboard. Use Copy file instead")
         }
 
         error => anyhow::Error::from(error).context("the clipboard did not take it"),
@@ -384,7 +397,9 @@ fn decode_source(source: ImageSource) -> Result<RgbaImage> {
     }
 }
 
-/// The pixels of an image the right way up.
+/// The pixels of an image the right way up, in sRGB.
+///
+/// The clipboard gets only the numbers, so the color profile of the file does not come along.
 ///
 /// The decoder names chunks and markers, which help nobody who wants to paste an image.
 fn decode_image(source: ImageReader<impl BufRead + Seek>) -> Result<RgbaImage> {
@@ -397,14 +412,18 @@ fn decode_image(source: ImageReader<impl BufRead + Seek>) -> Result<RgbaImage> {
     let Ok(mut decoder) = reader.into_decoder() else {
         bail!(UNREADABLE);
     };
+    let profile = decoder.icc_profile().ok().flatten();
     let orientation = decoder.orientation()?;
     let Ok(mut image) = DynamicImage::from_decoder(decoder) else {
         bail!(UNREADABLE);
     };
 
     image.apply_orientation(orientation);
+    let mut image = image.into_rgba8();
 
-    Ok(image.into_rgba8())
+    to_srgb(&mut image, profile.as_deref());
+
+    Ok(image)
 }
 
 fn put_image(image: RgbaImage) -> Result<()> {
@@ -422,6 +441,26 @@ mod tests {
     use image::ImageEncoder as _;
 
     use super::*;
+
+    #[test]
+    fn an_image_of_a_display_is_copied_in_srgb() {
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+        let profile = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+
+        encoder.set_icc_profile(profile).unwrap();
+        encoder
+            .write_image(&[234, 51, 35, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let image = decode_source(ImageSource::Content(bytes)).unwrap();
+        let [red, green, blue, alpha] = image.get_pixel(0, 0).0;
+
+        assert!(
+            red >= 253 && green <= 3 && blue <= 3,
+            "{red} {green} {blue}"
+        );
+        assert_eq!(alpha, 255);
+    }
 
     #[test]
     fn an_image_is_copied_the_right_way_up() {
@@ -528,6 +567,12 @@ mod tests {
         assert_eq!(
             error.unwrap_err().to_string(),
             "The clipboard could not be read: another app is using it. Try again"
+        );
+        let error = offered::<()>(Err(arboard::Error::TimedOut), &mut failure);
+
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "The clipboard could not be read: the app you copied from does not answer. Copy it again"
         );
         let error = taken(Err(arboard::Error::ClipboardOccupied));
 

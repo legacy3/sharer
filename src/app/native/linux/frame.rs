@@ -5,8 +5,8 @@ use std::rc::Rc;
 use anyhow::{Context as _, Result};
 use futures_util::future::join_all;
 use gpui_kit::{
-    App, AppContext as _, AsyncApp, Bounds, Context, DisplayId, IntoElement, Render, Styled as _,
-    Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, div,
+    App, AppContext as _, AsyncApp, Bounds, Context, DisplayId, IntoElement, PlatformDisplay,
+    Render, Styled as _, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, div,
     layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
     point, px, rgb, size,
 };
@@ -35,7 +35,8 @@ pub(in crate::app) struct RecordingFrame(Line);
 #[derive(Debug)]
 enum Line {
     X11(Rc<X11>, Vec<u32>),
-    Wayland(Scene, Vec<WindowHandle<Bar>>),
+    /// With another display that showed something as well, if there is one.
+    Wayland(Scene, Option<DisplayId>, Vec<WindowHandle<Bar>>),
 }
 
 /// A recorded region on its display, in the units that Wayland places windows with.
@@ -66,6 +67,7 @@ impl Native {
         }
 
         let scene = cx.update(|cx| Scene::find(screens, screen, region, cx))?;
+        let other = cx.update(|cx| another(scene.display, screens, &cx.displays()));
         let (width, height) = scene.extent;
         let room = Room {
             display: PhysicalBounds {
@@ -77,7 +79,8 @@ impl Native {
             scale: 1.,
             is_left_out: false,
         };
-        let opening = bars(scene.region, room).into_iter().map(|bar| {
+        let pixels = screens.get(screen)?.selector_dimensions();
+        let opening = bars(clearing(scene, pixels), room).into_iter().map(|bar| {
             cx.update(|cx| {
                 cx.open_window(bar_options(bar, scene.display), |window, cx| {
                     window.set_input_region(Some(&[]));
@@ -88,7 +91,7 @@ impl Native {
         });
         let windows = join_all(opening).await.into_iter().flatten().collect();
 
-        Some(RecordingFrame(Line::Wayland(scene, windows)))
+        Some(RecordingFrame(Line::Wayland(scene, other, windows)))
     }
 }
 
@@ -100,7 +103,7 @@ impl Scene {
         cx: &App,
     ) -> Option<Self> {
         let captured = screens.get(screen)?;
-        let display = display_of(captured, screen, &cx.displays())?.id();
+        let display = display_of(captured, &cx.displays())?.id();
         let [x, y, width, height] = captured.region_in_units(region)?;
 
         Some(Self {
@@ -117,11 +120,45 @@ impl Scene {
     }
 }
 
+/// Find a display besides this one that gave a picture. One that is switched off gave none.
+pub(super) fn another(
+    recorded: DisplayId,
+    screens: &[CapturedScreen],
+    displays: &[Rc<dyn PlatformDisplay>],
+) -> Option<DisplayId> {
+    screens
+        .iter()
+        .filter_map(|screen| Some(display_of(screen, displays)?.id()))
+        .find(|display| *display != recorded)
+}
+
+/// What the line leaves free on a display of so many pixels.
+///
+/// A unit can stand for a part of a pixel, and the compositor rounds the edge of a bar then.
+/// So that edge can lie inside the region, and the recording would show it.
+fn clearing(scene: Scene, (width, height): (u32, u32)) -> PhysicalBounds {
+    let (across, down) = scene.extent;
+
+    if width.is_multiple_of(across) && height.is_multiple_of(down) {
+        scene.region
+    } else {
+        scene.region.dilate(1)
+    }
+}
+
 impl RecordingFrame {
     /// What is recorded, or `None` on X11, where windows are placed on the whole desktop.
     pub(super) const fn scene(&self) -> Option<Scene> {
         match &self.0 {
-            Line::Wayland(scene, _) => Some(*scene),
+            Line::Wayland(scene, ..) => Some(*scene),
+            Line::X11(..) => None,
+        }
+    }
+
+    /// Another display on which something can be seen. One that is switched off is none.
+    pub(super) const fn other_display(&self) -> Option<DisplayId> {
+        match &self.0 {
+            Line::Wayland(_, other, _) => *other,
             Line::X11(..) => None,
         }
     }
@@ -136,7 +173,7 @@ impl RecordingFrame {
                 let _ = x11.connection.flush();
             }
 
-            Line::Wayland(_, windows) => {
+            Line::Wayland(.., windows) => {
                 for window in windows {
                     let _ = window.update(cx, |_, window, _| window.remove_window());
                 }
@@ -264,5 +301,116 @@ fn bar_options(bar: PhysicalBounds, display: DisplayId) -> WindowOptions {
         }),
         focus: false,
         ..overlay_options()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "driver")]
+    use {gpui_kit::TestAppContext, sharer::capture::NormalizedRegion};
+
+    use super::*;
+
+    const fn area(x: i32, y: i32, width: u32, height: u32) -> PhysicalBounds {
+        PhysicalBounds {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn line_around(
+        region: PhysicalBounds,
+        extent: (u32, u32),
+        pixels: (u32, u32),
+    ) -> Vec<PhysicalBounds> {
+        let scene = Scene {
+            display: DisplayId::new(1),
+            extent,
+            region,
+        };
+        let room = Room {
+            display: area(0, 0, extent.0, extent.1),
+            scale: 1.,
+            is_left_out: false,
+        };
+
+        bars(clearing(scene, pixels), room)
+    }
+
+    #[test]
+    fn the_line_keeps_away_from_a_region_whose_edges_are_no_whole_pixels() {
+        let region = area(100, 100, 400, 300);
+        let touching = [
+            area(97, 97, 406, 3),
+            area(97, 400, 406, 3),
+            area(97, 100, 3, 300),
+            area(500, 100, 3, 300),
+        ];
+        let apart = [
+            area(96, 96, 408, 3),
+            area(96, 401, 408, 3),
+            area(96, 99, 3, 302),
+            area(501, 99, 3, 302),
+        ];
+
+        for (extent, pixels, expected) in [
+            ((1280, 800), (1280, 800), touching),
+            ((640, 512), (1280, 1024), touching),
+            // 1.1, 1.25, 1.5, and 1.75
+            ((1164, 727), (1280, 800), apart),
+            ((1024, 640), (1280, 800), apart),
+            ((1280, 720), (1920, 1080), apart),
+            ((1097, 617), (1920, 1080), apart),
+            // The other axis may come out even.
+            ((640, 640), (1280, 800), apart),
+            ((1024, 800), (1280, 800), apart),
+        ] {
+            assert_eq!(
+                line_around(region, extent, pixels),
+                expected,
+                "{pixels:?} pixels in {extent:?} units"
+            );
+        }
+    }
+
+    #[cfg(feature = "driver")]
+    #[gpui_kit::test]
+    fn a_slip_goes_to_no_display_that_is_unplugged_by_now(cx: &mut TestAppContext) {
+        let screen = CapturedScreen::from_preview(image::RgbaImage::new(1600, 1000), (0, 0));
+        let whole = NormalizedRegion::new([0., 0., 1., 1.]);
+        let region = screen.desktop_region(whole).unwrap();
+        let other = DisplayId::new(700);
+        let scene = Scene {
+            display: cx.update(|cx| cx.displays()[0].id()),
+            extent: (1600, 1000),
+            region: region.into(),
+        };
+        let frame = RecordingFrame(Line::Wayland(scene, Some(other), Vec::new()));
+        let place = |cx: &mut TestAppContext| {
+            let card = size(px(400.), px(134.));
+            let native = Native { x11: None };
+
+            cx.update(|cx| native.slip_beside(card, region, Some(&frame), cx))
+                .map(|options| options.display_id)
+        };
+
+        cx.simulate_display_added(other, None);
+        assert_eq!(place(cx), Some(Some(other)));
+        cx.simulate_display_removed(other);
+        assert_eq!(place(cx), None);
+    }
+
+    #[test]
+    fn the_line_ends_where_the_display_does() {
+        let (extent, pixels) = ((1024, 640), (1280, 800));
+
+        assert_eq!(line_around(area(0, 0, 1024, 640), extent, pixels), []);
+        // Two units are left on the left side, and one of them stays free.
+        assert_eq!(
+            line_around(area(2, 0, 1021, 640), extent, pixels),
+            [area(0, 0, 1, 640)]
+        );
     }
 }

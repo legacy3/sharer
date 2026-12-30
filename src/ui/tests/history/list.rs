@@ -11,9 +11,13 @@ use crate::{
     app::{
         desktop::Desktop,
         picture_file::{HDR_JPEG, Head},
+        shell::testing::finish_record,
         state::Page,
     },
-    ui::{Legibility, window::show_in_history},
+    ui::{
+        Legibility,
+        widgets::verbs::{Subject, Verb},
+    },
 };
 
 /// Beside the first command of a menu.
@@ -32,6 +36,15 @@ fn the_newest_record_is_selected_until_another_one_is_chosen(cx: &mut TestAppCon
     assert!(is_selected(&mut app, ids[0]));
     assert!(!is_selected(&mut app, ids[2]));
     assert_eq!(app.find("record-name").label(), Some("capture-0.png"));
+}
+
+#[gpui_kit::test]
+fn a_record_leaves_the_list_only_where_it_can_be_dropped(cx: &mut TestAppContext) {
+    let mut app = TestApp::open(cx);
+    let record = saved(&app, "capture.png", NOON);
+    let ids = open(&mut app, &[record]);
+
+    assert_eq!(app.takes_along(at("history-row", ids[0])), !cfg!(windows));
 }
 
 #[gpui_kit::test]
@@ -397,7 +410,10 @@ fn a_menu_is_never_taller_than_the_window(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_record_from_another_page_is_revealed_in_spite_of_a_search(cx: &mut TestAppContext) {
     let mut app = TestApp::open(cx);
-    let records = many(&app, 30);
+    let mut records = many(&app, 30);
+
+    records[1] = shared(&app, "capture-1.png", records[1].created_at);
+
     let ids = open(&mut app, &records);
 
     app.click(at("history-row", ids[29]));
@@ -406,8 +422,27 @@ fn a_record_from_another_page_is_revealed_in_spite_of_a_search(cx: &mut TestAppC
     app.press("enter");
     app.answer_history();
 
-    // The Capture page shows an old record and leads back to it.
-    app.with(|window, cx| show_in_history(ids[1], window, cx));
+    // An old capture got its link just now, which does not make its record a new one.
+    app.change(|desktop| {
+        let entry = HistoryEntry {
+            id: ids[1],
+            ..records[1].clone()
+        };
+
+        desktop.show_page(Page::Capture);
+        finish_record(desktop, entry, None);
+    });
+    app.answer_history();
+
+    let latest = app.state(Subject::latest);
+
+    assert!(latest.offers(Verb::ShowInHistory));
+    // Nobody has compared the record with the result yet.
+    assert!(!latest.offers(Verb::RemoveFromHistory));
+    assert!(!latest.offers(Verb::DeleteLocalFile));
+
+    app.click("result-menu");
+    app.click_label("Show in History");
     app.settle();
     app.answer_history();
 
@@ -519,8 +554,8 @@ fn a_small_window_has_the_actions_below_the_list(cx: &mut TestAppContext) {
         // A host that names the end, and an upload that is still young then.
         HistoryEntry {
             uploaded_at: 4_000_000_000,
-            link: "https://o.uguu.se/map.png".to_owned(),
-            expires_at: "3 hours (host policy)".to_owned(),
+            link: "https://litter.catbox.moe/map.png".to_owned(),
+            expires_at: "72 hours (requested)".to_owned(),
             ..shared(&app, "map.png", NOON + 60)
         },
         // Its link has ended long ago.

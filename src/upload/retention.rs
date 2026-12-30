@@ -11,6 +11,8 @@ const DAY: u32 = 24 * HOUR;
 const YEAR: u32 = 365 * DAY;
 
 /// The end of the description of a time that the host has fixed.
+///
+/// Only Uguu did that, so no new record gets it.
 const FIXED: &str = " (host policy)";
 /// The end of the description of a time that the upload has asked for.
 const REQUESTED: &str = " (requested)";
@@ -79,7 +81,6 @@ impl Retention {
         litterbox: LitterboxRetention,
     ) -> Self {
         match kind {
-            UploaderKind::Uguu => Self::After(3 * HOUR),
             UploaderKind::Litterbox => Self::After(litterbox.seconds()),
             UploaderKind::Catbox => Self::Unviewed(2 * YEAR),
             // The plan of a paid account is not known, and it only keeps files for longer.
@@ -117,15 +118,7 @@ impl Retention {
 pub(super) fn description(target: &UploadTarget) -> String {
     // Only the own server knows whether it follows a wish, and it has not said so.
     match Retention::of(target.kind, 0, target.litterbox_retention) {
-        Retention::After(seconds) => {
-            let reason = if target.kind == UploaderKind::Litterbox {
-                REQUESTED
-            } else {
-                FIXED
-            };
-
-            format!("{}{reason}", counted(seconds, HOUR, "hour"))
-        }
+        Retention::After(seconds) => format!("{}{REQUESTED}", counted(seconds, HOUR, "hour")),
 
         Retention::Unviewed(seconds) if seconds.is_multiple_of(YEAR) => {
             format!("{}{UNVIEWED}", counted(seconds, YEAR, "year"))
@@ -173,11 +166,6 @@ mod tests {
     fn records_say_what_the_host_has_promised() {
         for (kind, litterbox, words) in [
             (
-                UploaderKind::Uguu,
-                LitterboxRetention::OneHour,
-                "3 hours (host policy)",
-            ),
-            (
                 UploaderKind::Litterbox,
                 LitterboxRetention::OneHour,
                 "1 hour (requested)",
@@ -201,6 +189,11 @@ mod tests {
                 UploaderKind::Custom,
                 LitterboxRetention::OneHour,
                 "managed by Custom",
+            ),
+            (
+                UploaderKind::ImgFish,
+                LitterboxRetention::OneHour,
+                "managed by img.fish",
             ),
         ] {
             assert_eq!(description(&target(kind, litterbox)), words);
@@ -226,6 +219,15 @@ mod tests {
         }
     }
 
+    /// The links of Uguu have ended by now, and the history goes on to say so.
+    #[test]
+    fn records_of_uguu_still_have_their_end() {
+        assert_eq!(
+            Retention::recorded("3 hours (host policy)"),
+            Retention::After(3 * HOUR)
+        );
+    }
+
     #[test]
     fn other_words_promise_nothing() {
         for words in [
@@ -248,6 +250,6 @@ mod tests {
         assert_eq!(of(UploaderKind::Custom, 90), Retention::After(90));
         assert_eq!(of(UploaderKind::Custom, 0), Retention::Unknown);
         assert_eq!(of(UploaderKind::Sul, 90), Retention::Unknown);
-        assert_eq!(of(UploaderKind::Uguu, 90), Retention::After(3 * 3_600));
+        assert_eq!(of(UploaderKind::Litterbox, 90), Retention::After(HOUR));
     }
 }

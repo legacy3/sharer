@@ -45,10 +45,14 @@ pub(super) fn take_the_frame_away(cx: &mut AsyncApp) {
     }
 }
 
-/// Where the slip opens, or `None` if a running recording would show how it ends.
-///
-/// Any other news is worth more than a clean corner.
+/// Where the slip opens, or `None` if there is no place for it.
 pub(super) fn slip_options(cx: &App) -> Option<WindowOptions> {
+    // A compositor closes a slip without a display at once, as if somebody had read it.
+    // macOS may list none while the display sleeps, but there the slip stays.
+    if cfg!(target_os = "linux") && cx.displays().is_empty() {
+        return None;
+    }
+
     let shell = cx.global::<Shell>();
     let card = ui::slip::card_size(cx);
     let slip = shell.desktop.read(cx).state.slip.as_deref();
@@ -58,6 +62,7 @@ pub(super) fn slip_options(cx: &App) -> Option<WindowOptions> {
             .slip_beside(card, filmed.region, filmed.frame.as_ref(), cx)
     });
 
+    // The recording would show how to end it. Any other news is worth more than a clean corner.
     if shell.filmed.is_some() && matches!(slip, Some(Slip::Recording)) {
         return beside;
     }

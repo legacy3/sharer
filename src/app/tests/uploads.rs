@@ -32,7 +32,7 @@ use crate::app::{
     history::{HistoryRow, RowToken},
     job::{
         FailureStage, Job, JobCallbacks, JobResult, JobSource, ProcessedUpload, UploadProgress,
-        process_job_with_history, receive_job, record, without_lost_copy,
+        history_writer, process_job_with_history, receive_job, without_lost_copy,
     },
     result::{SAVED, result_status},
     state::{Failure, JobFile, Notice, NoticeArea, Page, Tone, UploadWork, Work},
@@ -353,9 +353,7 @@ fn failed_and_cancelled_history_uploads_preserve_original_rows_files_and_local_a
         let result = process_job_with_history(
             receive_job(&fixture.jobs, false).unwrap(),
             &Arc::new(UploadProgress::new()),
-            callbacks(|_: &mut HistoryEntry, _: Option<&HistoryEntry>| {
-                panic!("a failed history upload must not persist a new row")
-            }),
+            callbacks(history_writer(|| Ok(fixture.open_storage()))),
         )
         .unwrap();
 
@@ -431,9 +429,16 @@ fn failed_and_cancelled_history_uploads_preserve_original_rows_files_and_local_a
     }
 }
 
+/// `SQLite` gives the number of a removed record to the next one. Only its name, size, and date
+/// tell them apart, so a record that has all of them in common would get the links.
 #[test]
 fn history_upload_preserves_new_links_when_original_changes_during_upload() {
-    for change in ["removed", "file gone", "uploaded", "id reused"] {
+    for change in [
+        "removed",
+        "file gone",
+        "uploaded",
+        "id reused for another name",
+    ] {
         let directory = tempfile::tempdir().unwrap();
         let storage = PlatformStorage::open_in(directory.path()).unwrap();
         let concurrent = PlatformStorage::open_in(directory.path()).unwrap();
@@ -474,7 +479,7 @@ fn history_upload_preserves_new_links_when_original_changes_during_upload() {
                                 .unwrap();
                         }
 
-                        "id reused" => {
+                        "id reused for another name" => {
                             concurrent.remove_history(original.id).unwrap();
                             let mut other = original.clone();
 
@@ -499,6 +504,9 @@ fn history_upload_preserves_new_links_when_original_changes_during_upload() {
             storage.history_entry(result.entry.id).unwrap().unwrap(),
             result.entry
         );
+
+        // Only the record that was uploaded meanwhile still has the file.
+        assert_eq!(result.entry.local_path.is_empty(), change != "uploaded");
 
         if change == "file gone" {
             assert_eq!(result.entry.id, original.id, "it is still the same record");
@@ -656,6 +664,17 @@ fn history_upload_gates_reject_stale_and_missing_sources() {
         refused_upload_reason(&mut fixture, token).contains("Your history has changed"),
         "removed entries must not upload"
     );
+    let newer = HistoryEntry {
+        created_at: removed.created_at + 1,
+        ..removed.clone()
+    };
+
+    assert_eq!(storage.insert_new_capture(&newer).unwrap(), removed.id);
+    assert!(
+        refused_upload_reason(&mut fixture, token).contains("Your history has changed"),
+        "the next capture can have the number and the path of a removed one"
+    );
+    storage.remove_history(removed.id).unwrap();
     let mut uploaded = original.clone();
 
     uploaded.id = storage.insert_history(&uploaded).unwrap();
@@ -759,12 +778,65 @@ fn a_saved_capture_shows_its_upload_and_can_be_cancelled_then() {
 }
 
 #[test]
+fn a_second_request_opens_no_second_file_dialog() {
+    let asks = |fixture: &mut Fixture| {
+        fixture.desktop.choose_file();
+        fixture
+            .effects()
+            .iter()
+            .filter(|effect| matches!(effect, Effect::PickUploadFile(_)))
+            .count()
+    };
+    let mut fixture = Fixture::with_config(|config| {
+        config.uploader_kind = UploaderKind::Litterbox;
+    });
+    let host = fixture.desktop.config().upload_target();
+    let answers = [
+        Ok(Some(PathBuf::from("notes.txt"))),
+        Ok(None),
+        Err(anyhow::anyhow!("there is no portal")),
+    ];
+
+    for answer in answers {
+        assert_eq!(asks(&mut fixture), 1);
+        assert_eq!(asks(&mut fixture), 0);
+        fixture.desktop.file_chosen(answer, &host);
+
+        if fixture.jobs.try_recv().is_ok() {
+            finish_job(&mut fixture.desktop, cancelled_upload());
+        }
+
+        fixture.effects();
+    }
+
+    // The tray opens one that belongs to no window, so it is still waited for. One of the window
+    // itself counts as closed without a choice, see `while_open`.
+    assert_eq!(asks(&mut fixture), 1);
+    fixture.desktop.window_shown();
+    fixture.desktop.window_closed();
+    fixture.effects();
+    fixture.desktop.choose_file();
+    assert!(matches!(fixture.effects()[..], [Effect::ShowWindow]));
+    assert_eq!(
+        fixture.desktop.state.notice.as_ref().unwrap().text,
+        "The file dialog is already open. It may be behind another window."
+    );
+    fixture.desktop.file_chosen(Ok(None), &host);
+    assert_eq!(fixture.desktop.state.notice, None);
+    assert_eq!(asks(&mut fixture), 1);
+}
+
+#[test]
 fn a_desktop_without_a_file_dialog_is_named_as_the_reason() {
     let mut fixture = Fixture::new();
 
+    let host = fixture.desktop.config().upload_target();
+
     fixture.desktop.choose_file();
     fixture.effects();
-    fixture.desktop.no_file_dialog();
+    fixture
+        .desktop
+        .file_chosen(Err(anyhow::anyhow!("there is no portal")), &host);
 
     let notice = fixture.desktop.state.notice.clone().unwrap();
 
@@ -832,10 +904,13 @@ fn upload_slowly(fixture: &mut Fixture, target: CaptureTarget) {
 
 #[test]
 fn a_slow_upload_goes_only_to_the_host_that_was_there_when_it_was_asked_for() {
-    for (host, is_uploaded) in [(UploaderKind::Uguu, true), (UploaderKind::Catbox, false)] {
+    for (host, is_uploaded) in [
+        (UploaderKind::Litterbox, true),
+        (UploaderKind::Catbox, false),
+    ] {
         for is_latest in [true, false] {
             let mut fixture =
-                Fixture::with_config(|config| config.uploader_kind = UploaderKind::Uguu);
+                Fixture::with_config(|config| config.uploader_kind = UploaderKind::Litterbox);
             let entry = local_history_capture(fixture.directory.path(), &fixture.open_storage());
 
             fixture.finish_job(processed(entry.clone()));
@@ -849,11 +924,10 @@ fn a_slow_upload_goes_only_to_the_host_that_was_there_when_it_was_asked_for() {
             upload_slowly(&mut fixture, target);
             let desktop = &mut fixture.desktop;
 
-            desktop.restart_setup();
-            desktop.edit_wizard(|wizard| wizard.provider = Some(host));
-            desktop.continue_setup();
-            desktop.finish_setup();
-            assert_eq!(desktop.config().uploader_kind, host);
+            let mut config = desktop.config().clone();
+
+            config.uploader_kind = host;
+            desktop.apply_settings(config).unwrap();
 
             while desktop.is_asking_a_drive() {
                 desktop.hear_drives();
@@ -893,7 +967,7 @@ fn a_chosen_file_goes_only_to_the_host_that_was_there_when_the_dialog_opened() {
         &mut desktop.config,
         "https://public.example/upload".to_owned(),
     );
-    desktop.upload_chosen_file(path.clone(), host);
+    desktop.file_chosen(Ok(Some(path.clone())), host);
     assert!(fixture.jobs.try_recv().is_err());
     assert_eq!(
         desktop.state.notice.as_ref().unwrap().text,
@@ -903,7 +977,7 @@ fn a_chosen_file_goes_only_to_the_host_that_was_there_when_the_dialog_opened() {
     // Everything else is as it is now.
     use_custom_uploader(&mut desktop.config, private.to_owned());
     desktop.config.privacy.remove_exif = true;
-    desktop.upload_chosen_file(path, host);
+    desktop.file_chosen(Ok(Some(path)), host);
     let job = fixture.jobs.try_recv().unwrap();
 
     assert!(job.remove_exif);
@@ -1178,6 +1252,7 @@ fn upload_without_clipboard_copy_retains_local_save_failure() {
         "a working link must not hide that the local copy is missing"
     );
     assert!(!status.detail.contains("instead"), "no folder has it");
+    assert_eq!(fixture.desktop.state.held.len(), 1, "it can still get one");
 }
 
 #[test]
@@ -1296,21 +1371,11 @@ fn cancelled_upload_after_local_save_keeps_a_local_history_result() {
     );
 }
 
-/// A server that takes the whole file and hangs up without a word.
-fn silent_upload_server() -> (String, std::thread::JoinHandle<()>) {
+/// A server that takes the complete request and hangs up without a word. Returns the request.
+fn silent_upload_server() -> (String, std::thread::JoinHandle<Vec<u8>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/upload", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = Vec::new();
-        let mut chunk = [0_u8; 4_096];
-
-        while !request.ends_with(b"--\r\n") {
-            let read = std::io::Read::read(&mut stream, &mut chunk).unwrap();
-
-            request.extend_from_slice(&chunk[..read]);
-        }
-    });
+    let server = std::thread::spawn(move || crate::command_tests::receive_upload(&listener).1);
 
     (endpoint, server)
 }
@@ -1321,17 +1386,13 @@ fn an_upload_without_an_answer_is_remembered_as_perhaps_public() {
     let directory = tempfile::tempdir().unwrap();
     let storage = PlatformStorage::open_in(directory.path()).unwrap();
     let original = local_history_capture(directory.path(), &storage);
-    let run = |job| {
+    let run = |job: Job| {
+        let persist_history = history_writer(|| PlatformStorage::open_in(directory.path()));
+
         process_job_with_history(
             job,
             &Arc::new(UploadProgress::new()),
-            callbacks(
-                |entry: &mut HistoryEntry, original: Option<&HistoryEntry>| {
-                    record(&storage, entry, original)
-                        .err()
-                        .map(|error| format!("{error:#}"))
-                },
-            ),
+            callbacks(persist_history),
         )
         .unwrap()
     };

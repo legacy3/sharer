@@ -1,6 +1,9 @@
 //! Small system tray menu for background uploads.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context as _, Result};
 use tray_icon::{
@@ -246,11 +249,12 @@ impl Tray {
 
         // The handlers have to exist before the first event: afterwards the crate keeps
         // collecting events in a queue that nobody reads.
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             if let Some((_, action)) = actions.iter().find(|(id, _)| *id == event.id) {
                 report_menu(TrayEvent::Menu(*action));
             }
-        }));
+        })));
+
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
             TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -267,9 +271,12 @@ impl Tray {
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(native_menu))
             .with_menu_on_left_click(false)
-            .with_tooltip(TOOLTIP)
-            .with_icon(icons.idle.clone())
-            .with_icon_as_template(crate::icon::IS_TEMPLATE)
+            .with_tooltip(TOOLTIP);
+        #[cfg(target_os = "macos")]
+        let icon = icon.with_icon_templated(icons.idle.clone());
+        #[cfg(not(target_os = "macos"))]
+        let icon = icon.with_icon(icons.idle.clone());
+        let icon = icon
             .build()
             .context("failed to create the system tray icon")?;
 
@@ -301,10 +308,7 @@ impl Tray {
         let icon = Some(icon.clone());
         // The menu says it as well. Not every tray can show another icon, or has a tooltip.
         #[cfg(target_os = "macos")]
-        let _ = self
-            .icon
-            .set_icon_with_as_template(icon, crate::icon::IS_TEMPLATE);
-        // That function does nothing on other systems.
+        let _ = self.icon.set_icon_templated(icon);
         #[cfg(not(target_os = "macos"))]
         let _ = self.icon.set_icon(icon);
         let _ = self.icon.set_tooltip(Some(tooltip));

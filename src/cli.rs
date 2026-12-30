@@ -2,15 +2,22 @@
 
 use std::{fmt, num::ParseIntError, path::PathBuf, str::FromStr};
 
-use clap::{Parser, ValueEnum};
+use clap::{ArgGroup, Parser, ValueEnum};
 
 use sharer::{
     MAX_HISTORY_PAGE_SIZE, MAX_LIFETIME_SECONDS, upload::UploaderKind, validate_lifetime,
 };
 
+/// What one command can upload. `--time` and `--no-copy` mean nothing without it.
+const SOURCE: &str = "source";
+
 /// Lightweight host-agnostic uploader.
 #[derive(Parser)]
-#[command(version, about)]
+#[command(
+    version,
+    about,
+    group(ArgGroup::new(SOURCE).args(["file", "clipboard", "screenshot"]).multiple(true))
+)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "boolean fields directly represent independent command-line switches"
@@ -60,6 +67,9 @@ pub struct Cli {
     pub history: bool,
 
     /// Save an uploader provider or custom endpoint and exit.
+    ///
+    /// Until you choose one, uploads go to img.fish.
+    /// It takes only images, videos, and sound, and does not say how long it keeps them.
     #[arg(
         long,
         value_name = "PROVIDER_OR_URL",
@@ -104,11 +114,11 @@ pub struct Cli {
     /// Custom-uploader deletion lifetime in seconds (1-604800); 0 requests no expiry.
     ///
     /// With 0, the server's own retention policy still applies.
-    #[arg(long, value_parser = parse_lifetime, value_name = "SECONDS")]
+    #[arg(long, requires = SOURCE, value_parser = parse_lifetime, value_name = "SECONDS")]
     pub time: Option<u32>,
 
     /// Do not replace clipboard text with the returned link.
-    #[arg(long)]
+    #[arg(long, requires = SOURCE)]
     pub no_copy: bool,
 
     /// Require a local SOCKS5 proxy for this upload or the entire desktop session.

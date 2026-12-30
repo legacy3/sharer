@@ -9,7 +9,7 @@ use reqwest::StatusCode;
 use serde_json::Value;
 
 use super::{
-    MetadataStays, UploadTarget,
+    MetadataStays, UploadTarget, UploaderKind,
     secrets::{HIDDEN, hide_deletions},
     transfer::{Unanswered, error_chain},
 };
@@ -33,7 +33,7 @@ const EXPLANATIONS: [&str; 6] = [
 pub(super) enum Kind {
     /// Nobody has answered in time.
     Silent,
-    /// The host wants another key, or one at all.
+    /// The host wants another key or login, or one at all.
     Key,
     Other,
 }
@@ -52,6 +52,20 @@ pub(super) struct UploadProblem {
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(super) struct Details(pub String);
+
+impl Details {
+    /// An answer in its readable form.
+    fn of(status: StatusCode, answer: &str) -> Self {
+        let code = status.as_u16();
+        let answer = if answer.is_empty() {
+            status.canonical_reason().unwrap_or("no reason given")
+        } else {
+            answer
+        };
+
+        Self(format!("HTTP {code}: {answer}"))
+    }
+}
 
 /// An error in plain words, apart from what only helps to find its cause.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -80,7 +94,7 @@ impl Explanation {
     }
 }
 
-/// Return whether the host has refused the key, or asks for one.
+/// Return whether the host has refused the key or login, or asks for one.
 #[must_use]
 pub fn is_key_refused(error: &(dyn StdError + 'static)) -> bool {
     is_kind(error, Kind::Key)
@@ -109,33 +123,64 @@ fn is_kind(error: &(dyn StdError + 'static), kind: Kind) -> bool {
 impl UploadTarget {
     /// Explain an answer other than success.
     pub(super) fn refused(&self, status: StatusCode, answer: &[u8]) -> anyhow::Error {
-        let answer = self.readable(&String::from_utf8_lossy(answer));
+        let answer = self.readable(answer);
         let (kind, words) = self.words_for(status, &answer);
-        let code = status.as_u16();
-        let answer = if answer.is_empty() {
-            status.canonical_reason().unwrap_or("no reason given")
-        } else {
-            &answer
-        };
 
         UploadProblem {
             kind,
             words,
-            details: Some(Details(format!("HTTP {code}: {answer}"))),
+            details: Some(Details::of(status, &answer)),
         }
         .into()
     }
 
-    fn words_for(&self, status: StatusCode, answer: &str) -> (Kind, String) {
-        let has_key = !self.credential.is_empty() || !self.header_name.is_empty();
-        let words = match status {
-            StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED if !has_key => {
-                return (Kind::Key, "the host asks for a key".to_owned());
-            }
+    /// Such an answer alone, without words about what helps.
+    pub(super) fn answered(&self, status: StatusCode, answer: &[u8]) -> Details {
+        Details::of(status, &self.readable(answer))
+    }
 
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN if has_key => {
-                return (Kind::Key, "the host did not accept your key".to_owned());
+    /// Whether the host gets something that it can refuse as a key.
+    ///
+    /// The settings keep the header of the own server while another host is chosen.
+    fn sends_key(&self) -> bool {
+        if self.kind == UploaderKind::Custom {
+            !self.header_name.is_empty()
+        } else {
+            self.kind.requires_credential()
+        }
+    }
+
+    /// What to say if only another key or login helps.
+    fn words_for_key(&self, status: StatusCode) -> Option<&'static str> {
+        if !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return None;
+        }
+
+        let sends_login = self.kind == UploaderKind::Custom && self.has_login();
+
+        match (sends_login, self.sends_key()) {
+            // The host does not say which of them it was.
+            (true, true) => Some("the host did not accept your login or key"),
+
+            (true, false) => Some("the host did not accept your login"),
+
+            (false, true) => Some("the host did not accept your key"),
+
+            (false, false) => {
+                (status == StatusCode::UNAUTHORIZED).then_some("the host asks for a key")
             }
+        }
+    }
+
+    fn words_for(&self, status: StatusCode, answer: &str) -> (Kind, String) {
+        if let Some(words) = self.words_for_key(status) {
+            return (Kind::Key, words.to_owned());
+        }
+
+        let words = match status {
+            // A proxy on the way says this, and no key for the host helps.
+            // With HTTPS it already ends the connection.
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED => "the proxy asks for a login",
 
             StatusCode::PAYLOAD_TOO_LARGE => "the file is too large for this host",
 
@@ -143,13 +188,18 @@ impl UploadTarget {
                 "the host takes no more uploads right now, try again later"
             }
 
-            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::GONE => {
+            _ if status.is_redirection() || matches!(status.as_u16(), 404 | 405 | 410) => {
                 "the host does not take uploads at this address"
             }
 
-            status if status.is_redirection() => "the host does not take uploads at this address",
-
             status if status.is_server_error() => "the host has a problem, try again later",
+
+            // Litterbox says this about whole files too, and ShareR would seem to have sent none.
+            StatusCode::PRECONDITION_FAILED
+                if self.kind == UploaderKind::Litterbox && answer == "No file!" =>
+            {
+                "Litterbox did not accept the file, try again later"
+            }
 
             _ if is_sentence(answer) => {
                 return (
@@ -165,7 +215,8 @@ impl UploadTarget {
     }
 
     /// The readable part of an answer, without secrets, on one line, and not endless.
-    fn readable(&self, answer: &str) -> String {
+    fn readable(&self, answer: &[u8]) -> String {
+        let answer = String::from_utf8_lossy(answer);
         let answer = answer.trim();
         let text = if let Ok(mut answer) = serde_json::from_str::<Value>(answer) {
             let Some(deletions) = hide_deletions(&mut answer) else {
@@ -260,162 +311,5 @@ fn without_markup(answer: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::upload::UploaderKind;
-
-    fn target() -> UploadTarget {
-        let mut target = UploadTarget {
-            kind: UploaderKind::Custom,
-            custom_url: "https://user:open-sesame@files.example/up?key=in-the-address".to_owned(),
-            ..UploadTarget::default()
-        };
-
-        target
-            .authorize_custom_header("Authorization", "Bearer top-secret")
-            .unwrap();
-        target
-    }
-
-    fn explained(target: &UploadTarget, status: StatusCode, answer: &str) -> Explanation {
-        Explanation::of(target.refused(status, answer.as_bytes()).as_ref())
-    }
-
-    #[test]
-    fn a_refusal_says_what_helps_and_keeps_the_answer_apart() {
-        let open = UploadTarget::default();
-
-        for (target, status, words) in [
-            (
-                &target(),
-                StatusCode::UNAUTHORIZED,
-                "the host did not accept your key",
-            ),
-            (
-                &target(),
-                StatusCode::FORBIDDEN,
-                "the host did not accept your key",
-            ),
-            (&open, StatusCode::UNAUTHORIZED, "the host asks for a key"),
-            (&open, StatusCode::FORBIDDEN, "the host refused the upload"),
-            (
-                &open,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "the file is too large for this host",
-            ),
-            (
-                &open,
-                StatusCode::BAD_GATEWAY,
-                "the host has a problem, try again later",
-            ),
-            (
-                &open,
-                StatusCode::NOT_FOUND,
-                "the host does not take uploads at this address",
-            ),
-            (
-                &open,
-                StatusCode::FOUND,
-                "the host does not take uploads at this address",
-            ),
-        ] {
-            let told = explained(target, status, "");
-            let details = told.details.unwrap();
-
-            assert_eq!(told.words, words);
-            assert!(
-                details.starts_with(&format!("HTTP {}: ", status.as_u16())),
-                "{details}"
-            );
-        }
-    }
-
-    #[test]
-    fn one_plain_sentence_of_the_host_is_told_at_once() {
-        let told = |answer| {
-            explained(
-                &UploadTarget::default(),
-                StatusCode::UNPROCESSABLE_ENTITY,
-                answer,
-            )
-            .words
-        };
-
-        assert_eq!(
-            told("Only pictures are allowed."),
-            "the host refused the upload: Only pictures are allowed."
-        );
-        assert_eq!(
-            told(r#"{"success":false,"data":{"error":"Only pictures are allowed."}}"#),
-            "the host refused the upload: Only pictures are allowed."
-        );
-        assert_eq!(told(r#"{"code":17}"#), "the host refused the upload");
-    }
-
-    #[test]
-    fn a_web_page_is_reduced_to_its_text() {
-        let page = "<!DOCTYPE html>\n<html><head><title>502 Bad Gateway</title>\
-                    <style>body { color: red }</style></head>\
-                    <body><h1>Bad  Gateway</h1><script>if (a < b) { x() }</script></body></html>";
-        let told = explained(&UploadTarget::default(), StatusCode::BAD_GATEWAY, page);
-
-        assert_eq!(
-            told.details.as_deref(),
-            Some("HTTP 502: 502 Bad Gateway Bad Gateway")
-        );
-    }
-
-    #[test]
-    fn a_long_answer_is_cut_between_letters() {
-        let told = explained(
-            &UploadTarget::default(),
-            StatusCode::BAD_REQUEST,
-            &"\u{e9}".repeat(MAX_DETAIL + 1),
-        );
-
-        assert_eq!(
-            told.details.unwrap().chars().count(),
-            "HTTP 400: ".len() + MAX_DETAIL
-        );
-    }
-
-    #[test]
-    fn secrets_that_a_host_sends_back_are_hidden() {
-        let echo = "Bearer top-secret, top-secret, open-sesame, and in-the-address: \
-                    Authorization is wrong";
-        let told = explained(&target(), StatusCode::FORBIDDEN, echo);
-
-        assert_eq!(
-            told.details.as_deref(),
-            Some(
-                "HTTP 403: (hidden), (hidden), (hidden), and (hidden): \
-                 Authorization is wrong"
-            )
-        );
-
-        let account = UploadTarget {
-            kind: UploaderKind::Pixeldrain,
-            credential: "a\"key".to_owned(),
-            ..UploadTarget::default()
-        };
-
-        // The host has got it encoded, and answers in JSON.
-        assert_eq!(
-            account.without_secrets(r#"{"key":"a\"key","sent":"Basic OmEia2V5"}"#),
-            r#"{"key":"(hidden)","sent":"(hidden)"}"#
-        );
-    }
-
-    #[test]
-    fn another_error_stays_whole() {
-        let error = anyhow::anyhow!("no space left").context("failed to read the file");
-
-        assert_eq!(
-            Explanation::of(error.as_ref()),
-            Explanation {
-                words: "failed to read the file: no space left".to_owned(),
-                details: None,
-            }
-        );
-    }
-}
+#[path = "problem_tests.rs"]
+mod tests;

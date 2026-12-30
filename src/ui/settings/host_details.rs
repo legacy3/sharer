@@ -227,14 +227,21 @@ impl SettingsPage {
         self.inputs.has_own_lifetime = time.is_none();
         cx.notify();
 
-        if let Some(time) = time {
-            edit(cx, |draft| draft.lifetime_seconds = time);
+        let mut draft = self.now.settings.draft.clone();
+        let seconds = time.unwrap_or(match draft.lifetime_seconds {
+            0 => FIRST_OWN_LIFETIME,
+            own => own,
+        });
 
-            return;
+        if seconds != draft.lifetime_seconds {
+            draft.lifetime_seconds = seconds;
+            // Nobody has typed it, so it comes in its largest whole unit.
+            self.inputs.lifetime.fill(&draft, true, window, cx);
+            edit(cx, |draft| draft.lifetime_seconds = seconds);
         }
 
-        if self.now.settings.draft.lifetime_seconds == 0 {
-            edit(cx, |draft| draft.lifetime_seconds = FIRST_OWN_LIFETIME);
+        if time.is_some() {
+            return;
         }
 
         let number = self.inputs.lifetime.number.clone();

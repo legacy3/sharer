@@ -45,6 +45,8 @@ impl Provider for Sul {
             "{}{}/{}{}",
             response.protocol, response.domain, response.filename, response.extension
         );
+        // This service has no other deletion link than one with the key of the account in it.
+        // README.md warns about that, because it opens more than this file.
         let mut delete_url = Url::parse(DELETE_URL).context("invalid s-ul deletion URL")?;
 
         delete_url

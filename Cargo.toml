@@ -33,6 +33,7 @@ desktop = [
     "dep:objc2",
     "dep:objc2-app-kit",
     "dep:objc2-core-foundation",
+    "dep:objc2-core-graphics",
     "dep:open",
     "dep:raw-window-handle",
     "dep:rfd",
@@ -48,27 +49,27 @@ desktop = [
     "dep:half",
     "dep:hex",
     "dep:ultrahdr",
+    "dep:unicode-bidi",
     "dep:uuid",
     "dep:wayland-client",
     "dep:wayland-protocols",
     "dep:wayland-protocols-wlr",
     "dep:windows-capture",
     "dep:windows",
-    "dep:windows-registry",
     "dep:x11rb",
     "dep:xkeysym",
 ]
 
 [dependencies]
 anyhow = "1"
-arboard = { version = "3.6.1", features = ["wayland-data-control"] }
+arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 async-channel = { version = "2.5", optional = true }
 base64 = "0.22"
 cap-std = "4.0.3"
 chrono = "0.4"
 clap = { version = "4.6", features = ["derive"] }
 directories = "6"
-global-hotkey = { version = "0.8.0", optional = true }
+global-hotkey = { version = "0.10.0", optional = true }
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["assets", "component", "gpui-pre", "x11"], optional = true }
 getrandom = { version = "0.3.3", optional = true }
 half = { version = "2", optional = true }
@@ -78,6 +79,7 @@ image = { version = "0.25.10", default-features = false, features = ["ico", "jpe
 # structures are too short, and libwebp writes beyond their end.
 libwebp-sys = { package = "libwebp-sys2", version = "0.2", features = ["static"], optional = true }
 mime_guess = "2"
+moxcms = "0.8.1"
 futures-util = "0.3"
 num-traits = { version = "0.2", optional = true }
 open = { version = "5", features = ["shellexecute-on-windows"], optional = true }
@@ -93,20 +95,22 @@ socket2 = "0.6.1"
 tokio = { version = "1", features = ["rt", "time"] }
 tempfile = "3.27"
 thiserror = "2"
-tray-icon = { version = "0.22.0", default-features = false, optional = true }
+tray-icon = { version = "0.27.0", default-features = false, features = ["libappindicator"], optional = true }
+unicode-bidi = { version = "0.3.18", optional = true }
 url = "2"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.4", features = ["fs", "process"] }
+rustix = { version = "1.1.4", features = ["event", "fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
+hyper-util = { version = "0.1.22", default-features = false, features = ["client-proxy", "client-proxy-system"] }
 reqwest = { version = "0.13.1", default-features = false, features = ["blocking", "json", "multipart", "native-tls", "socks", "stream", "system-proxy"] }
 rfd = { version = "0.17.2", default-features = false, optional = true }
 ultrahdr = { version = "0.1.5", default-features = true, optional = true }
 windows-capture = { version = "2.0.1", optional = true }
 windows = { version = "0.62.2", features = ["UI_ViewManagement", "Win32_Devices_Display", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"], optional = true }
-windows-registry = { version = "0.6.1", optional = true }
+windows-registry = "0.6.1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 xcap = { version = "0.9.8", default-features = false, features = ["wgc"], optional = true }
 
@@ -115,7 +119,7 @@ winresource = "0.1.31"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "file_chooser", "raw_handle", "screenshot", "settings", "wayland"], optional = true }
-gtk = { version = "0.18.2", optional = true }
+gtk = { version = "0.19.0", optional = true }
 libc = { version = "0.2", optional = true }
 libloading = { version = "0.8.9", optional = true }
 reqwest = { version = "0.13.1", default-features = false, features = ["blocking", "json", "multipart", "rustls-no-provider", "socks", "stream", "system-proxy"] }
@@ -137,6 +141,9 @@ core-graphics = { version = "0.23.2", default-features = false, features = ["lin
 objc2 = { version = "0.6.4", optional = true }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSApplication", "NSColor", "NSEvent", "NSGraphics", "NSPanel", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSWorkspace", "block2", "std"], optional = true }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes", "CFDate", "CFString", "CFURL", "CFUserNotification", "std"], optional = true }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGColorSpace", "CGWindow", "std"], optional = true }
+# Secure Transport, which `native-tls` uses here, ends at TLS 1.2.
+# Change docs/custom-uploaders.md together with it.
 reqwest = { version = "0.13.1", default-features = false, features = ["blocking", "json", "multipart", "native-tls", "socks", "stream", "system-proxy"] }
 rfd = { version = "0.17.2", default-features = false, optional = true }
 screencapturekit = { version = "8.0.1", default-features = false, features = ["macos_14_0"], optional = true }
@@ -146,6 +153,10 @@ allocation-counter = "0.8.1"
 divan = { version = "0.1.21", default-features = false }
 metastrip = "0.1.0"
 webp-animation = { version = "0.10.0", default-features = false, features = ["static"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Plays the other apps in the tests of the clipboard.
+x11rb = "0.13.2"
 
 [[bench]]
 name = "memory"
@@ -190,7 +201,12 @@ all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
 module_name_repetitions = "allow"
 
-# Copies of what GPUI uses, each with a repair that its README describes.
+# Copies of what GPUI and cap-std use, each with a repair that its README describes.
 [patch.crates-io]
+accesskit_macos = { path = "patches/accesskit_macos" }
 accesskit_unix = { path = "patches/accesskit_unix" }
+cap-primitives = { path = "patches/cap-primitives" }
 gpui_platform_windows = { path = "patches/gpui_platform_windows" }
+
+# The same for the clipboard, which ShareR uses itself.
+arboard = { path = "patches/arboard" }

@@ -112,6 +112,18 @@ impl JobSource {
         }
     }
 
+    /// Whether `ShareR` makes the file itself, so that no record can mean it yet.
+    pub(super) const fn is_new_capture(&self) -> bool {
+        match self {
+            Self::Prepared { .. } | Self::RegionCapture { .. } | Self::Recording { .. } => true,
+            Self::File(_)
+            | Self::ExistingLocal(_)
+            | Self::History(_)
+            | Self::Clipboard
+            | Self::AsItIs { .. } => false,
+        }
+    }
+
     /// Whether an earlier upload of a new capture got no answer.
     pub(super) const fn is_unanswered(&self) -> bool {
         matches!(
@@ -233,7 +245,7 @@ pub(crate) enum FailureStage {
     /// A copied text can be anything, also a password. Somebody has to see it first.
     Unseen,
     Upload,
-    /// The host does not accept the key, or asks for one.
+    /// The host does not accept the key or login, or asks for one.
     UploadKey,
     UploadCancelled,
     UploadTimedOut,
@@ -408,12 +420,16 @@ pub(crate) struct ProcessedUpload {
     pub upload_failure: Option<Failure>,
     /// The file, if it waits for a decision after [`FailureStage::Metadata`].
     pub undecided: Option<Box<UploadPayload>>,
+    /// The capture, if it was to be saved and only its host has it.
+    pub unsaved: Option<Box<UploadPayload>>,
+    /// What was known about the file before. A record that is written later needs it.
+    pub original: Option<HistoryEntry>,
 }
 
 pub(super) struct JobCallbacks<'a, P, C, F> {
     /// Folders for a capture that would be lost otherwise, the best one first.
     pub refuges: &'a [PathBuf],
-    /// Adds a record, or completes the given one. Returns why it could not be kept.
+    /// Writes a record as [`record`] does it. Returns why it could not be kept.
     pub persist_history: P,
     pub capture_complete: C,
     /// Hears which file is about to travel, and the record of a new capture.
@@ -531,12 +547,14 @@ fn process_job(
     reports: &Reports<'_>,
     refuges: &[PathBuf],
 ) -> std::result::Result<ProcessedUpload, JobFailure> {
+    let persist_history = history_writer(PlatformStorage::open);
+
     process_job_with_history(
         job,
         upload_progress,
         JobCallbacks {
             refuges,
-            persist_history: persist_history_entry,
+            persist_history,
             capture_complete: || reports.capture_complete(),
             file_ready: |file, saved: Option<HistoryEntry>| {
                 reports.send(JobResult::FileReady {
@@ -584,11 +602,16 @@ where
         cancellation,
     } = job;
     let retained = match &source {
-        JobSource::History(entry) => Some((entry.clone(), true)),
-        JobSource::ExistingLocal(entry) => Some((entry.clone(), false)),
+        JobSource::History(entry) | JobSource::ExistingLocal(entry) => Some(entry.clone()),
         _ => None,
     };
-    let prepared = match prepare_upload_source(source, shown, remove_exif, capture_complete) {
+    let prepared = match prepare_upload_source(
+        source,
+        upload.as_ref(),
+        shown,
+        remove_exif,
+        capture_complete,
+    ) {
         Ok(prepared) => PreparedSource {
             copying: copy_image.then(|| prepared.copy_image()).flatten(),
             ..prepared
@@ -596,18 +619,22 @@ where
 
         Err(failure) => {
             let is_refused = failure.failure.stage == FailureStage::Changed;
-            let Some((mut entry, persisted)) = retained.filter(|(entry, _)| {
+            let Some(original) = retained.filter(|entry| {
                 !is_refused && is_without_link(entry) && Path::new(&entry.local_path).is_file()
             }) else {
                 return Err(failure);
             };
-            let history_warning = if persisted {
-                None
-            } else {
-                persist_history(&mut entry, None)
-            };
+            let mut entry = original.clone();
+            // Nothing can get lost if there is a record already.
+            let history_warning =
+                persist_history(&mut entry, Some(&original)).filter(|_| original.id == 0);
 
-            return Ok(retained_artifact_failure(entry, failure, history_warning));
+            return Ok(retained_artifact_failure(
+                original,
+                entry,
+                failure,
+                history_warning,
+            ));
         }
     };
 
@@ -656,10 +683,10 @@ where
         .then(|| stored.local_entry())
         .flatten()
         .map(|mut entry| {
-            if persist_history(&mut entry, None).is_none() {
-                stored.record = Some(entry.clone());
-            }
+            // The result comes with the next attempt, which tells why it could not be kept.
+            let _ = persist_history(&mut entry, None);
 
+            stored.record = Some(entry.clone());
             entry
         });
 
@@ -674,16 +701,24 @@ where
         Ok(receipt) => {
             let is_unwanted = cancellation.is_cancelled();
 
-            if let Some(mut capture) = only_copy {
+            let unsaved = only_copy.and_then(|mut capture| {
                 if stored.folder.is_some() {
                     stored.keep_late(&mut capture, refuges);
+
+                    // It was to be saved, and a link can end any day.
+                    if stored.local_copy.is_none() {
+                        return Some(Box::new(capture));
+                    }
                 }
 
                 capture.discard();
-            }
+
+                None
+            });
 
             Ok(ProcessedUpload {
                 was_unwanted: is_unwanted,
+                unsaved,
                 ..stored.published(
                     receipt,
                     upload.copy_link && !is_unwanted,
@@ -717,6 +752,8 @@ struct Stored {
     file: JobFile,
     local_copy: Option<PathBuf>,
     /// The record that the job began with, or has made for a new capture.
+    ///
+    /// It has no number if the history could not keep it.
     record: Option<HistoryEntry>,
     /// What went wrong while it was recorded.
     warning: Option<String>,
@@ -743,7 +780,6 @@ fn store(prepared: PreparedSource, refuges: &[PathBuf], save: Save) -> (UploadPa
         save_directory,
         warning,
         history_entry,
-        retained_local_path,
         is_capture,
         is_unanswered,
         copying,
@@ -751,8 +787,7 @@ fn store(prepared: PreparedSource, refuges: &[PathBuf], save: Save) -> (UploadPa
     let mut refused_folder = None;
     let mut local_copy = history_entry
         .as_ref()
-        .map(|original| PathBuf::from(&original.local_path))
-        .or(retained_local_path);
+        .map(|original| PathBuf::from(&original.local_path));
 
     if let Some(chosen) = &save_directory {
         let kept = keep(&mut payload, std::iter::once(chosen).chain(refuges), save);
@@ -853,7 +888,7 @@ impl Stored {
                 .with_warnings(self.warning.as_slice())
                 .with_payload(capture));
         };
-        let history_warning = persist_history(&mut entry, self.unfinished());
+        let history_warning = persist_history(&mut entry, None);
 
         Ok(self.result(entry, history_warning))
     }
@@ -872,10 +907,11 @@ impl Stored {
             ..HistoryEntry::from_receipt(receipt, self.local_copy.as_deref())
         };
 
+        // Nothing else keeps the link to delete the upload, and a clipboard can take its time.
+        let history_warning = persist_history(&mut entry, self.record.as_ref());
         // The link takes the place of the image, so it has to come second.
         let image = self.finish_copying();
         let (is_copied, clipboard_warning) = copy_uploaded_link(&entry.link, wants_link);
-        let history_warning = persist_history(&mut entry, self.unfinished());
 
         ProcessedUpload {
             clipboard_warning,
@@ -891,49 +927,33 @@ impl Stored {
     }
 
     fn unpublished(
-        mut self,
+        self,
         failure: JobFailure,
         persist_history: PersistHistory<'_>,
     ) -> std::result::Result<ProcessedUpload, JobFailure> {
         let is_unanswered = failure.failure.stage == FailureStage::UploadUnanswered;
         // The host may have the file once more. A record with an ended link keeps its links and
         // cannot tell that, so it stays as it is, and a new one tells it.
-        let original = self
+        let known = self
             .record
-            .take_if(|record| !is_unanswered || record.link.is_empty());
-        let (entry, history_warning) = if let Some(original) = original {
-            let mut entry = original.clone();
-            let history_warning = if is_unanswered {
-                entry.mark_unanswered();
-                persist_history(&mut entry, Some(&original))
-            } else {
-                None
-            };
-
-            (entry, history_warning)
-        } else {
-            let Some(mut entry) = self.local_entry() else {
-                return Err(failure.with_warnings(&self.warnings()));
-            };
-
-            if is_unanswered {
-                entry.mark_unanswered();
-            }
-
-            let history_warning = persist_history(&mut entry, None);
-
-            (entry, history_warning)
+            .as_ref()
+            .filter(|record| !is_unanswered || record.link.is_empty());
+        let Some(mut entry) = known.cloned().or_else(|| self.local_entry()) else {
+            return Err(failure.with_warnings(&self.warnings()));
         };
+
+        if is_unanswered {
+            entry.mark_unanswered();
+        }
+
+        // An ordinary failure changes nothing about a record that is there. Nothing can get lost.
+        let history_warning = persist_history(&mut entry, self.record.as_ref())
+            .filter(|_| entry.id == 0 || is_unanswered);
 
         Ok(ProcessedUpload {
             upload_failure: Some(failure.failure),
             ..self.result(entry, history_warning)
         })
-    }
-
-    /// The record that gets the link. One with a link of its own stays as it is.
-    fn unfinished(&self) -> Option<&HistoryEntry> {
-        self.record.as_ref().filter(|record| record.link.is_empty())
     }
 
     /// What did not go as asked before the upload, for somebody who gets no result.
@@ -976,18 +996,25 @@ impl Stored {
                 .flatten()
                 .collect(),
             refused_folder: self.refused_folder,
+            local_copy: kept_copy(&entry),
             entry,
             was_unwanted: false,
             was_rescued: self.is_rescued,
             history_warning,
             clipboard_warning: None,
             copied,
-            local_copy: self.local_copy,
             lost_copy: None,
             upload_failure: None,
             undecided: None,
+            unsaved: None,
+            original: self.record,
         }
     }
+}
+
+/// The file of a result. Another capture can have the name by now, and then the record has none.
+fn kept_copy(entry: &HistoryEntry) -> Option<PathBuf> {
+    (!entry.local_path.is_empty()).then(|| PathBuf::from(&entry.local_path))
 }
 
 /// Whether a file may get a link, because it has none that works.
@@ -996,12 +1023,17 @@ fn is_without_link(entry: &HistoryEntry) -> bool {
 }
 
 fn retained_artifact_failure(
+    original: HistoryEntry,
     entry: HistoryEntry,
     failure: JobFailure,
     history_warning: Option<String>,
 ) -> ProcessedUpload {
+    let local_copy = kept_copy(&entry);
+
     ProcessedUpload {
-        local_copy: Some(PathBuf::from(&entry.local_path)),
+        // Without the path, nobody knows whose file the worker has opened.
+        undecided: failure.payload.filter(|_| local_copy.is_some()),
+        local_copy,
         lost_copy: None,
         entry,
         was_unwanted: false,
@@ -1012,7 +1044,8 @@ fn retained_artifact_failure(
         capture_warnings: Vec::new(),
         refused_folder: None,
         upload_failure: Some(failure.failure),
-        undecided: failure.payload,
+        unsaved: None,
+        original: Some(original),
     }
 }
 
@@ -1049,15 +1082,10 @@ fn copy_uploaded_link(link: &str, requested: bool) -> (bool, Option<String>) {
 }
 
 const fn job_source_stage(source: &JobSource) -> FailureStage {
-    match source {
-        JobSource::File(_)
-        | JobSource::ExistingLocal(_)
-        | JobSource::History(_)
-        | JobSource::Clipboard
-        | JobSource::AsItIs { .. } => FailureStage::Source,
-        JobSource::Prepared { .. }
-        | JobSource::RegionCapture { .. }
-        | JobSource::Recording { .. } => FailureStage::Capture,
+    if source.is_new_capture() {
+        FailureStage::Capture
+    } else {
+        FailureStage::Source
     }
 }
 
@@ -1075,8 +1103,8 @@ struct PreparedSource {
     save_directory: Option<PathBuf>,
     /// What a new capture could not have, although there is a file.
     warning: Option<String>,
+    /// What is known about a capture that was saved before. Without a number it has no record.
     history_entry: Option<HistoryEntry>,
-    retained_local_path: Option<PathBuf>,
     /// Whether `ShareR` has just made it, so that nothing else has it.
     is_capture: bool,
     /// Whether an earlier upload of it got no answer.
@@ -1093,7 +1121,6 @@ impl PreparedSource {
             save_directory: None,
             warning: None,
             history_entry: None,
-            retained_local_path: None,
             is_capture: false,
             is_unanswered: false,
             copying: None,
@@ -1119,8 +1146,34 @@ impl PreparedSource {
     }
 }
 
+/// Let the user decide about this file, unless the host never takes it.
+///
+/// A yes could only fail then.
+fn undecided(
+    failure: JobFailure,
+    payload: UploadPayload,
+    upload: Option<&UploadOptions>,
+) -> JobFailure {
+    let is_taken = upload.map_or(Ok(()), |upload| {
+        upload.uploader.kind.validate_payload(&payload)
+    });
+
+    match is_taken {
+        Ok(()) => failure.with_payload(payload),
+        Err(error) => JobFailure::new(&error, FailureStage::Upload),
+    }
+}
+
+/// Let the user see a copied text first, because it can be a password.
+pub(super) fn unseen(text: UploadPayload, upload: Option<&UploadOptions>) -> JobFailure {
+    let failure = Failure::new(FailureStage::Unseen, UNSEEN).into();
+
+    undecided(failure, text, upload)
+}
+
 fn prepare_upload_source(
     source: JobSource,
+    upload: Option<&UploadOptions>,
     shown: Option<Stamp>,
     remove_exif: bool,
     capture_complete: impl FnOnce(),
@@ -1148,8 +1201,7 @@ fn prepare_upload_source(
     }
 
     if is_copied && prepared.payload.text().is_some() {
-        return Err(JobFailure::from(Failure::new(FailureStage::Unseen, UNSEEN))
-            .with_payload(prepared.payload));
+        return Err(unseen(prepared.payload, upload));
     }
 
     if should_remove_exif {
@@ -1164,7 +1216,7 @@ fn prepare_upload_source(
                     failure.failure.reason = format!("{CHANGED}. {}", failure.failure.reason);
                 }
 
-                return Err(failure.with_payload(prepared.payload));
+                return Err(undecided(failure, prepared.payload, upload));
             }
 
             Err(error) => return Err(JobFailure::new(&error, stage)),
@@ -1179,16 +1231,7 @@ fn prepare_job_source(source: JobSource) -> Result<PreparedSource> {
     match source {
         JobSource::File(path) => Ok(PreparedSource::new(UploadPayload::from_path(&path)?)),
 
-        JobSource::ExistingLocal(entry) => {
-            let path = PathBuf::from(entry.local_path);
-            let mut prepared = PreparedSource::new(UploadPayload::from_capture(&path)?);
-
-            prepared.retained_local_path = Some(path);
-
-            Ok(prepared)
-        }
-
-        JobSource::History(entry) => {
+        JobSource::ExistingLocal(entry) | JobSource::History(entry) => {
             anyhow::ensure!(is_without_link(&entry), "it already has a public link");
             let payload = UploadPayload::from_capture(Path::new(&entry.local_path))?;
 
@@ -1201,11 +1244,7 @@ fn prepare_job_source(source: JobSource) -> Result<PreparedSource> {
         JobSource::Clipboard => Ok(PreparedSource::new(clipboard::read_payload()?)),
 
         JobSource::AsItIs { payload, capture } => Ok(PreparedSource {
-            retained_local_path: capture
-                .as_ref()
-                .map(|entry| PathBuf::from(&entry.local_path)),
-            // Without a number there is no record that could get the link.
-            history_entry: capture.map(|entry| *entry).filter(|entry| entry.id != 0),
+            history_entry: capture.map(|entry| *entry),
             ..PreparedSource::new(payload)
         }),
 
@@ -1271,27 +1310,43 @@ fn prepare_job_source(source: JobSource) -> Result<PreparedSource> {
     }
 }
 
-fn persist_history_entry(
-    entry: &mut HistoryEntry,
-    original: Option<&HistoryEntry>,
-) -> Option<String> {
-    PlatformStorage::open()
-        .and_then(|storage| record(&storage, entry, original))
-        .err()
-        .map(|error| format!("History entry could not be saved: {error:#}"))
+/// How a job writes its records, see [`JobCallbacks::persist_history`].
+pub(super) fn history_writer<S>(
+    mut open: S,
+) -> impl FnMut(&mut HistoryEntry, Option<&HistoryEntry>) -> Option<String> + use<S>
+where
+    S: FnMut() -> Result<PlatformStorage>,
+{
+    move |entry, original| {
+        open()
+            .and_then(|storage| record(&storage, entry, original))
+            .err()
+            .map(|error| format!("History entry could not be saved: {error:#}"))
+    }
 }
 
-/// Add a record, or change the one that the job began with.
-pub(super) fn record(
+/// Add the first record of a file, or tell more about it.
+///
+/// The first one follows a new file at once, however late that was saved.
+/// Every later one has an original, even if that could not be stored.
+/// Another capture can have the name of the file by then.
+/// If there is nothing new to tell, the entry only learns what its record has lost.
+fn record(
     storage: &PlatformStorage,
     entry: &mut HistoryEntry,
     original: Option<&HistoryEntry>,
 ) -> Result<()> {
-    match original {
-        Some(_) if entry.is_unanswered() => storage.mark_unanswered(entry),
-        Some(original) => storage.complete_history_upload(original, entry),
-        None => storage.insert_history(entry).map(|id| entry.id = id),
+    let Some(original) = original else {
+        entry.id = storage.insert_new_capture(entry)?;
+
+        return Ok(());
+    };
+
+    if original.id == 0 || entry != original {
+        return storage.complete_history_upload(original, entry);
     }
+
+    storage.follow_record(entry)
 }
 
 fn upload_failure_stage(error: &anyhow::Error) -> FailureStage {
@@ -1311,11 +1366,16 @@ fn upload_failure_stage(error: &anyhow::Error) -> FailureStage {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use image::RgbaImage;
-    use sharer::capture::{CapturedScreen, NormalizedRegion};
+    use sharer::{
+        capture::{CapturedScreen, NormalizedRegion},
+        upload::UploaderKind,
+    };
 
     use super::*;
-    use crate::app::tests::support::processed;
+    use crate::app::tests::support::{custom_upload, png, processed};
 
     fn recording(restore_window: bool) -> Job {
         let (_, stop) = mpsc::channel();
@@ -1397,6 +1457,95 @@ mod tests {
                 preparation_failure_stage(&error, FailureStage::Capture),
                 stage
             );
+        }
+    }
+
+    /// What lies behind the picture makes it too large for img.fish, and is not sent.
+    #[test]
+    fn a_file_that_fits_once_it_is_cleaned_is_not_refused_before() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("picture.png");
+        let mut upload = custom_upload(String::new());
+
+        upload.uploader.kind = UploaderKind::ImgFish;
+        std::fs::write(&path, png(1, 1, [0; 4])).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(96 * 1024 * 1024)
+            .unwrap();
+
+        let kind = upload.uploader.kind;
+        let is_taken = |payload: &UploadPayload| kind.validate_payload(payload).is_ok();
+
+        assert!(!is_taken(&UploadPayload::from_path(&path).unwrap()));
+        let prepared =
+            prepare_upload_source(JobSource::File(path), Some(&upload), None, true, || {}).unwrap();
+
+        assert!(is_taken(&prepared.payload));
+    }
+
+    /// The record is all that keeps the link to delete the upload.
+    #[test]
+    fn a_link_is_recorded_before_the_clipboard_has_answered() {
+        const LINK: &str = "https://public.example/file";
+
+        // No clipboard takes something that is not a link. That stands for one that is in use.
+        for (link, wants_link, history_warning) in [
+            (LINK, false, None),
+            (LINK, false, Some("History entry could not be saved")),
+            ("file", true, None),
+        ] {
+            let original = HistoryEntry {
+                id: 7,
+                ..HistoryEntry::local("region.png".to_owned(), 7, Path::new("region.png"))
+            };
+            let (recorded, is_recorded) = mpsc::channel();
+            let (done, copying) = mpsc::channel();
+            let clipboard = std::thread::spawn(move || {
+                let answer = is_recorded.recv_timeout(Duration::from_secs(2));
+
+                let _ = done.send(answer.context("nothing was recorded"));
+            });
+            let mut originals = Vec::new();
+            let published = Stored {
+                file: JobFile::default(),
+                local_copy: Some(PathBuf::from(&original.local_path)),
+                record: Some(original.clone()),
+                warning: None,
+                folder: None,
+                refused_folder: None,
+                is_unanswered: false,
+                copy_failure: None,
+                is_rescued: false,
+                copying: Some(copying),
+            }
+            .published(
+                UploadReceipt {
+                    original_name: "region.png".to_owned(),
+                    size_bytes: 7,
+                    link: link.to_owned(),
+                    delete_url: "https://public.example/delete".to_owned(),
+                    expires_at: String::new(),
+                },
+                wants_link,
+                &mut |entry, original| {
+                    assert_eq!(entry.delete_url, "https://public.example/delete");
+                    originals.push(original.cloned());
+                    let _ = recorded.send(());
+
+                    history_warning.map(str::to_owned)
+                },
+            );
+
+            clipboard.join().unwrap();
+            assert_eq!(originals, [Some(original)]);
+            assert_eq!(published.copied, Some(Copied::Image));
+            assert_eq!(published.capture_warnings, [""; 0]);
+            assert_eq!(published.history_warning.as_deref(), history_warning);
+            assert_eq!(published.clipboard_warning.is_some(), wants_link);
+            assert_eq!(published.entry.link, link);
         }
     }
 

@@ -10,7 +10,7 @@ use sharer::capture::recording_frame_bytes;
 
 use super::changes::Area;
 
-const HEADER_BYTES: u64 = 44;
+pub(in crate::recording) const HEADER_BYTES: u64 = 44;
 const MAX_FILE_BYTES: u64 = u32::MAX as u64 + 8;
 /// What stands in front of the pixels of a frame.
 ///

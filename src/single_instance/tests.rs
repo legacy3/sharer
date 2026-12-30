@@ -5,6 +5,11 @@ use std::{
     thread,
     time::Instant,
 };
+#[cfg(unix)]
+use std::{
+    io::{Read as _, Write as _},
+    os::unix::net::UnixListener,
+};
 
 use async_channel::Receiver;
 
@@ -185,6 +190,51 @@ fn every_one_of_simultaneous_starts_is_heard() {
     assert_eq!(
         iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>(),
         [recording; STARTS]
+    );
+}
+
+/// The request can still be carried out, and a second one would undo or repeat it.
+#[test]
+#[cfg(unix)]
+fn a_task_is_asked_for_only_once_if_no_answer_comes() {
+    let profile = tempfile::tempdir().unwrap();
+    let lock = fs::File::create(profile.path().join(LOCK_FILE)).unwrap();
+    let socket = UnixListener::bind(profile.path().join("instance.sock")).unwrap();
+    let recording = Request::Start(Task::Recording);
+    let region = Request::Start(Task::Region);
+
+    lock.lock().unwrap();
+
+    let instance = thread::spawn(move || {
+        [false, false, true, false, true].map(|answers| {
+            let (mut start, _) = socket.accept().unwrap();
+            let mut question = [0];
+
+            start.read_exact(&mut question).unwrap();
+
+            if answers {
+                start.write_all(&question).unwrap();
+            }
+
+            // Closing the connection would say that nobody carries it out.
+            (Request::from_code(question[0]).unwrap(), start)
+        })
+    });
+
+    for request in [recording, region] {
+        let Err(error) = acquire(profile.path(), RepeatLaunch::Ask(request)) else {
+            panic!("nobody has confirmed {request:?}");
+        };
+
+        assert!(error.to_string().contains("has not confirmed"), "{error}");
+    }
+
+    // Another start is a wish of its own, and the window can be asked for twice.
+    assert!(is_running(profile.path(), RepeatLaunch::Ask(region)));
+    assert!(is_running(profile.path(), SHOW));
+    assert_eq!(
+        instance.join().unwrap().map(|(request, _)| request),
+        [recording, region, region, Request::Show, Request::Show]
     );
 }
 

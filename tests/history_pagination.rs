@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use chrono::{Days, Local, NaiveTime};
 use sharer::{
     MAX_HISTORY_PAGE_SIZE,
@@ -345,6 +347,257 @@ fn local_paths_and_history_mutations_persist() {
 
     storage.remove_history(uploaded).unwrap();
     assert_eq!(entry_count(&storage), 0);
+}
+
+#[test]
+fn a_new_capture_takes_nothing_but_its_path_from_older_records() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = PlatformStorage::open_in(directory.path()).unwrap();
+    let [reused, other] = ["capture.png", "other.png"].map(|name| directory.path().join(name));
+    let of = |path| HistoryEntry::local("capture.png".to_owned(), 1, path);
+    let uploaded = |path| HistoryEntry {
+        uploaded_at: 1,
+        link: "https://files.example/a".to_owned(),
+        delete_url: "https://files.example/delete/a".to_owned(),
+        expires_at: "3 hours (host policy)".to_owned(),
+        ..of(path)
+    };
+    let ids = [
+        of(&reused),
+        uploaded(&reused),
+        // The host has not told whether it took the file.
+        HistoryEntry {
+            uploaded_at: 1,
+            ..of(&reused)
+        },
+        uploaded(&other),
+        uploaded(Path::new("")),
+    ]
+    .map(|entry| storage.insert_history(&entry).unwrap());
+    let stored = |id| storage.history_entry(id).unwrap().unwrap();
+    let before = ids.map(stored);
+    let database = rusqlite::Connection::open(directory.path().join("sharer.sqlite3")).unwrap();
+
+    database
+        .execute_batch(
+            "CREATE TRIGGER refuse_entry BEFORE INSERT ON upload_history
+             BEGIN SELECT RAISE(ABORT, 'injected database failure'); END;",
+        )
+        .unwrap();
+    storage.insert_new_capture(&of(&reused)).unwrap_err();
+    assert_eq!(
+        ids.map(stored),
+        before,
+        "a capture without a record takes no path"
+    );
+    database.execute_batch("DROP TRIGGER refuse_entry").unwrap();
+
+    // It was only uploaded, so it has no file that could be the one of another record.
+    storage
+        .insert_new_capture(&uploaded(Path::new("")))
+        .unwrap();
+    assert_eq!(ids.map(stored), before);
+
+    let new = storage.insert_new_capture(&of(&reused)).unwrap();
+
+    assert_eq!(Path::new(&stored(new).local_path), reused);
+    assert_eq!(
+        ids.map(stored),
+        before.map(|entry| HistoryEntry {
+            local_path: if Path::new(&entry.local_path) == reused {
+                String::new()
+            } else {
+                entry.local_path
+            },
+            ..entry
+        })
+    );
+
+    // A second upload of the same file is another record beside the first one.
+    storage.insert_history(&uploaded(&reused)).unwrap();
+    assert_eq!(Path::new(&stored(new).local_path), reused);
+}
+
+/// The first file was taken away during its upload, and the next capture has got its name.
+#[test]
+fn a_finished_upload_gets_its_links_but_not_the_file_of_a_newer_capture() {
+    for [is_original_removed, is_newer_removed] in
+        [[false, false], [true, false], [false, true], [true, true]]
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = PlatformStorage::open_in(directory.path()).unwrap();
+        let path = directory.path().join("capture.png");
+        let mut original = HistoryEntry::local("capture.png".to_owned(), 1, &path);
+
+        original.id = storage.insert_new_capture(&original).unwrap();
+        let newer = storage
+            .insert_new_capture(&HistoryEntry::local("capture.png".to_owned(), 2, &path))
+            .unwrap();
+
+        if is_original_removed {
+            storage.remove_history(original.id).unwrap();
+        }
+
+        if is_newer_removed {
+            storage.remove_history(newer).unwrap();
+        }
+
+        let mut uploaded = HistoryEntry {
+            uploaded_at: 1,
+            link: "https://files.example/a".to_owned(),
+            delete_url: "https://files.example/delete/a".to_owned(),
+            ..original.clone()
+        };
+        let expected = HistoryEntry {
+            local_path: String::new(),
+            ..uploaded.clone()
+        };
+
+        storage
+            .complete_history_upload(&original, &mut uploaded)
+            .unwrap();
+        assert_eq!(
+            uploaded,
+            HistoryEntry {
+                id: uploaded.id,
+                ..expected
+            }
+        );
+        assert!(is_original_removed || uploaded.id == original.id);
+        assert_eq!(
+            storage.history_entry(uploaded.id).unwrap(),
+            Some(uploaded.clone())
+        );
+
+        if !is_newer_removed {
+            let newer = storage.history_entry(newer).unwrap().unwrap();
+
+            assert_eq!(Path::new(&newer.local_path), path);
+        }
+    }
+}
+
+/// `SQLite` gives the number of a removed record to the next one, here with the same path.
+#[test]
+fn an_entry_keeps_its_number_and_its_file_only_with_its_own_record() {
+    for (is_removed, has_newer) in [(false, false), (true, false), (false, true), (true, true)] {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = PlatformStorage::open_in(directory.path()).unwrap();
+        let path = directory.path().join("capture.png");
+        let mut entry = HistoryEntry {
+            link: "https://files.example/a".to_owned(),
+            ..HistoryEntry::local("capture.png".to_owned(), 1, &path)
+        };
+
+        entry.id = storage.insert_new_capture(&entry).unwrap();
+        let recorded = entry.clone();
+
+        if is_removed {
+            storage.remove_history(entry.id).unwrap();
+        }
+
+        if has_newer {
+            let newer = HistoryEntry::local("capture.png".to_owned(), 2, &path);
+            let id = storage.insert_new_capture(&newer).unwrap();
+
+            assert_eq!(id == entry.id, is_removed);
+        }
+
+        storage.follow_record(&mut entry).unwrap();
+        assert_eq!(
+            entry,
+            HistoryEntry {
+                id: if is_removed { 0 } else { recorded.id },
+                local_path: if is_removed || has_newer {
+                    String::new()
+                } else {
+                    recorded.local_path.clone()
+                },
+                ..recorded
+            }
+        );
+    }
+}
+
+/// The database was locked at first, so nothing knows them in the order in which they were made.
+#[test]
+fn only_the_newest_of_several_captures_with_one_name_gets_the_file_however_late_they_are_recorded()
+{
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = PlatformStorage::open_in(directory.path()).unwrap();
+        let path = directory.path().join("capture.png");
+
+        for moment in order {
+            let original = HistoryEntry {
+                created_at: 100 + moment,
+                ..HistoryEntry::local("capture.png".to_owned(), 1, &path)
+            };
+            let mut uploaded = HistoryEntry {
+                created_at: 200,
+                uploaded_at: 200,
+                link: format!("https://files.example/{moment}"),
+                ..original.clone()
+            };
+
+            storage
+                .complete_history_upload(&original, &mut uploaded)
+                .unwrap();
+            assert_eq!(uploaded.created_at, original.created_at);
+            assert_eq!(storage.history_entry(uploaded.id).unwrap(), Some(uploaded));
+        }
+
+        let mut records = storage.history_page(0, 25).unwrap();
+
+        records.retain(|record| !record.local_path.is_empty());
+        assert_eq!(records.len(), 1, "{order:?}");
+        assert_eq!(records[0].link, "https://files.example/2", "{order:?}");
+    }
+}
+
+/// The older one gets a second link while the newer one has no record yet.
+#[test]
+fn a_second_link_does_not_make_a_capture_newer_than_the_next_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = PlatformStorage::open_in(directory.path()).unwrap();
+    let path = directory.path().join("capture.png");
+    let capture = |created_at| HistoryEntry {
+        created_at,
+        ..HistoryEntry::local("capture.png".to_owned(), 1, &path)
+    };
+    let uploaded = |original: &HistoryEntry, uploaded_at| HistoryEntry {
+        created_at: uploaded_at,
+        uploaded_at,
+        link: format!("https://files.example/{uploaded_at}"),
+        ..original.clone()
+    };
+    let mut first = uploaded(&capture(100), 100);
+
+    first.id = storage.insert_new_capture(&first).unwrap();
+    let mut second = uploaded(&first, 160);
+
+    storage
+        .complete_history_upload(&first, &mut second)
+        .unwrap();
+    assert_eq!((second.created_at, second.uploaded_at), (100, 160));
+    assert_eq!(second.local_path, first.local_path);
+
+    let newer = capture(150);
+    let mut late = uploaded(&newer, 170);
+
+    storage.complete_history_upload(&newer, &mut late).unwrap();
+    let mut records = storage.history_page(0, 25).unwrap();
+
+    assert_eq!(records.len(), 3);
+    records.retain(|record| !record.local_path.is_empty());
+    assert_eq!(records, [late]);
 }
 
 #[test]

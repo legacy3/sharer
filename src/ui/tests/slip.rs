@@ -22,6 +22,7 @@ use crate::{
         },
     },
     tray::TrayAction,
+    ui::words,
 };
 
 /// Shorter than the time that a slip stays.
@@ -57,7 +58,7 @@ fn slip(app: &mut TestApp<'_>) -> Option<Slip> {
 #[gpui_kit::test]
 fn a_saved_capture_offers_what_people_do_next(cx: &mut TestAppContext) {
     let mut app = TestApp::open_with(cx, |config| {
-        config.uploader_kind = UploaderKind::Uguu;
+        config.uploader_kind = UploaderKind::Litterbox;
     });
 
     app.slip(saved);
@@ -68,7 +69,7 @@ fn a_saved_capture_offers_what_people_do_next(cx: &mut TestAppContext) {
     );
     assert_eq!(app.find("slip-copy").label(), Some("Copy image"));
     assert_eq!(app.find("slip-open").label(), Some("Open"));
-    assert_eq!(app.find("slip-upload").label(), Some("Upload to Uguu"));
+    assert_eq!(app.find("slip-upload").label(), Some("Upload to Litterbox"));
 
     app.click("slip-body");
     assert_eq!(slip(&mut app), None);
@@ -89,6 +90,38 @@ fn what_the_clipboard_has_of_an_hdr_capture_is_named(cx: &mut TestAppContext) {
         spoken(&mut app),
         format!("Saved on this {COMPUTER}. region-hdr.jpg. Standard version copied")
     );
+}
+
+/// The answer to a shortcut that came too early leaves together with the job.
+#[gpui_kit::test]
+fn a_result_says_that_the_next_request_did_not_start(cx: &mut TestAppContext) {
+    const NOTE: &str = "The next request did not start. Try again.";
+
+    let mut app = TestApp::open(cx);
+
+    app.slip(|desktop| {
+        desktop.state.work = Work::Saving;
+        desktop.run(TrayAction::Screenshot);
+        saved(desktop);
+    });
+    assert_eq!(slip(&mut app), Some(Slip::Result));
+    assert_eq!(
+        spoken(&mut app),
+        format!("Saved on this {COMPUTER}. Image copied. {NOTE}")
+    );
+    assert!(app.shows("slip-open"));
+
+    // It breaks before it is cut off, so it only must not run into the button.
+    let note = app.find("slip-more").bounds();
+    let button = app.find("slip-copy").bounds();
+
+    assert!(
+        note.bottom() + px(4.) <= button.top(),
+        "{note:?}, {button:?}"
+    );
+
+    app.change(saved);
+    assert!(!spoken(&mut app).contains(NOTE));
 }
 
 #[gpui_kit::test]
@@ -424,7 +457,7 @@ fn spoken(app: &mut TestApp<'_>) -> String {
 #[gpui_kit::test]
 fn a_failed_upload_stays_until_somebody_has_seen_it(cx: &mut TestAppContext) {
     let mut app = TestApp::open_with(cx, |config| {
-        config.uploader_kind = UploaderKind::Uguu;
+        config.uploader_kind = UploaderKind::Litterbox;
     });
 
     app.slip(|desktop| {
@@ -535,6 +568,13 @@ fn a_deletion_link_that_was_not_recorded_can_be_copied(cx: &mut TestAppContext) 
     assert_eq!(slip(&mut app), Some(Slip::Failure));
     assert_eq!(app.find("slip-copy").label(), Some("Copy deletion link"));
     assert!(!spoken(&mut app).contains("https://"));
+
+    // The page says it as well, until something else is on it.
+    app.open_again();
+    let note = app.find(("result-problem", 1_usize));
+    let hint = note.label().unwrap();
+
+    assert!(hint.starts_with(words::DELETION_LINK_AT_RISK), "{hint}");
 }
 
 /// The link is there. Only the clipboard was in use by another program.

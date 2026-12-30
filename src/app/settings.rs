@@ -218,14 +218,33 @@ impl Desktop {
         );
     }
 
+    /// Draft the chosen folder. The last one stays if the settings would turn it into another one.
     pub(crate) fn capture_folder_chosen(&mut self, path: &Path) {
-        let path = path.to_string_lossy().into_owned();
+        let is_setup =
+            self.state.wizard.visible && std::mem::take(&mut self.state.wizard.picks_folder);
+        let refused = match path.to_str() {
+            None => "its path is not valid Unicode",
 
-        if self.state.wizard.visible && std::mem::take(&mut self.state.wizard.picks_folder) {
-            self.edit_wizard(|wizard| wizard.draft.capture_directory = path);
-        } else {
-            self.edit_settings(|draft| draft.capture_directory = path);
-        }
+            Some(path) if path != path.trim() => "its path ends with a space",
+
+            Some(path) => {
+                let path = path.to_owned();
+
+                if is_setup {
+                    self.edit_wizard(|wizard| wizard.draft.capture_directory = path);
+                } else {
+                    self.edit_settings(|draft| draft.capture_directory = path);
+                }
+
+                return;
+            }
+        };
+
+        self.notify(
+            NoticeArea::Application,
+            format!("This folder cannot be used: {refused}"),
+            true,
+        );
     }
 
     /// Open folder that the draft names, creating it when necessary.
@@ -584,7 +603,14 @@ pub(super) fn wizard_config(wizard: &Wizard, saved: &AppConfig) -> Result<AppCon
     ensure_default_capture_directory(&mut next)?;
 
     if wizard.provider.is_some() {
-        ensure_whole_header(&next)?;
+        // As in the settings, half a header is no obstacle if it is saved for this address.
+        let is_saved = next.upload_header_endpoint == saved.upload_header_endpoint
+            && keeps_header(&next, saved);
+
+        if !is_saved {
+            ensure_whole_header(&next)?;
+        }
+
         next.upload_target().validate()?;
     }
 
@@ -628,7 +654,8 @@ fn apply_provider(next: &mut AppConfig, provider: UploaderKind, draft: &AppConfi
 
         UploaderKind::Sul => sul.trim().clone_into(&mut next.uploader_credentials.sul),
 
-        UploaderKind::Uguu
+        UploaderKind::ImgFish
+        | UploaderKind::Uguu
         | UploaderKind::Catbox
         | UploaderKind::Vgy
         | UploaderKind::TransferSh => {}
