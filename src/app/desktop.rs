@@ -174,6 +174,8 @@ pub(super) struct Pending {
     pub introduction: bool,
     /// The dialog for a file to upload is open, and has not answered yet.
     pub file_dialog: bool,
+    /// A shortcut in the setup captures this once a slow drive has answered.
+    pub setup_capture: Option<TrayAction>,
     /// The number of the failure that the user has seen without the window.
     pub told_failure: Option<u64>,
     /// What a start of `ShareR` has asked for, as long as it has not happened.
@@ -645,7 +647,7 @@ impl Desktop {
     pub(crate) fn window_minimized(&mut self, is_minimized: bool) {
         match (self.state.window, is_minimized) {
             (WindowPresence::Behind | WindowPresence::Shown, true) => {
-                self.state.window = WindowPresence::Minimized;
+                self.put_away(WindowPresence::Minimized);
             }
 
             (WindowPresence::Minimized, false) => {
@@ -721,7 +723,7 @@ impl Desktop {
     /// A capture or a preserved draft took the window off the screen.
     pub(crate) fn window_hidden(&mut self) {
         if self.state.window.is_open() {
-            self.state.window = WindowPresence::Hidden;
+            self.put_away(WindowPresence::Hidden);
         }
 
         self.introduce_tray();
@@ -736,7 +738,7 @@ impl Desktop {
     pub(crate) fn window_closed(&mut self) {
         // Without the field that listens, nothing would ever register the shortcuts again.
         self.finish_shortcut_recording();
-        self.state.window = WindowPresence::Closed;
+        self.put_away(WindowPresence::Closed);
 
         let was_asked = self.state.confirmation.take().is_some();
         let was_set_up = self.close_finished_encoder_setup();
@@ -821,6 +823,13 @@ impl Desktop {
         if failed && self.state.window != WindowPresence::Shown {
             self.bring_up_window();
         }
+    }
+
+    /// The window has left the screen.
+    fn put_away(&mut self, presence: WindowPresence) {
+        self.state.window = presence;
+        // By now the screen shows something else, which nobody wanted to capture.
+        self.pending.setup_capture = None;
     }
 
     /// Begin an action, or refuse it. Returns whether it has begun.

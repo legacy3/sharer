@@ -80,9 +80,9 @@ impl Desktop {
             && self.state.window.is_on_screen()
             && self.state.wizard.step == WizardStep::Review
         {
-            self.finish_setup_and(move |desktop| {
-                // Whoever has put the window away meanwhile does not expect a capture any more.
-                if desktop.state.window.is_on_screen() {
+            self.pending.setup_capture = Some(action);
+            self.finish_setup_and(|desktop| {
+                if let Some(action) = desktop.pending.setup_capture.take() {
                     desktop.run(action);
                 }
             });

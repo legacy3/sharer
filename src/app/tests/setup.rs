@@ -1343,12 +1343,21 @@ fn a_shortcut_waits_for_a_slow_drive_and_captures_once() {
 fn a_shortcut_captures_nothing_after_the_window_was_put_away() {
     type PutAway = fn(&mut Desktop);
 
-    let ways: [PutAway; 2] = [
+    let ways: [PutAway; 4] = [
         |desktop| {
             desktop.close_requested();
             desktop.window_hidden();
         },
+        |desktop| {
+            desktop.close_requested();
+            desktop.window_hidden();
+            desktop.window_shown();
+        },
         |desktop| desktop.window_minimized(true),
+        |desktop| {
+            desktop.window_minimized(true);
+            desktop.window_minimized(false);
+        },
     ];
 
     for (index, put_away) in ways.into_iter().enumerate() {
