@@ -295,6 +295,61 @@ fn a_setup_that_only_an_old_init_has_finished_is_open_again() {
     }
 }
 
+/// Version 0.1.0 uploaded every capture, and had no setting that could say so.
+#[test]
+fn a_profile_that_only_ever_uploaded_is_asked_again() {
+    use crate::storage::PlatformStorage;
+
+    let first: Value = serde_json::from_str(include_str!(
+        "../tests/fixtures/settings-0.1.0-upload-only.json"
+    ))
+    .unwrap();
+    let behavior = |changes: &[(&str, bool)]| {
+        let mut stored = first.clone();
+
+        for (name, value) in changes {
+            stored[*name] = (*value).into();
+        }
+
+        AppConfig::decoded(stored.to_string().as_bytes())
+            .unwrap()
+            .behavior
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let storage = PlatformStorage::open_in(directory.path()).unwrap();
+
+    storage
+        .write(CONFIG_KEY, first.to_string().as_bytes())
+        .unwrap();
+    let mut upgraded = AppConfig::load(&storage).unwrap();
+
+    upgraded.validate().unwrap();
+    assert!(!upgraded.behavior.onboarding_complete);
+    assert!(!upgraded.behavior.auto_upload_captures);
+    assert!(upgraded.behavior.save_captures);
+    assert_eq!(upgraded.capture_directory, "/captures");
+    assert_eq!(upgraded.uploader_url, "https://uploads.example.test/upload");
+
+    // The question is still open after the next start, whatever is stored until then.
+    upgraded
+        .save_history_view(&storage, HistoryView::Pictures)
+        .unwrap();
+    assert_eq!(AppConfig::load(&storage).unwrap(), upgraded);
+
+    let saving = behavior(&[("save_captures", true)]);
+
+    assert!(saving.onboarding_complete && saving.save_captures);
+    assert!(!saving.auto_upload_captures);
+
+    // Newer versions store an answer, and nobody else changes that.
+    for uploads in [false, true] {
+        let answered = behavior(&[("auto_upload_captures", uploads)]);
+
+        assert!(answered.onboarding_complete && !answered.save_captures);
+        assert_eq!(answered.auto_upload_captures, uploads);
+    }
+}
+
 #[test]
 fn loading_saved_preferences_preserves_explicit_choices_and_credentials() {
     use crate::storage::PlatformStorage;

@@ -245,9 +245,13 @@ ShareR --history --history-limit 5 --json
 ShareR --renderer software
 ```
 
+A command that uploads does so at once, and everybody with the link can open the file. Until you choose a host, it is Litterbox, which needs no account and deletes the file after 3 days. `--init` chooses another one for good, `--uploader` or `--uploader-url` for one upload. The desktop app uploads every capture only after you have agreed to that.
+
 Before you have finished the setup of the desktop app, `--init` takes its place: the app opens without it, saves captures on this computer, and uploads one only when you ask for it. You can turn on **Upload every capture** in its settings. After the setup, `--init` changes only the host and keeps your other choices.
 
 `--init` of version 0.1.3 also turned on uploads of every capture. If nothing else was ever saved in such a profile, the app shows its setup once after the upgrade, and running `--init` again turns these uploads off. If version 0.2.0 has saved settings there since, ShareR cannot tell them from your own choice, so look whether **Upload every capture** is on.
+
+Version 0.1.0 uploaded every capture without a setting for it. Newer versions do that only after you have agreed. If you had turned off local copies there, ShareR saves captures on this computer after the upgrade and shows its setup once. You can choose uploads again in it.
 
 A running desktop app shows a host that was configured with `--init` after its next start. Until then it goes on with its own. Saving other settings there keeps the new host, even if you have typed an address or a key for a host that is not chosen. Choosing another host there or changing the chosen one replaces it, and so does turning on uploads of every capture, because they go only to the host that you saw. A new key for that same host stays.
 
@@ -293,6 +297,8 @@ Settings and upload history live in `sharer.sqlite3`. A recording stays in the f
 | Linux    | `$XDG_CONFIG_HOME/sharer`, or `~/.config/sharer` | The same                     |
 
 Close ShareR before copying the database. It contains settings, capture history, local file paths, and sensitive deletion URLs. Local captures are stored separately under the configured capture directory, which defaults to `Pictures/ShareR`.
+
+Make such a copy before you go back to an older version. When an older version saves its settings, it drops all that it does not know, and those start with their defaults after the next upgrade. Look then at **Check for updates when ShareR starts**, and at **Delete after** if you use Litterbox.
 
 If the database or the settings in it are damaged, ShareR says so at the start and offers to begin with default settings. It keeps the damaged file next to the new one, and never touches your captures.
 

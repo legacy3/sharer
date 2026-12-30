@@ -71,6 +71,33 @@ fn a_host_that_closed_is_refused_wherever_it_is_named() {
     }
 }
 
+/// Nobody has chosen this host, so it has to be known before the first upload.
+#[test]
+fn the_help_names_the_host_of_a_new_profile() {
+    let target = |arguments: &[&str]| {
+        let cli = Cli::try_parse_from(["ShareR", "capture.png"].iter().chain(arguments)).unwrap();
+
+        upload_target_for_command(&cli, &AppConfig::default()).unwrap()
+    };
+    let unchosen = target(&[]);
+    let help = <Cli as clap::CommandFactory>::command()
+        .render_long_help()
+        .to_string();
+
+    assert_eq!(unchosen.kind, UploaderKind::Litterbox);
+    assert_eq!(unchosen.litterbox_retention.seconds(), 3 * 24 * 60 * 60);
+    assert!(
+        help.contains("uploads go to Litterbox, which deletes them after 3 days"),
+        "{help}"
+    );
+
+    assert_eq!(target(&["--uploader", "catbox"]).kind, UploaderKind::Catbox);
+    assert_eq!(
+        target(&["--uploader-url", "https://uploads.example/upload"]).kind,
+        UploaderKind::Custom
+    );
+}
+
 #[test]
 fn a_login_in_the_address_and_one_in_a_header_are_refused_together() {
     let address = "https://fake-user:fake-password@uploads.example/upload";

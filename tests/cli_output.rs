@@ -192,6 +192,32 @@ fn initialization_turns_off_the_uploads_of_an_older_one() {
     }
 }
 
+/// Version 0.1.0 could be told to save nothing, and had no setting for its uploads.
+#[test]
+fn initialization_leaves_a_profile_that_only_ever_uploaded_with_saved_captures() {
+    let profile = tempfile::tempdir().unwrap();
+    let storage = PlatformStorage::open_in(profile.path()).unwrap();
+
+    storage
+        .write(
+            "application",
+            include_bytes!("fixtures/settings-0.1.0-upload-only.json"),
+        )
+        .unwrap();
+    assert_success(
+        &command(profile.path())
+            .args(["--init", "catbox"])
+            .output()
+            .unwrap(),
+    );
+    let config = AppConfig::load(&storage).unwrap();
+
+    assert_eq!(config.uploader_kind, UploaderKind::Catbox);
+    assert!(config.behavior.onboarding_complete);
+    assert!(config.behavior.save_captures);
+    assert!(!config.behavior.auto_upload_captures);
+}
+
 /// The desktop app can save its settings at the same moment.
 #[test]
 fn initialization_keeps_what_the_desktop_app_is_saving() {

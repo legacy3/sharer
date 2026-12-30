@@ -67,6 +67,8 @@ pub struct Cli {
     pub history: bool,
 
     /// Save an uploader provider or custom endpoint and exit.
+    ///
+    /// Until you choose one, uploads go to Litterbox, which deletes them after 3 days.
     #[arg(
         long,
         value_name = "PROVIDER_OR_URL",

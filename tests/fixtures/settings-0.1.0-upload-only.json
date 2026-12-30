@@ -1,0 +1,35 @@
+{
+  "uploader_kind": "custom",
+  "uploader_url": "https://uploads.example.test/upload",
+  "uploader_credentials": {
+    "imgur": "",
+    "vgy": "",
+    "sul": ""
+  },
+  "upload_header_name": "",
+  "upload_header_value": "",
+  "lifetime_seconds": 86400,
+  "recording_fps": 30,
+  "recording_max_seconds": 300,
+  "capture_directory": "/captures",
+  "capture_naming": {
+    "mode": "active_window",
+    "custom_name": "screenshot"
+  },
+  "shortcuts": {
+    "region": "control+PrintScreen",
+    "recording": "control+shift+PrintScreen",
+    "screen": "PrintScreen",
+    "clipboard": "control+shift+V"
+  },
+  "save_captures": false,
+  "force_sdr_captures": false,
+  "capture_resolution": "native",
+  "resize_quality": "fast",
+  "minimize_to_tray": true,
+  "start_at_login": false,
+  "completion_sound": false,
+  "require_tor": false,
+  "private_capture_names": false,
+  "remove_exif": false
+}

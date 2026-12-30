@@ -1422,8 +1422,9 @@ fn mpf_directory(bytes: &[u8]) -> Result<(usize, usize, bool)> {
 /// Check that the table of all images has only parts that are known.
 ///
 /// It has its version, the number of images and their entries, and around them only zeros.
-/// Such zeros are where [`shorten_mpf`] has taken entries away. The entries can still have anything
-/// in them, so [`repair_mpf`] leaves only one for each image that stays.
+/// Such zeros are where [`shorten_mpf`] has taken entries away.
+/// The entries can still have anything in them.
+/// Because of that, [`repair_mpf`] leaves only one for each image that stays.
 fn validate_mpf_index(bytes: &[u8]) -> Result<()> {
     let (ifd, count, little) = mpf_directory(bytes)?;
     let (entries, images, _) = mpf_entries(bytes)?;

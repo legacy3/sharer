@@ -542,36 +542,39 @@ fn first_launch_continue_and_finish_keep_captures_local_by_default() {
 }
 
 #[test]
-fn an_upgrade_after_nothing_but_an_old_init_asks_before_it_captures() {
-    let directory = tempfile::tempdir().unwrap();
-    let storage = PlatformStorage::open_in(directory.path()).unwrap();
+fn an_upgrade_of_a_profile_that_was_never_asked_starts_with_the_question() {
+    let profiles: [&[u8]; 2] = [
+        include_bytes!("../../../tests/fixtures/settings-0.1.0-upload-only.json"),
+        include_bytes!("../../../tests/fixtures/settings-0.1.3-init.json"),
+    ];
 
-    storage
-        .write(
-            "application",
-            include_bytes!("../../../tests/fixtures/settings-0.1.3-init.json"),
-        )
-        .unwrap();
-    let config = AppConfig::load(&storage).unwrap();
-    let mut fixture = Fixture::in_directory(directory, config, false);
+    for stored in profiles {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = PlatformStorage::open_in(directory.path()).unwrap();
 
-    fixture
-        .desktop
-        .handle(DesktopEvent::Started(Task::Screen), Instant::now());
-    assert!(matches!(fixture.effects()[..], [Effect::ShowWindow]));
-    assert!(fixture.jobs.try_recv().is_err());
-    let wizard = &fixture.desktop.state.wizard;
+        storage.write("application", stored).unwrap();
+        let config = AppConfig::load(&storage).unwrap();
+        let mut fixture = Fixture::in_directory(directory, config, false);
 
-    assert!(wizard.visible);
-    assert!(!wizard.draft.behavior.auto_upload_captures);
+        fixture
+            .desktop
+            .handle(DesktopEvent::Started(Task::Screen), Instant::now());
+        assert!(matches!(fixture.effects()[..], [Effect::ShowWindow]));
+        assert!(fixture.jobs.try_recv().is_err());
+        let wizard = &fixture.desktop.state.wizard;
 
-    fixture.desktop.skip_setup();
-    let saved = fixture.saved_config();
+        assert!(wizard.visible);
+        assert!(!wizard.draft.behavior.auto_upload_captures);
 
-    assert!(saved.behavior.onboarding_complete);
-    assert!(!saved.behavior.auto_upload_captures);
-    assert_eq!(saved.uploader_kind, UploaderKind::Custom);
-    assert_eq!(saved.uploader_url, ENDPOINT);
+        fixture.desktop.skip_setup();
+        let saved = fixture.saved_config();
+
+        assert!(saved.behavior.onboarding_complete);
+        assert!(saved.behavior.save_captures);
+        assert!(!saved.behavior.auto_upload_captures);
+        assert_eq!(saved.uploader_kind, UploaderKind::Custom);
+        assert_eq!(saved.uploader_url, ENDPOINT);
+    }
 }
 
 /// The setup shows that captures are saved, so it has to mean it.

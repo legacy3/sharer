@@ -104,6 +104,8 @@ pub fn windows_https_proxy(address: &str) -> Option<String> {
     }
 }
 
+/// The address of a Windows proxy for HTTPS, spoken to without TLS.
+///
 /// A proxy from the environment, or one for all protocols, says itself how it is reached.
 ///
 /// hyper-util prefers `HTTPS_PROXY` to the entry for HTTPS, and that entry to `ALL_PROXY`.

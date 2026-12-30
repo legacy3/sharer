@@ -513,6 +513,13 @@ impl AppConfig {
             config.behavior.onboarding_complete = false;
         }
 
+        // Version 0.1.0 uploaded every capture, and had no setting for that. If it saved none,
+        // nothing would be left to do with one. Only the setup may ask about uploads again.
+        if stored.get("auto_upload_captures").is_none() && !config.behavior.save_captures {
+            config.behavior.save_captures = true;
+            config.behavior.onboarding_complete = false;
+        }
+
         if config.upload_header_endpoint.is_none() {
             config.upload_header_endpoint =
                 Some(canonical_uploader_endpoint(&config.uploader_url).unwrap_or_default());
