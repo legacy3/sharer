@@ -531,6 +531,23 @@ fn an_upload_that_cannot_work_is_not_called_public(cx: &mut TestAppContext) {
     assert!(!row(&mut app, "Your own server").contains("Needs"));
 }
 
+/// The row must not ask for a key that is there already.
+#[gpui_kit::test]
+fn a_key_that_cannot_be_sent_is_not_called_missing(cx: &mut TestAppContext) {
+    let mut app = configured(cx, SettingsSection::Upload, |config| {
+        config.uploader_kind = UploaderKind::Imgur;
+        "client\u{7f}id".clone_into(&mut config.uploader_credentials.imgur);
+    });
+    let row = app.find(one("host", "Imgur"));
+
+    assert!(
+        row.label()
+            .is_some_and(|row| row.starts_with("Imgur, Check the client ID, ")),
+        "{:?}",
+        row.label()
+    );
+}
+
 #[gpui_kit::test]
 fn no_host_moves_when_another_one_is_chosen(cx: &mut TestAppContext) {
     // All of them are shown because of the chosen one, and stay when it is another one.

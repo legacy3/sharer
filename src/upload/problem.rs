@@ -109,8 +109,21 @@ fn is_kind(error: &(dyn StdError + 'static), kind: Kind) -> bool {
 impl UploadTarget {
     /// Explain an answer other than success.
     pub(super) fn refused(&self, status: StatusCode, answer: &[u8]) -> anyhow::Error {
+        let details = self.answered(status, answer);
         let answer = self.readable(&String::from_utf8_lossy(answer));
         let (kind, words) = self.words_for(status, &answer);
+
+        UploadProblem {
+            kind,
+            words,
+            details: Some(details),
+        }
+        .into()
+    }
+
+    /// Such an answer alone, without words about what helps.
+    pub(super) fn answered(&self, status: StatusCode, answer: &[u8]) -> Details {
+        let answer = self.readable(&String::from_utf8_lossy(answer));
         let code = status.as_u16();
         let answer = if answer.is_empty() {
             status.canonical_reason().unwrap_or("no reason given")
@@ -118,12 +131,7 @@ impl UploadTarget {
             &answer
         };
 
-        UploadProblem {
-            kind,
-            words,
-            details: Some(Details(format!("HTTP {code}: {answer}"))),
-        }
-        .into()
+        Details(format!("HTTP {code}: {answer}"))
     }
 
     /// Whether the host gets something that it can refuse as a key.

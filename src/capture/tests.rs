@@ -102,21 +102,21 @@ fn a_window_of_another_virtual_desktop_is_not_on_the_screen() {
         desktops.can_show(own)
     };
 
-    // Openbox and KWin name the first display for all of them, and Mutter only does it once.
-    for displays in [[Some(0); 3].as_slice(), &[Some(0)]] {
-        assert!(can_show(Some(1), Some(1), displays));
-        assert!(!can_show(Some(2), Some(1), displays));
-        assert!(!can_show(Some(0), Some(1), displays));
-        assert!(
-            can_show(Some(u32::MAX), Some(1), displays),
-            "on all of them"
-        );
-        assert!(
-            can_show(None, Some(1), displays),
-            "a window without a number"
-        );
-        assert!(can_show(Some(2), None, displays), "no virtual desktops");
-    }
+    // Openbox and KWin name the first display for all of them.
+    let displays = [Some(0); 3];
+
+    assert!(can_show(Some(1), Some(1), &displays));
+    assert!(!can_show(Some(2), Some(1), &displays));
+    assert!(!can_show(Some(0), Some(1), &displays));
+    assert!(
+        can_show(Some(u32::MAX), Some(1), &displays),
+        "on all of them"
+    );
+    assert!(
+        can_show(None, Some(1), &displays),
+        "a window without a number"
+    );
+    assert!(can_show(Some(2), None, &displays), "no virtual desktops");
 
     // The first and the third one belong to the first display of i3, the second to another.
     let displays = [Some(0), Some(1), Some(0)];
@@ -126,8 +126,13 @@ fn a_window_of_another_virtual_desktop_is_not_on_the_screen() {
     assert!(!can_show(Some(2), Some(0), &displays));
     // Compiz has one large desktop, and its parts begin where there is no display.
     assert!(!can_show(Some(1), Some(0), &[None, None]));
-    // Awesome does not say what the other displays show.
-    assert!(can_show(Some(1), Some(0), &[]));
+
+    // Herbstluftwm names only one place, and awesome none, but each display shows another one.
+    for displays in [[Some(0)].as_slice(), &[]] {
+        assert!(can_show(Some(1), Some(0), displays));
+        assert!(can_show(Some(0), Some(1), displays));
+        assert!(can_show(Some(2), Some(1), displays));
+    }
 }
 
 #[cfg(target_os = "linux")]

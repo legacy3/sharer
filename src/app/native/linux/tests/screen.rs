@@ -70,6 +70,31 @@ fn frame(screen: &CapturedScreen, [x, y, width, height]: [u16; 4]) -> RgbaImage 
     RgbaImage::from_raw(width, height, capturer.capture_rgba().unwrap().unwrap()).unwrap()
 }
 
+/// Look at the desktop while its programs draw everything in twice the size.
+fn in_twice_the_size<T>(x11: &X11, look: impl FnOnce() -> T) -> T {
+    let resources = AtomEnum::RESOURCE_MANAGER;
+
+    x11.connection
+        .change_property8(
+            PropMode::REPLACE,
+            x11.root,
+            resources,
+            AtomEnum::STRING,
+            b"Xft.dpi:\t192\n",
+        )
+        .unwrap();
+    x11.connection.sync().unwrap();
+
+    let seen = look();
+
+    x11.connection
+        .delete_property(x11.root, resources.into())
+        .unwrap();
+    x11.connection.sync().unwrap();
+
+    seen
+}
+
 /// Whether two colors are the same, apart from what a display with few of them cannot show.
 fn is_close(shown: [u8; 4], painted: [u8; 3]) -> bool {
     const COARSEST_STEP: u8 = 8;
@@ -109,7 +134,6 @@ fn a_scaled_desktop_is_captured_in_its_own_pixels_and_colors() {
         whole.width_in_pixels / 2 + 1,
         whole.height_in_pixels / 2 + 1,
     );
-    let resources = AtomEnum::RESOURCE_MANAGER;
     let mut place = left;
     let stripes = COLORS.map(|color| {
         let stripe = paint(&x11, color, [place, top, STRIPE, HEIGHT]);
@@ -118,29 +142,18 @@ fn a_scaled_desktop_is_captured_in_its_own_pixels_and_colors() {
         stripe
     });
 
-    x11.connection
-        .change_property8(
-            PropMode::REPLACE,
-            x11.root,
-            resources,
-            AtomEnum::STRING,
-            b"Xft.dpi:\t192\n",
-        )
-        .unwrap();
-    x11.connection.flush().unwrap();
+    let (screen, film) = in_twice_the_size(&x11, || {
+        let screen = freeze_displays().unwrap().swap_remove(0);
+        let film = frame(&screen, [left, top, WIDTH, HEIGHT]);
 
-    let screen = freeze_displays().unwrap().swap_remove(0);
-    let film = frame(&screen, [left, top, WIDTH, HEIGHT]);
-
-    x11.connection
-        .delete_property(x11.root, resources.into())
-        .unwrap();
+        (screen, film)
+    });
 
     for stripe in stripes {
         x11.connection.destroy_window(stripe).unwrap();
     }
 
-    x11.connection.flush().unwrap();
+    x11.connection.sync().unwrap();
 
     assert_eq!(
         screen.selector_dimensions(),
@@ -156,6 +169,37 @@ fn a_scaled_desktop_is_captured_in_its_own_pixels_and_colors() {
             "{x}, {y}: {pixel:?} is not {painted:?}"
         );
     }
+}
+
+#[test]
+#[ignore = "requires an X server with a window manager"]
+fn a_scaled_desktop_with_a_palette_is_not_recorded() {
+    let (_alone, x11) = connect();
+
+    // The other screens do not need xcap, which would record another place.
+    if x11.connection.setup().roots[0].root_depth != 8 {
+        return;
+    }
+
+    let refused = in_twice_the_size(&x11, || {
+        let screen = freeze_displays().unwrap().swap_remove(0);
+        let region = NormalizedRegion::new([0.5, 0.5, 0.25, 0.25]);
+
+        RegionCapturer::new(
+            &screen.chosen_region(region).unwrap(),
+            CaptureResolution::Native,
+            false,
+            std::time::Instant::now,
+        )
+        .err()
+    });
+
+    assert!(
+        refused
+            .unwrap()
+            .to_string()
+            .contains("recording a scaled desktop")
+    );
 }
 
 /// What `xrandr --setmonitor` makes. An output can be missing, as in the second half of a display.
@@ -176,19 +220,17 @@ fn monitor(x11: &X11, name: &str, [x, y, width, height]: [u16; 4], outputs: &[u3
 fn every_display_is_captured_once_whatever_is_connected_to_it() {
     let (_alone, x11) = connect();
     let whole = &x11.connection.setup().roots[0];
-    let (half, height) = (whole.width_in_pixels / 2, whole.height_in_pixels);
+    let (width, height) = (whole.width_in_pixels, whole.height_in_pixels);
+    let half = width / 2;
+    let rest = width - half;
     let physical = x11.connection.randr_get_monitors(x11.root, true).unwrap();
     let physical = physical.reply().unwrap().monitors.swap_remove(0);
     let monitors = [
         monitor(&x11, "left", [0, 0, half, height], &physical.outputs),
-        monitor(&x11, "right", [half, 0, half, height], &[]),
-        monitor(&x11, "clone of right", [half, 0, half, height], &[]),
-        monitor(
-            &x11,
-            "beyond",
-            [whole.width_in_pixels, 0, half, height],
-            &[],
-        ),
+        // The desktop ends before this one does.
+        monitor(&x11, "right", [half, 0, width, height], &[]),
+        monitor(&x11, "clone of right", [half, 0, rest, height], &[]),
+        monitor(&x11, "beyond", [width, 0, half, height], &[]),
     ];
     let names = monitors.each_ref().map(|monitor| monitor.name);
     let colors = [[255, 0, 0], [0, 0, 255]];
@@ -201,8 +243,9 @@ fn every_display_is_captured_once_whatever_is_connected_to_it() {
         x11.connection.randr_set_monitor(x11.root, monitor).unwrap();
     }
 
-    x11.connection.flush().unwrap();
+    x11.connection.sync().unwrap();
 
+    let places = x11.monitors();
     let screens = freeze_displays();
     let films = screens.as_ref().map(|screens| {
         screens
@@ -220,17 +263,35 @@ fn every_display_is_captured_once_whatever_is_connected_to_it() {
         x11.connection.destroy_window(window).unwrap();
     }
 
-    x11.connection.flush().unwrap();
+    x11.connection.sync().unwrap();
+
+    let screens = screens.as_ref().unwrap().iter().map(|screen| {
+        let ((x, y), (width, height)) = (screen.selector_position(), screen.selector_dimensions());
+
+        PhysicalBounds {
+            x,
+            y,
+            width,
+            height,
+        }
+    });
+    let screens = screens.collect::<Vec<_>>();
 
     assert_eq!(
-        screens
-            .as_ref()
-            .unwrap()
-            .iter()
-            .map(|screen| (screen.selector_position(), screen.selector_dimensions()))
-            .collect::<Vec<_>>(),
-        [0, half].map(|x| ((x.into(), 0), (half.into(), height.into())))
+        screens,
+        [(0, half), (half, rest)].map(|(x, width)| PhysicalBounds {
+            x: x.into(),
+            y: 0,
+            width: width.into(),
+            height: height.into(),
+        })
     );
+
+    // The overlay of a display fills this place with the picture.
+    let mut places = places.unwrap();
+
+    places.dedup();
+    assert_eq!(places, screens);
 
     for (film, color) in films.unwrap().iter().zip(colors) {
         assert!(
@@ -276,6 +337,8 @@ fn is_offered(title: &str) -> bool {
 #[test]
 #[ignore = "requires an X server with a window manager"]
 fn a_window_of_another_desktop_is_not_offered_and_gives_no_name() {
+    const NORMAL_STATE: u32 = 1;
+
     let (_alone, x11) = connect();
     let seen = open_filling(&x11, "Seen");
     let other = open_filling(&x11, "Other");
@@ -292,23 +355,35 @@ fn a_window_of_another_desktop_is_not_offered_and_gives_no_name() {
     wait_until("back", || x11.is_viewable(other.id));
     assert!(is_offered("Other"));
 
-    // Mutter leaves it mapped, so only the number says that nobody sees it.
+    // Mutter leaves it mapped, and says that nobody sees it.
+    let property = x11.atom("WM_STATE").unwrap();
+
+    for (state, offered) in [(ICONIC_STATE, "Seen"), (NORMAL_STATE, "Other")] {
+        x11.connection
+            .change_property32(PropMode::REPLACE, other.id, property, property, &[state, 0])
+            .unwrap();
+        x11.connection.sync().unwrap();
+        assert!(x11.is_viewable(other.id));
+        assert!(is_offered(offered));
+    }
+
+    // KWin does not say it, so only the number does.
     x11.stand_on(other.id, here + 1).unwrap();
-    x11.connection.flush().unwrap();
+    x11.connection.sync().unwrap();
     assert!(x11.is_viewable(other.id));
     assert!(is_offered("Seen"));
 
     x11.stand_on(other.id, EVERY_DESKTOP).unwrap();
-    x11.connection.flush().unwrap();
+    x11.connection.sync().unwrap();
     assert!(is_offered("Other"), "on every desktop");
 
     x11.connection.delete_property(other.id, number).unwrap();
-    x11.connection.flush().unwrap();
+    x11.connection.sync().unwrap();
     assert!(is_offered("Other"), "without a number");
 
     for window in [seen, other] {
         x11.connection.destroy_window(window.id).unwrap();
     }
 
-    x11.connection.flush().unwrap();
+    x11.connection.sync().unwrap();
 }

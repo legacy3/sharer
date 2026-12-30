@@ -603,6 +603,8 @@ fn everything_but_the_lifetime_stays_in_an_address_as_it_was_typed() {
         ("times=1&Time=2&time%20=3", "times=1&Time=2&time%20=3"),
         ("time=12&token&time=300", "token"),
         ("%74ime=12&t%69me&a=time", "a=time"),
+        // The parser encodes what may not stand in the query of a web address.
+        ("k=a'b c\"\u{fc}&t", "k=a%27b%20c%22%C3%BC&t"),
         ("time", ""),
         ("", ""),
     ] {
@@ -926,7 +928,7 @@ fn a_gateway_that_gives_up_leaves_open_what_the_host_has() {
         );
         assert!(
             told.details
-                .is_some_and(|details| details.contains(&format!("HTTP {}: ", &status[..3]))),
+                .is_some_and(|details| details.starts_with(&format!("HTTP {}: ", &status[..3]))),
             "{status}"
         );
     }

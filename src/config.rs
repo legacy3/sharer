@@ -513,9 +513,10 @@ impl AppConfig {
             config.behavior.onboarding_complete = false;
         }
 
-        // Version 0.1.0 uploaded every capture, and had no setting for that. If it saved none,
-        // nothing would be left to do with one. Only the setup may ask about uploads again.
-        if stored.get("auto_upload_captures").is_none() && !config.behavior.save_captures {
+        // Nobody can choose that captures are neither saved nor uploaded. It is left of version
+        // 0.1.0 if that saved none, because it uploaded all of them, and had no setting for that.
+        // Two processes can store it together as well. Only the setup may ask about uploads again.
+        if !config.behavior.save_captures && !config.behavior.auto_upload_captures {
             config.behavior.save_captures = true;
             config.behavior.onboarding_complete = false;
         }

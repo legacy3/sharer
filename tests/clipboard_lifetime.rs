@@ -5,7 +5,7 @@
 use std::{
     path::Path,
     process::Command,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{LazyLock, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -34,7 +34,13 @@ const READER_VALUE: &str = "SHARER_CLIPBOARD_TEST_VALUE";
 /// The tests run beside each other, and the display has only one clipboard.
 static CLIPBOARD: Mutex<()> = Mutex::new(());
 
+/// Xvfb starts anew when its last client leaves, and a test that connects just then fails.
+/// This client stays until the last test has ended.
+static DISPLAY: LazyLock<App> = LazyLock::new(App::start);
+
 fn only_test() -> MutexGuard<'static, ()> {
+    LazyLock::force(&DISPLAY);
+
     CLIPBOARD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

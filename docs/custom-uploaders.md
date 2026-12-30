@@ -14,13 +14,13 @@ ShareR --init https://uploads.example/upload --header "Authorization: Bearer tok
 
 The header value is stored in ShareR's private per-user database. It is never written to logs.
 
-An address can hold a key as well: a name or a password in front of the host, or something behind a question mark. ShareR then hides the whole address like a password, and the eye beside it shows it. A name or a password in front of the host is sent as the `Authorization` header, so ShareR refuses such an address together with a header of that name. Any other header can be added to it.
+An address can hold a key as well: a name or a password in front of the host, or something behind a question mark. ShareR then hides the whole address like a password, and the eye beside it shows it. A name or a password in front of the host is sent as the `Authorization` header, so ShareR refuses such an address together with a header of that name. Any other header can be added to it. On the command line, `--init ADDRESS --header ":"` removes a saved header.
 
 Headers are bound to the endpoint where they were configured, including its scheme, host, port, path, and query parameters. Equivalent URL spellings (such as the default HTTPS port) share the same binding; fragments are ignored. Changing the endpoint clears the old header. Re-enter the header to authorize it for the new endpoint. Existing saved headers are bound to their existing endpoint when loaded after upgrading.
 
 ## Request
 
-ShareR sends an HTTP `POST` with the file in a multipart field named `file`. An explicit deletion lifetime is added as a `time` query parameter in exact seconds. All other query parameters stay exactly as they were typed, and any existing `time` parameters are replaced.
+ShareR sends an HTTP `POST` with the file in a multipart field named `file`. An explicit deletion lifetime is added as a `time` query parameter in exact seconds. All other query parameters keep their order and spelling, except that characters such as a space, an apostrophe, or `ü` are percent-encoded. Any existing `time` parameters are replaced.
 
 Custom lifetimes can range from 1 second to 1 week. Choose **Never** for **Ask the server to delete after**, or use `--time 0`, to omit the `time` parameter entirely (including any `time` already in the endpoint URL). This permits indefinite storage when the server supports it, but the server's retention policy may still delete uploads. ShareR cannot guarantee permanent storage.
 

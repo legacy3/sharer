@@ -1118,12 +1118,14 @@ impl UploadClient {
         let (status, body) = answer.map_err(|error| transfer.explained(error))?;
 
         if !status.is_success() {
-            let refusal = self.target.refused(status, &body);
-
-            // These come from a gateway, and the host behind it may have the whole file.
             return Err(match status.as_u16() {
-                502 | 504 | 524 => transfer.explained(refusal),
-                _ => refusal,
+                // These come from a gateway, and the host behind it may have the whole file.
+                // Trying again could publish it twice, so only the answer itself is told.
+                502 | 504 | 524 if transfer.is_sent() => {
+                    transfer.explained(self.target.answered(status, &body).into())
+                }
+
+                _ => self.target.refused(status, &body),
             });
         }
 
@@ -1393,7 +1395,8 @@ pub fn web_link(value: &str) -> Result<String> {
 
 /// Replace the lifetime in the address of a server.
 ///
-/// Everything else stays as it was typed, because a server can compare it letter by letter.
+/// Everything else keeps its order and its spelling, because a server can compare them.
+/// Only the parser has encoded what may not stand in a query, such as a space.
 fn endpoint_with_lifetime(endpoint: &Url, lifetime_seconds: u32) -> Url {
     let is_lifetime = |parameter: &str| {
         url::form_urlencoded::parse(parameter.as_bytes()).any(|(name, _value)| name == "time")

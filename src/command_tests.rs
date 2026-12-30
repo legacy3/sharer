@@ -126,6 +126,16 @@ fn a_login_in_the_address_and_one_in_a_header_are_refused_together() {
         assert!(error.contains("Authorization"), "{error}");
         assert!(!error.contains("fake"), "{error}");
     }
+
+    // From the command line, nothing else removes a saved header and keeps the address.
+    let removal = Cli::try_parse_from(["ShareR", "--init", address, "--header", ":"]).unwrap();
+    let target = initialized_upload_target(address, &removal, &saved).unwrap();
+
+    assert_eq!(target.custom_url, address);
+    assert_eq!(
+        (target.header_name, target.header_value),
+        Default::default()
+    );
 }
 
 /// Imgur gets it in a header, and every upload would fail there later.

@@ -152,14 +152,15 @@ impl Desktop {
     /// The windows on the screen, from the topmost to the lowest.
     ///
     /// A window manager lists those of all virtual desktops.
-    /// Many unmap the ones that nobody sees. Mutter does not, so their numbers count as well.
+    /// Most unmap the ones that nobody sees. Mutter only says that they are iconic.
+    /// `KWin` does neither, so their numbers count as well.
     pub(super) fn windows(&self) -> Result<Vec<xcap::Window>> {
         let desktops = self.virtual_desktops();
         let mut windows = all_windows()?;
 
         windows.retain(|window| {
             window.id().is_ok_and(|window| {
-                self.is_viewable(window) && desktops.can_show(self.virtual_desktop(window))
+                self.is_shown(window) && desktops.can_show(self.virtual_desktop(window))
             })
         });
 
@@ -208,12 +209,21 @@ impl Desktop {
         with_borders(client, frame, shadow)
     }
 
-    fn is_viewable(&self, window: u32) -> bool {
-        self.connection
+    /// Whether neither the X server nor the window manager has put a window away.
+    fn is_shown(&self, window: u32) -> bool {
+        const ICONIC_STATE: u32 = 3;
+
+        let is_viewable = self
+            .connection
             .get_window_attributes(window)
             .ok()
             .and_then(|attributes| attributes.reply().ok())
-            .is_some_and(|attributes| attributes.map_state == MapState::VIEWABLE)
+            .is_some_and(|attributes| attributes.map_state == MapState::VIEWABLE);
+
+        is_viewable
+            && self
+                .numbers(window, "WM_STATE", 1)
+                .is_none_or(|state| state != [ICONIC_STATE])
     }
 
     /// The virtual desktop of a window, if the window manager has any.
@@ -263,7 +273,7 @@ impl Desktop {
             .atom;
         let property = self
             .connection
-            .get_property(false, window, atom, AtomEnum::CARDINAL, 0, most)
+            .get_property(false, window, atom, AtomEnum::ANY, 0, most)
             .ok()?
             .reply()
             .ok()?;
@@ -316,32 +326,28 @@ impl Desktop {
 }
 
 /// What a window manager says about its virtual desktops.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct VirtualDesktops {
     /// The one on the screen. If every display shows one of its own, that of the display in use.
     pub(super) current: Option<u32>,
-    /// The display that each of them belongs to. Most window managers name the first one for all.
+    /// The display that each of them belongs to. `KWin` and openbox name the first one for all.
     pub(super) displays: Vec<Option<usize>>,
 }
 
 impl VirtualDesktops {
     /// Whether the numbers allow that a window of this virtual desktop is on the screen.
     pub(super) fn can_show(&self, own: Option<u32>) -> bool {
-        /// Where a window belongs that is shown on every virtual desktop.
-        const EVERY_DESKTOP: u32 = u32::MAX;
+        let display = |desktop: Option<u32>| self.displays.get(desktop?.to_usize()?).copied();
 
-        // Awesome shows one on every display and does not say so, but it unmaps all others.
-        // Whoever leaves them mapped, like Mutter and KWin, gives all the numbers.
-        let Some((own, current)) = own.zip(self.current).filter(|_| !self.displays.is_empty())
-        else {
+        // Herbstluftwm and awesome show one on every display, but name a single place or none.
+        // They unmap all others. A window that is on every desktop has a number without a place.
+        let Some((own_display, current_display)) = display(own).zip(display(self.current)) else {
             return true;
         };
-        let display = |desktop: u32| *self.displays.get(desktop.to_usize()?)?;
 
-        own == current
-            || own == EVERY_DESKTOP
-            || display(own)
-                .zip(display(current))
+        own == self.current
+            || own_display
+                .zip(current_display)
                 .is_some_and(|(own, current)| own != current)
     }
 }

@@ -342,12 +342,18 @@ fn a_profile_that_only_ever_uploaded_is_asked_again() {
     assert!(!saving.auto_upload_captures);
 
     // Newer versions store an answer, and nobody else changes that.
-    for uploads in [false, true] {
-        let answered = behavior(&[("auto_upload_captures", uploads)]);
+    let answered = behavior(&[("auto_upload_captures", true)]);
 
-        assert!(answered.onboarding_complete && !answered.save_captures);
-        assert_eq!(answered.auto_upload_captures, uploads);
-    }
+    assert!(answered.onboarding_complete && !answered.save_captures);
+    assert!(answered.auto_upload_captures);
+
+    // This is no answer: version 0.2.0 could store it together with the view of its settings.
+    let viewed = behavior(&[
+        ("auto_upload_captures", false),
+        ("onboarding_complete", true),
+    ]);
+
+    assert_eq!(viewed, upgraded.behavior);
 }
 
 #[test]

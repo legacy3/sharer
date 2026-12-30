@@ -1,6 +1,6 @@
 # arboard, with six repairs
 
-This is version 3.7.0 of [`arboard`](https://crates.io/crates/arboard), which reads and writes the clipboard for ShareR. The code belongs to the Arboard contributors, see `LICENSE-APACHE.txt` and `LICENSE-MIT.txt`. `Cargo.toml` is the one of the release without its examples.
+This is version 3.7.0 of [`arboard`](https://crates.io/crates/arboard), which reads and writes the clipboard for ShareR. The code belongs to the Arboard contributors, see `LICENSE-APACHE.txt` and `LICENSE-MIT.txt`. `Cargo.toml` is the one of the release without its examples. It also asks for `rustix`, which `read_to_end` below needs, turns off two warnings that Cargo hides for a release, and keeps the copy from being published.
 
 Six things differ from the release. A comment that begins with "Changed for ShareR" marks each of them.
 

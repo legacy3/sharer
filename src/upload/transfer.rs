@@ -154,11 +154,15 @@ impl Transfer {
         self.is_sent.store(true, Ordering::Release);
     }
 
+    pub(super) fn is_sent(&self) -> bool {
+        self.is_sent.load(Ordering::Acquire)
+    }
+
     /// Tell an error from before the last byte from one after it.
     pub(super) fn explained(&self, error: anyhow::Error) -> anyhow::Error {
         let is_told = error.is::<Rejected>() || error.is::<Unanswered>();
 
-        if self.is_sent.load(Ordering::Acquire) && !is_told {
+        if self.is_sent() && !is_told {
             Unanswered::NoLink(error).into()
         } else {
             error
@@ -180,7 +184,7 @@ impl Transfer {
         let mut silence = Duration::ZERO;
 
         loop {
-            let is_sent = self.is_sent.load(Ordering::Acquire);
+            let is_sent = self.is_sent();
             let steps = self.steps.load(Ordering::Relaxed);
 
             if cancellation.is_abandoned() || (cancellation.is_cancelled() && !is_sent) {

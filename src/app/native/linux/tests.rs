@@ -21,6 +21,9 @@ const ICONIC_STATE: u32 = 3;
 
 /// Reach the X server, and keep the other tests from moving the focus and the windows meanwhile.
 ///
+/// What a test changes for the whole display it takes back with `sync` and not with `flush`.
+/// Otherwise the X server can answer the next test first.
+///
 /// The guard knows whether the window manager was seen at work.
 fn connect() -> (MutexGuard<'static, bool>, Rc<X11>) {
     static DESKTOP: Mutex<bool> = Mutex::new(false);
@@ -38,6 +41,10 @@ fn connect() -> (MutexGuard<'static, bool>, Rc<X11>) {
 
     *alone = *alone || has_window_manager(&x11);
     assert!(*alone, "no window manager is running");
+    // The frame around a window of the test before can stay for a moment and cover what comes next.
+    wait_until("empty", || {
+        x11.stacking().is_ok_and(|windows| windows.is_empty())
+    });
 
     (alone, x11)
 }

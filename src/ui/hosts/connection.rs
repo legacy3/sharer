@@ -376,7 +376,12 @@ impl<'a> Connection<'a> {
         // The core has the last word, so a rule that is unknown here is not lost.
         self.target(kind).validate().err().map(|error| Problem {
             field: HostField::key_of(kind),
-            words: words::headline(&error.to_string()),
+            words: if kind == UploaderKind::Imgur {
+                // It is sent in a header, and that does not take every letter.
+                "Remove unsupported characters from the Imgur client ID".into()
+            } else {
+                words::headline(&error.to_string())
+            },
         })
     }
 
@@ -630,9 +635,10 @@ mod tests {
             kind: Some(UploaderKind::Imgur),
             ..connection(&credentials)
         };
+        let words = imgur.problem().unwrap().words;
 
         assert_eq!(field(&imgur), Some(HostField::ImgurKey));
-        assert_eq!(imgur.problem().unwrap().words, "Invalid Imgur client ID");
+        assert!(words.starts_with("Remove unsupported"), "{words}");
     }
 
     /// The core sends an empty value, and would take a key for the name of a header.

@@ -353,6 +353,7 @@ fn note(kind: UploaderKind, host: &Facts, connection: &Connection<'_>) -> &'stat
         Some(HostField::Address) if connection.has(HostField::Address) => "Check the address",
         Some(HostField::HeaderName) if kind == UploaderKind::Custom => "Check the header name",
         Some(HostField::HeaderValue) => "Check the header value",
+        Some(HostField::ImgurKey) if connection.has(HostField::ImgurKey) => "Check the client ID",
         _ => host.note,
     }
 }

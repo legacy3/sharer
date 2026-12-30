@@ -82,7 +82,7 @@ image = { version = "0.25", optional = true, default-features = false, features 
 log = "0.4"
 x11rb = { version = "0.13" }
 wl-clipboard-rs = { version = "0.9.3", optional = true }
-# Added for ShareR, see `read_to_end` in src/platform/linux/wayland.rs.
+# Changed for ShareR: the feature `wayland-data-control` needs this for `read_to_end`.
 rustix = { version = "1.0.2", features = ["event"], optional = true }
 image = { version = "0.25", optional = true, default-features = false, features = [
     "png",
@@ -90,7 +90,7 @@ image = { version = "0.25", optional = true, default-features = false, features 
 parking_lot = "0.12"
 percent-encoding = "2.3.1"
 
-# Cargo hides these for a release, but not for a copy in a folder.
+# Changed for ShareR: Cargo hides these for a release, but not for a copy in a folder.
 [lints.rust]
 deprecated = "allow"
 unused_unsafe = "allow"

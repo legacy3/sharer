@@ -812,18 +812,31 @@ impl X11 {
         Ok(())
     }
 
+    /// The displays, as far as they lie on the desktop. The pictures of them end there as well.
     fn monitors(&self) -> Result<Vec<PhysicalBounds>> {
+        let desktop = self.connection.get_geometry(self.root)?.reply()?;
+        let desktop = PhysicalBounds {
+            x: 0,
+            y: 0,
+            width: desktop.width.into(),
+            height: desktop.height.into(),
+        };
+
         Ok(self
             .connection
             .randr_get_monitors(self.root, true)?
             .reply()?
             .monitors
             .into_iter()
-            .map(|monitor| PhysicalBounds {
-                x: monitor.x.into(),
-                y: monitor.y.into(),
-                width: monitor.width.into(),
-                height: monitor.height.into(),
+            .filter_map(|monitor| {
+                let bounds = PhysicalBounds {
+                    x: monitor.x.into(),
+                    y: monitor.y.into(),
+                    width: monitor.width.into(),
+                    height: monitor.height.into(),
+                };
+
+                bounds.within(desktop)
             })
             .collect())
     }
