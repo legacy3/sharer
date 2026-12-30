@@ -91,6 +91,38 @@ fn what_the_clipboard_has_of_an_hdr_capture_is_named(cx: &mut TestAppContext) {
     );
 }
 
+/// The answer to a shortcut that came too early leaves together with the job.
+#[gpui_kit::test]
+fn a_result_says_that_the_next_request_did_not_start(cx: &mut TestAppContext) {
+    const NOTE: &str = "The next request did not start. Try again.";
+
+    let mut app = TestApp::open(cx);
+
+    app.slip(|desktop| {
+        desktop.state.work = Work::Saving;
+        desktop.run(TrayAction::Screenshot);
+        saved(desktop);
+    });
+    assert_eq!(slip(&mut app), Some(Slip::Result));
+    assert_eq!(
+        spoken(&mut app),
+        format!("Saved on this {COMPUTER}. Image copied. {NOTE}")
+    );
+    assert!(app.shows("slip-open"));
+
+    // It breaks before it is cut off, so it only must not run into the button.
+    let note = app.find("slip-more").bounds();
+    let button = app.find("slip-copy").bounds();
+
+    assert!(
+        note.bottom() + px(4.) <= button.top(),
+        "{note:?}, {button:?}"
+    );
+
+    app.change(saved);
+    assert!(!spoken(&mut app).contains(NOTE));
+}
+
 #[gpui_kit::test]
 fn a_slip_leaves_after_it_could_be_read(cx: &mut TestAppContext) {
     let mut app = TestApp::open(cx);

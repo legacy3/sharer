@@ -62,6 +62,62 @@ fn windows_entries_name_the_program_that_starts() {
     }
 }
 
+/// What `auto-launch` 0.6.0 wrote for version 0.1.0. The system still starts it.
+#[test]
+fn entries_of_the_first_version_are_recognized() {
+    let executable = "/opt/sharer/ShareR";
+    let data = "[Desktop Entry]\nType=Application\nVersion=1.0\nName=ShareR\n\
+                Comment=ShareR startup script\nExec=/opt/sharer/ShareR --background\n\
+                StartupNotify=false\nTerminal=false";
+
+    assert_eq!(linux_entry(data, executable).unwrap(), LoginEntry::ThisCopy);
+
+    for (data, executable) in [
+        (format!("{data}\nHidden=true"), executable),
+        (
+            format!("{data}\nX-GNOME-Autostart-enabled=false"),
+            executable,
+        ),
+        // The last one counts, as it does for the entries of today.
+        (format!("{data}\nExec=/usr/bin/true"), executable),
+        (
+            data.replace("--background", "--background --init"),
+            executable,
+        ),
+        (data.replace(" --background", ""), executable),
+        (data.to_owned(), "/opt/new/ShareR"),
+        // Without quotes this starts "/opt/Share".
+        (data.replace("sharer", "Share R"), "/opt/Share R/ShareR"),
+    ] {
+        assert_eq!(
+            linux_entry(&data, executable).unwrap(),
+            LoginEntry::Nothing,
+            "{data}"
+        );
+    }
+
+    let executable = r"C:\Program Files\ShareR\ShareR.exe";
+    let command = r"C:\Program Files\ShareR\ShareR.exe --background";
+
+    assert_eq!(
+        windows_entry(command, executable).unwrap(),
+        LoginEntry::ThisCopy
+    );
+
+    for (command, executable) in [
+        (command, r"D:\ShareR\ShareR.exe"),
+        (
+            r"C:\Program Files\ShareR\ShareR.exe --background --init",
+            executable,
+        ),
+    ] {
+        assert_ne!(
+            windows_entry(command, executable).unwrap(),
+            LoginEntry::ThisCopy
+        );
+    }
+}
+
 #[test]
 fn macos_status_requires_matching_enabled_program() {
     let executable = "/Applications/Share R & <x>/ShareR";

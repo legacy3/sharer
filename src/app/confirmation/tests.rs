@@ -2,13 +2,16 @@
 
 use std::path::PathBuf;
 
-use sharer::history::HistoryEntry;
+use sharer::{
+    history::HistoryEntry,
+    upload::{UploadPayload, UploaderKind},
+};
 
 use crate::app::{
     artifact::CaptureTarget,
     desktop::Effect,
     history::RowToken,
-    state::{Page, WizardStep},
+    state::{EncoderPhase, Page, WizardStep, Work},
     tests::support::{Fixture, entry_count},
 };
 
@@ -151,14 +154,48 @@ fn encoder_setup_is_never_covered_by_a_question() {
     let token = row(&fixture, "capture.png");
 
     fixture.desktop.offer_encoder_from(None);
-    fixture.desktop.ask_delete_local_file(token);
-    assert!(fixture.desktop.state.confirmation.is_none());
-    fixture.desktop.answer_confirmation(true);
-    assert!(file(&fixture, "capture.png").is_file());
+
+    for phase in [
+        EncoderPhase::Offered,
+        EncoderPhase::Downloading { progress: None },
+        EncoderPhase::Cancelling { progress: None },
+        EncoderPhase::Failed,
+    ] {
+        fixture.desktop.state.encoder.as_mut().unwrap().phase = phase;
+        fixture.desktop.ask_delete_local_file(token);
+        assert!(fixture.desktop.state.confirmation.is_none(), "{phase:?}");
+        assert!(fixture.desktop.state.encoder.is_some(), "{phase:?}");
+        fixture.desktop.answer_confirmation(true);
+        assert!(file(&fixture, "capture.png").is_file());
+    }
 
     fixture.desktop.cancel_encoder_setup();
     fixture.desktop.ask_delete_local_file(token);
     assert!(fixture.desktop.state.confirmation.is_some());
+}
+
+/// Its answer would be lost as well, and nobody has to agree to a dialog that only tells.
+#[test]
+fn copied_text_is_shown_although_the_encoder_is_ready() {
+    let mut fixture = Fixture::with_config(|config| {
+        config.uploader_kind = UploaderKind::Litterbox;
+    });
+
+    fixture.desktop.offer_encoder_from(None);
+    fixture.desktop.state.work = Work::Idle;
+    fixture.desktop.state.encoder.as_mut().unwrap().phase = EncoderPhase::Ready;
+    fixture
+        .desktop
+        .ask_about_text(Box::new(UploadPayload::from_bytes(
+            b"copied".to_vec(),
+            "clipboard.txt".to_owned(),
+            "text/plain".to_owned(),
+        )));
+    assert_eq!(target(&fixture), "clipboard.txt");
+    assert!(fixture.desktop.state.encoder.is_none());
+    assert!(fixture.jobs.try_recv().is_err(), "nobody has agreed yet");
+    fixture.desktop.answer_confirmation(true);
+    assert!(fixture.jobs.try_recv().is_ok());
 }
 
 #[test]

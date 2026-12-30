@@ -282,7 +282,7 @@ impl Desktop {
     }
 
     /// The work that a question is about has ended by itself.
-    fn withdraw_work_question(&mut self) {
+    pub(super) fn withdraw_work_question(&mut self) {
         self.state.confirmation.take_if(|question| {
             matches!(
                 question.action,

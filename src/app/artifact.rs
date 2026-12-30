@@ -311,6 +311,7 @@ impl Desktop {
         self.state.latest.is_held = false;
         self.state.latest.ended = None;
         self.state.latest.unsent = None;
+        self.state.refused_next = false;
         self.pending.recorded = None;
         self.forget_origin_of_landing();
     }

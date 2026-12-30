@@ -177,29 +177,38 @@ impl Desktop {
         self.queue_upload(JobSource::Clipboard);
     }
 
+    /// Let the user choose a file to upload, in one dialog at a time.
     pub(crate) fn choose_file(&mut self) {
-        if self.can_start_job() {
-            let host = Box::new(self.config.upload_target());
-
-            self.request(Effect::PickUploadFile(host));
+        // The dialog does not block, so the tray can ask for it again.
+        if !self.can_start_job() || std::mem::replace(&mut self.pending.file_dialog, true) {
+            return;
         }
+
+        let host = Box::new(self.config.upload_target());
+
+        self.request(Effect::PickUploadFile(host));
     }
 
-    /// The desktop could not even ask for a file.
-    pub(crate) fn no_file_dialog(&mut self) {
-        self.notify(
-            NoticeArea::Application,
-            "No file dialog is available. Install xdg-desktop-portal, or drop the file here.",
-            true,
-        );
-    }
+    /// The dialog has given a file, was canceled, or could not even open.
+    ///
+    /// The file is not uploaded if another host than `host` was chosen meanwhile.
+    pub(crate) fn file_chosen(&mut self, chosen: Result<Option<PathBuf>>, host: &UploadTarget) {
+        self.pending.file_dialog = false;
 
-    /// Upload what the dialog has given, unless another host than `host` was chosen meanwhile.
-    pub(crate) fn upload_chosen_file(&mut self, path: PathBuf, host: &UploadTarget) {
-        if self.config.upload_target().is_same_host(host) {
-            self.upload_file(path);
-        } else {
-            self.notify(NoticeArea::Application, HOST_CHANGED, true);
+        match chosen {
+            Ok(Some(path)) if self.config.upload_target().is_same_host(host) => {
+                self.upload_file(path);
+            }
+
+            Ok(Some(_)) => self.notify(NoticeArea::Application, HOST_CHANGED, true),
+
+            Ok(None) => {}
+
+            Err(_) => self.notify(
+                NoticeArea::Application,
+                "No file dialog is available. Install xdg-desktop-portal, or drop the file here.",
+                true,
+            ),
         }
     }
 

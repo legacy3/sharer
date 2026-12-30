@@ -13,7 +13,15 @@ impl Desktop {
     ///
     /// A second question never replaces the one the user is reading.
     pub(super) fn ask(&mut self, mut confirmation: Confirmation) {
-        if self.state.confirmation.is_some() || self.state.encoder.is_some() {
+        if self.state.confirmation.is_some() {
+            return;
+        }
+
+        // Once the encoder is installed, its dialog only tells so. Whoever wants to quit would
+        // get no answer behind it.
+        self.close_finished_encoder_setup();
+
+        if self.state.encoder.is_some() {
             return;
         }
 
@@ -30,10 +38,17 @@ impl Desktop {
         file: Box<UploadPayload>,
         capture: Option<Box<HistoryEntry>>,
     ) {
+        // Whoever has given the upload up does not want to hear of it again.
+        if self.cancellation.is_cancelled() {
+            return;
+        }
+
         let Some(options) = self.current_upload_options() else {
             return;
         };
 
+        // The upload is over, and so is the question whether to quit before its end.
+        self.withdraw_work_question();
         self.ask(Confirmation {
             title: "Upload with metadata?",
             description: format!(

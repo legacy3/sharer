@@ -8,7 +8,7 @@ use sharer::{
 
 use super::{
     super::support::{Fixture, processed},
-    capture_complete, failed, handle, opened, perform, record_region, requested_region,
+    Step, capture_complete, failed, handle, opened, perform, record_region, requested_region,
     saved_capture, succeeded, uploaded_capture,
 };
 use crate::{
@@ -22,6 +22,8 @@ use crate::{
             Unfinished, WindowPresence,
         },
     },
+    cli::Task,
+    single_instance::Request,
     tray::TrayAction,
 };
 
@@ -394,6 +396,60 @@ fn a_shortcut_that_comes_too_early_says_what_to_wait_for() {
         failed(FailureStage::UploadCancelled, "Upload canceled"),
     );
     assert_told(&mut fixture, None, "close");
+}
+
+/// The answer would leave together with the job, before anybody could read it.
+#[test]
+fn a_shortcut_shortly_before_the_result_is_answered_together_with_it() {
+    let shortcut: Step = |fixture| press(fixture, TrayAction::Screenshot);
+    let another_start: Step = |fixture| {
+        let start = Request::Start(Task::Region);
+
+        handle(fixture, DesktopEvent::Asked(start));
+    };
+    let is_told = |fixture: &Fixture| fixture.desktop.state.refused_next;
+    let begin_next = |fixture: &mut Fixture| {
+        fixture.desktop.dismiss_slip();
+        told(fixture);
+        begin_capture(fixture);
+        assert!(!is_told(fixture));
+    };
+
+    for ask in [shortcut, another_start] {
+        let mut fixture = waiting(|_| {});
+
+        begin_next(&mut fixture);
+        ask(&mut fixture);
+        let entry = saved_capture(&fixture, "capture.png");
+
+        // Nothing was drawn meanwhile.
+        handle(&mut fixture, succeeded(entry.clone()));
+        assert_eq!(told(&mut fixture).0, Some(Slip::Result));
+        assert!(is_told(&fixture));
+        assert_eq!(fixture.jobs.try_iter().count(), 1);
+
+        // The next one has its own result, and also its own way there.
+        begin_next(&mut fixture);
+        ask(&mut fixture);
+        let (refusal, _) = told(&mut fixture);
+
+        handle(&mut fixture, sending("capture.png", Some(entry.clone())));
+        assert_told(&mut fixture, refusal, "");
+        handle(&mut fixture, succeeded(entry.clone()));
+        assert_eq!(told(&mut fixture).0, Some(Slip::Result));
+        assert!(is_told(&fixture));
+
+        begin_next(&mut fixture);
+        handle(&mut fixture, succeeded(entry));
+        assert!(!is_told(&fixture));
+
+        // A failure is more important.
+        begin_next(&mut fixture);
+        ask(&mut fixture);
+        handle(&mut fixture, failed(FailureStage::Save, "The disk is full"));
+        assert_eq!(told(&mut fixture).0, Some(Slip::Failure));
+        assert!(!is_told(&fixture));
+    }
 }
 
 #[test]

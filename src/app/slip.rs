@@ -71,7 +71,7 @@ impl Desktop {
     ///
     /// A refusal can have taken the place of the only slip that ends the recording.
     pub(crate) fn dismiss_slip(&mut self) {
-        let was_refusal = matches!(self.state.slip.as_deref(), Some(Slip::Refused(_)));
+        let was_refusal = self.says_to_wait();
 
         self.close_slip();
 
@@ -158,11 +158,13 @@ impl Desktop {
     }
 
     /// A file goes to the host. A slip from which that was started tells it already.
+    ///
+    /// So does one that has just refused a shortcut, because it shows the progress as well.
     pub(super) fn hand_out_sending(&mut self) {
         let has_begun_here =
             self.state.latest.is_source && matches!(self.state.slip.as_deref(), Some(Slip::Result));
 
-        if self.state.work.is_uploading() && !has_begun_here {
+        if self.state.work.is_uploading() && !has_begun_here && !self.says_to_wait() {
             self.put_slip(Slip::Sending);
         }
     }
@@ -207,6 +209,11 @@ impl Desktop {
         } else if !self.put_slip(Slip::Refused(reason)) {
             self.request(Effect::ShowWindow);
         }
+    }
+
+    /// Whether a slip refuses what somebody has just asked for.
+    pub(super) fn says_to_wait(&self) -> bool {
+        matches!(self.state.slip.as_deref(), Some(Slip::Refused(_)))
     }
 
     /// The work that a slip is about has ended.

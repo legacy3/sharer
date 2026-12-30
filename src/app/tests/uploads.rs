@@ -759,12 +759,51 @@ fn a_saved_capture_shows_its_upload_and_can_be_cancelled_then() {
 }
 
 #[test]
+fn a_second_request_opens_no_second_file_dialog() {
+    let asks = |fixture: &mut Fixture| {
+        fixture.desktop.choose_file();
+        fixture.effects().len()
+    };
+    let mut fixture = Fixture::with_config(|config| {
+        config.uploader_kind = UploaderKind::Litterbox;
+    });
+    let host = fixture.desktop.config().upload_target();
+    let answers = [
+        Ok(Some(PathBuf::from("notes.txt"))),
+        Ok(None),
+        Err(anyhow::anyhow!("there is no portal")),
+    ];
+
+    for answer in answers {
+        assert_eq!(asks(&mut fixture), 1);
+        assert_eq!(asks(&mut fixture), 0);
+        fixture.desktop.file_chosen(answer, &host);
+
+        if fixture.jobs.try_recv().is_ok() {
+            finish_job(&mut fixture.desktop, cancelled_upload());
+        }
+
+        fixture.effects();
+    }
+
+    // Only a Mac closes the dialog with the window, and nobody tells about that.
+    assert_eq!(asks(&mut fixture), 1);
+    fixture.desktop.window_closed();
+    fixture.effects();
+    assert_eq!(asks(&mut fixture), usize::from(cfg!(target_os = "macos")));
+}
+
+#[test]
 fn a_desktop_without_a_file_dialog_is_named_as_the_reason() {
     let mut fixture = Fixture::new();
 
+    let host = fixture.desktop.config().upload_target();
+
     fixture.desktop.choose_file();
     fixture.effects();
-    fixture.desktop.no_file_dialog();
+    fixture
+        .desktop
+        .file_chosen(Err(anyhow::anyhow!("there is no portal")), &host);
 
     let notice = fixture.desktop.state.notice.clone().unwrap();
 
@@ -896,7 +935,7 @@ fn a_chosen_file_goes_only_to_the_host_that_was_there_when_the_dialog_opened() {
         &mut desktop.config,
         "https://public.example/upload".to_owned(),
     );
-    desktop.upload_chosen_file(path.clone(), host);
+    desktop.file_chosen(Ok(Some(path.clone())), host);
     assert!(fixture.jobs.try_recv().is_err());
     assert_eq!(
         desktop.state.notice.as_ref().unwrap().text,
@@ -906,7 +945,7 @@ fn a_chosen_file_goes_only_to_the_host_that_was_there_when_the_dialog_opened() {
     // Everything else is as it is now.
     use_custom_uploader(&mut desktop.config, private.to_owned());
     desktop.config.privacy.remove_exif = true;
-    desktop.upload_chosen_file(path, host);
+    desktop.file_chosen(Ok(Some(path)), host);
     let job = fixture.jobs.try_recv().unwrap();
 
     assert!(job.remove_exif);

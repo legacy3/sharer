@@ -4,7 +4,7 @@
 //! Orange is this computer, cyan is public, and neutral is only measured.
 //! Every tick states a fact, so without a measured stretch there are none.
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use gpui_kit::{
     App, Axis, Bounds, ContentMask, Corners, FontWeight, Hsla, Pixels, ShapedLine, SharedString,
@@ -27,6 +27,8 @@ const LABEL: Pixels = px(11.);
 const LABEL_LINE: Pixels = px(14.);
 /// Labels closer than this would touch each other.
 const LEAST_LABEL_DISTANCE: f32 = 52.;
+/// Ticks closer than this come from what rounding has left of an empty room.
+const LEAST_TICK_DISTANCE: f32 = 0.01;
 /// A label that is closer to a flag than this has gone.
 const NEAREST: f32 = 4.;
 /// Labels fade over this distance in front of a flag that moves towards them.
@@ -234,15 +236,28 @@ impl Ruler {
             .collect()
     }
 
+    /// The small steps of the scale that lie on the ruler, counted from its zero.
+    ///
+    /// There are none if the window has no room for the picture, because all would be in one place.
+    fn steps(&self) -> RangeInclusive<i32> {
+        let span = self.span();
+        let distance = self.scale.unit * self.scale.steps.minor;
+
+        if !distance.is_finite() || distance < LEAST_TICK_DISTANCE {
+            return RangeInclusive::new(0, -1);
+        }
+
+        let step_at = |position: Pixels| (position - self.scale.origin) / px(1.) / distance;
+
+        whole(step_at(span.start).floor())..=whole(step_at(span.end).ceil())
+    }
+
     fn paint_ticks(&self, flags: &[PlacedFlag], t: &Tokens, window: &mut Window, cx: &mut App) {
         let Steps { minor, per_label } = self.scale.steps;
-        let span = self.span();
-        let step_at =
-            |position: Pixels| (position - self.scale.origin) / px(1.) / self.scale.unit / minor;
         let measured = motion::mix(t.tick_outside, t.tick, self.presence);
         let outside = t.tick_outside.opacity(self.presence);
 
-        for step in whole(step_at(span.start).floor())..=whole(step_at(span.end).ceil()) {
+        for step in self.steps() {
             let value = float(step) * minor;
             let position = window.pixel_snap(self.scale.at(value));
             let is_labeled = step % per_label == 0;
@@ -403,6 +418,42 @@ mod tests {
             let distance = steps.minor * float(steps.per_label) * unit;
 
             assert!(distance >= LEAST_LABEL_DISTANCE, "{unit}: {distance}");
+        }
+    }
+
+    /// A tiling window manager can leave nothing for the picture that is measured.
+    #[test]
+    fn a_ruler_that_measures_nothing_has_no_ticks() {
+        for axis in [Axis::Horizontal, Axis::Vertical] {
+            let steps = |unit: f32, steps: Steps| {
+                let ruler = Ruler {
+                    axis,
+                    bounds: rect(px(0.), px(0.), px(500.), px(500.)),
+                    scale: Scale {
+                        origin: px(100.),
+                        unit,
+                        steps,
+                        label: pixel_label,
+                    },
+                    extent: 0.0..300.,
+                    presence: 1.,
+                    bands: Vec::new(),
+                    flags: Vec::new(),
+                    marker: None,
+                };
+
+                ruler.steps()
+            };
+
+            // Rounding can leave a little of an empty room, and the ticks would hardly ever end.
+            for unit in [0., -0., 1e-7, -1., f32::NAN, f32::INFINITY] {
+                assert_eq!(steps(unit, Steps::pixels(unit)).count(), 0, "{unit}");
+                assert_eq!(steps(unit, Steps::percent()).count(), 0, "{unit}");
+            }
+
+            // A tick after every ten pixels, also in front of zero.
+            assert_eq!(steps(1., Steps::pixels(1.)), -10..=40);
+            assert_eq!(steps(4., Steps::percent()), -13..=50);
         }
     }
 

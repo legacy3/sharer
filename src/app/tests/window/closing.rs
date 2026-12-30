@@ -5,10 +5,11 @@ use std::{mem, sync::mpsc, thread, time::Duration};
 use sharer::{
     config::ShortcutConfig,
     history::{HistoryFilter, HistorySort, HistorySortColumn},
+    upload::UploadPayload,
 };
 
 use super::{
-    super::support::{Fixture, forget_tray},
+    super::support::{Fixture, forget_tray, processed},
     PUBLIC_LINK, Step, UNSAVED_ENDPOINT, capture_complete, choose_region, failed, handle, opened,
     perform, record_region, remove_from_history, requested_region, row, saved_capture, succeeded,
     uploaded_capture,
@@ -16,12 +17,13 @@ use super::{
 use crate::{
     app::{
         desktop::{Desktop, DesktopEvent, Effect, TrayIcon},
-        job::{FailureStage, JobSource},
+        ffmpeg_setup::EncoderEvent,
+        job::{FailureStage, JobResult, JobSource, ProcessedUpload},
         quitting::BLOCKED_BY_ENCODER,
         slip::Slip,
         state::{
-            HistoryLoad, NoticeArea, Page, Receipt, SettingsSection, ShortcutSlot, UpdateState,
-            WindowPresence, Work,
+            Failure, HistoryLoad, NoticeArea, Page, Receipt, SettingsSection, ShortcutSlot,
+            UpdateState, WindowPresence, Work,
         },
     },
     tray::TrayAction,
@@ -154,6 +156,54 @@ fn the_encoder_setup_is_the_only_work_that_refuses_to_quit() {
             assert_eq!(fixture.desktop.state.work, Work::EncoderSetup);
             assert_refusal_is_explained(&fixture, &headline, BLOCKED_BY_ENCODER);
         }
+    }
+}
+
+/// The dialog only tells that the download is over, so it must not swallow the question.
+#[test]
+fn quitting_with_the_finished_encoder_setup_open_asks_at_once() {
+    let edit_settings = |fixture: &mut Fixture| {
+        fixture
+            .desktop
+            .edit_custom_endpoint(UNSAVED_ENDPOINT.to_owned());
+    };
+    let refuse_capture = |fixture: &mut Fixture| {
+        save_region(fixture);
+        let failure = JobResult::Error {
+            failure: Failure::new(FailureStage::Save, "The disk is full"),
+            payload: Some(Box::new(UploadPayload::from_bytes(
+                vec![1],
+                "region.png".to_owned(),
+                "image/png".to_owned(),
+            ))),
+        };
+
+        handle(fixture, DesktopEvent::Job(failure));
+    };
+
+    for (lose, title) in [
+        (edit_settings as Step, "Save your changes before you quit?"),
+        (refuse_capture, "Quit without this capture?"),
+    ] {
+        let mut fixture = opened(|_| {});
+
+        lose(&mut fixture);
+        offer_encoder(&mut fixture);
+        let finished = EncoderEvent::Finished {
+            cancelled: false,
+            result: Ok("ffmpeg".into()),
+        };
+
+        handle(&mut fixture, DesktopEvent::Encoder(finished));
+        assert!(fixture.desktop.state.encoder.is_some());
+        fixture.effects();
+
+        fixture.desktop.quit_requested();
+        assert_eq!(asked(&fixture), title);
+        assert_eq!(fixture.desktop.state.encoder, None);
+        assert!(matches!(fixture.effects().as_slice(), [Effect::ShowWindow]));
+        fixture.desktop.answer_confirmation(true);
+        assert!(matches!(fixture.effects().as_slice(), [Effect::Quit]));
     }
 }
 
@@ -306,6 +356,79 @@ fn quitting_during_an_upload_offers_to_wait_for_the_link() {
     handle(&mut fixture, succeeded(entry));
     assert!(fixture.desktop.state.confirmation.is_none());
     assert!(fixture.effects().is_empty());
+}
+
+/// A photo whose metadata nobody can remove, copied or from an older capture.
+fn undecided(fixture: &Fixture, is_capture: bool) -> DesktopEvent {
+    let failure = Failure::new(FailureStage::Metadata, "The metadata cannot be removed");
+    let photo = Some(Box::new(UploadPayload::from_bytes(
+        vec![1],
+        "photo.heic".to_owned(),
+        "image/heic".to_owned(),
+    )));
+
+    DesktopEvent::Job(if is_capture {
+        JobResult::Success(Box::new(ProcessedUpload {
+            upload_failure: Some(failure),
+            undecided: photo,
+            ..processed(saved_capture(fixture, "photo.heic"))
+        }))
+    } else {
+        JobResult::Error {
+            failure,
+            payload: photo,
+        }
+    })
+}
+
+#[test]
+fn a_question_about_metadata_replaces_the_one_about_the_upload_that_is_over() {
+    for is_capture in [false, true] {
+        let start = || {
+            let mut fixture = opened(|_| {});
+
+            fixture.upload_clipboard();
+            fixture.jobs.try_recv().unwrap();
+            fixture
+        };
+        let mut fixture = start();
+
+        fixture.desktop.quit_requested();
+        let result = undecided(&fixture, is_capture);
+
+        handle(&mut fixture, result);
+        assert_eq!(asked(&fixture), "Upload with metadata?");
+        fixture.desktop.answer_confirmation(false);
+        assert!(fixture.jobs.try_recv().is_err(), "nobody has agreed");
+        assert!(fixture.desktop.state.confirmation.is_none());
+
+        // Every other question is still about something.
+        let mut fixture = start();
+
+        saved_capture(&fixture, "capture.png");
+        let token = row(&mut fixture, "capture.png");
+
+        fixture.desktop.ask_remove_history_entry(token);
+        let title = asked(&fixture);
+        let result = undecided(&fixture, is_capture);
+
+        handle(&mut fixture, result);
+        assert_eq!(asked(&fixture), title);
+
+        // Whoever has given the upload up decides about the draft, and about nothing else.
+        let mut fixture = start();
+
+        fixture
+            .desktop
+            .edit_custom_endpoint(UNSAVED_ENDPOINT.to_owned());
+        fixture.desktop.quit_requested();
+        fixture.desktop.answer_confirmation(true);
+        let result = undecided(&fixture, is_capture);
+
+        handle(&mut fixture, result);
+        perform(&mut fixture);
+        assert_asks_about_the_draft(&fixture);
+    }
 }
 
 /// "Quit" after "Cancel upload" does not ask for the same decision again.

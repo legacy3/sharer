@@ -165,6 +165,8 @@ pub(super) struct Pending {
     pub left_behind: bool,
     /// The window goes away for the first time, and nobody has said yet what stays.
     pub introduction: bool,
+    /// The dialog for a file to upload is open, and has not answered yet.
+    pub file_dialog: bool,
     /// The number of the failure that the user has seen without the window.
     pub told_failure: Option<u64>,
     /// What a start of `ShareR` has asked for, as long as it has not happened.
@@ -270,6 +272,7 @@ impl Desktop {
             status: teller.tell(Status::default()),
             notice: None,
             slip: None,
+            refused_next: false,
             warnings: Vec::new(),
             work: Work::default(),
             job_file: None,
@@ -709,6 +712,13 @@ impl Desktop {
         // Without the field that listens, nothing would ever register the shortcuts again.
         self.finish_shortcut_recording();
         self.state.window = WindowPresence::Closed;
+
+        // On a Mac the dialog belongs to the window, and goes with it without an answer.
+        // Everywhere else it stays open or answers, so there must not be a second one yet.
+        if cfg!(target_os = "macos") {
+            self.pending.file_dialog = false;
+        }
+
         let was_asked = self.state.confirmation.take().is_some();
         let was_set_up = self.close_finished_encoder_setup();
 

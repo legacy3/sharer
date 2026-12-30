@@ -988,6 +988,8 @@ pub(crate) struct UiState {
     pub notice: Option<Told<Notice>>,
     /// What the desktop tells while the main window is away.
     pub slip: Option<Told<Slip>>,
+    /// Something was refused just before the latest result, which has to tell it as well.
+    pub refused_next: bool,
     /// Lasting restrictions of this session, such as a missing tray, until they are read.
     pub warnings: Vec<Warning>,
     pub work: Work,

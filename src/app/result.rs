@@ -80,6 +80,8 @@ impl Desktop {
                     .zip(upload.upload_failure.clone())
                     .map(|(file, failure)| (failure.reason, file, upload.entry.clone()));
 
+                // The slip leaves with the job, often before anybody could read it.
+                self.state.refused_next = self.says_to_wait();
                 self.apply_success(*upload);
 
                 if let Some((reason, file, capture)) = question {

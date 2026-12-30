@@ -481,11 +481,7 @@ async fn pick_upload_file(host: &UploadTarget, cx: &mut AsyncApp) {
     let chosen = dialogs::pick_upload_file(parent, cx).await;
 
     cx.update(|cx| {
-        act(cx, |desktop| match chosen {
-            Ok(Some(path)) => desktop.upload_chosen_file(path, host),
-            Ok(None) => {}
-            Err(_) => desktop.no_file_dialog(),
-        });
+        act(cx, |desktop| desktop.file_chosen(chosen, host));
     });
 }
 
