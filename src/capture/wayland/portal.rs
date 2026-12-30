@@ -7,9 +7,10 @@ use ashpd::{
     PortalError,
     desktop::{ResponseError, screenshot::Screenshot},
 };
-use image::RgbaImage;
+use image::{DynamicImage, ImageDecoder as _, ImageReader, Limits, RgbaImage};
 
 use super::super::Canceled;
+use crate::color::to_srgb;
 
 const NO_PORTAL: &str = "This desktop has no way to take a screenshot. \
     Install xdg-desktop-portal and the part of it that belongs to your desktop.";
@@ -51,14 +52,26 @@ fn take(path: &Path) -> Result<RgbaImage> {
 fn read(path: &Path) -> Result<RgbaImage> {
     const UNREADABLE: &str = "the picture of the desktop portal cannot be read";
 
-    let picture = image::ImageReader::open(path)
+    let mut decoder = ImageReader::open(path)
         .context("the picture of the desktop portal cannot be opened")?
         .with_guessed_format()
         .context(UNREADABLE)?
-        .decode()
+        .into_decoder()
         .context(UNREADABLE)?;
+    let mut limits = Limits::default();
 
-    Ok(picture.into_rgba8())
+    limits.reserve(decoder.total_bytes()).context(UNREADABLE)?;
+    decoder.set_limits(limits).context(UNREADABLE)?;
+
+    let profile = decoder.icc_profile().ok().flatten();
+    let mut picture = DynamicImage::from_decoder(decoder)
+        .context(UNREADABLE)?
+        .into_rgba8();
+
+    // The profile is not kept in what is made from this picture.
+    to_srgb(&mut picture, profile.as_deref());
+
+    Ok(picture)
 }
 
 async fn ask() -> Result<String, ashpd::Error> {
@@ -90,6 +103,8 @@ fn explain(error: ashpd::Error) -> anyhow::Error {
 
 #[cfg(test)]
 mod tests {
+    use image::{ExtendedColorType, ImageEncoder as _, codecs::png::PngEncoder};
+
     use super::*;
 
     #[test]
@@ -118,6 +133,27 @@ mod tests {
 
         assert_eq!(take(&path).unwrap(), picture);
         assert_gone(&path);
+    }
+
+    #[test]
+    fn a_picture_in_the_numbers_of_the_display_is_taken_in_srgb() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Screenshot.png");
+        let profile = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let mut encoder = PngEncoder::new(std::fs::File::create(&path).unwrap());
+
+        encoder.set_icc_profile(profile).unwrap();
+        encoder
+            .write_image(&[234, 51, 35, 255], 1, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+
+        let [red, green, blue, alpha] = take(&path).unwrap().get_pixel(0, 0).0;
+
+        assert!(
+            red >= 252 && green <= 3 && blue <= 3,
+            "{red} {green} {blue}"
+        );
+        assert_eq!(alpha, 255);
     }
 
     #[test]

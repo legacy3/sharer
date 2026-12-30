@@ -3,6 +3,7 @@
 #[cfg(feature = "desktop")]
 pub mod capture;
 pub mod clipboard;
+pub mod color;
 pub mod config;
 pub mod history;
 pub mod presentation;

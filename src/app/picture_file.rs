@@ -27,7 +27,7 @@ use image::{
     metadata::Orientation,
 };
 use num_traits::ToPrimitive as _;
-use sharer::upload::UploadPayload;
+use sharer::{color::to_srgb, upload::UploadPayload};
 
 use self::shrink::shrink;
 use super::fault::contained;
@@ -573,6 +573,7 @@ fn decode_part(bytes: &[u8], bounds: Bounds, part: Part<'_>) -> Result<Contents>
 
     limits.reserve(decoded_bytes)?;
     decoder.set_limits(limits)?;
+    let profile = decoder.icc_profile().ok().flatten();
     let bounds = if is_sideways(orientation) {
         bounds.turned()
     } else {
@@ -589,7 +590,11 @@ fn decode_part(bytes: &[u8], bounds: Bounds, part: Part<'_>) -> Result<Contents>
     }
 
     // Turn only the reduced picture: turning it before would copy a large decoded buffer.
-    let mut reduced = DynamicImage::from(reduce(image, bounds));
+    let mut reduced = reduce(image, bounds);
+
+    // The window takes every number for sRGB.
+    to_srgb(&mut reduced, profile.as_deref());
+    let mut reduced = DynamicImage::from(reduced);
 
     reduced.apply_orientation(orientation);
 

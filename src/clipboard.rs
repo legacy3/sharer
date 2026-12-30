@@ -13,7 +13,10 @@ use anyhow::{Context, Result, bail, ensure};
 use arboard::{Clipboard, ImageData};
 use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, RgbaImage};
 
-use crate::upload::{UploadPayload, web_link};
+use crate::{
+    color::to_srgb,
+    upload::{UploadPayload, web_link},
+};
 
 const UNREADABLE: &str = "it is damaged, or it is not an image";
 const NO_LONGER_THERE: &str = "it no longer exists";
@@ -394,7 +397,9 @@ fn decode_source(source: ImageSource) -> Result<RgbaImage> {
     }
 }
 
-/// The pixels of an image the right way up.
+/// The pixels of an image the right way up, in sRGB.
+///
+/// The clipboard gets only the numbers, so the color profile of the file does not come along.
 ///
 /// The decoder names chunks and markers, which help nobody who wants to paste an image.
 fn decode_image(source: ImageReader<impl BufRead + Seek>) -> Result<RgbaImage> {
@@ -407,14 +412,18 @@ fn decode_image(source: ImageReader<impl BufRead + Seek>) -> Result<RgbaImage> {
     let Ok(mut decoder) = reader.into_decoder() else {
         bail!(UNREADABLE);
     };
+    let profile = decoder.icc_profile().ok().flatten();
     let orientation = decoder.orientation()?;
     let Ok(mut image) = DynamicImage::from_decoder(decoder) else {
         bail!(UNREADABLE);
     };
 
     image.apply_orientation(orientation);
+    let mut image = image.into_rgba8();
 
-    Ok(image.into_rgba8())
+    to_srgb(&mut image, profile.as_deref());
+
+    Ok(image)
 }
 
 fn put_image(image: RgbaImage) -> Result<()> {
@@ -432,6 +441,26 @@ mod tests {
     use image::ImageEncoder as _;
 
     use super::*;
+
+    #[test]
+    fn an_image_of_a_display_is_copied_in_srgb() {
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+        let profile = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+
+        encoder.set_icc_profile(profile).unwrap();
+        encoder
+            .write_image(&[234, 51, 35, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let image = decode_source(ImageSource::Content(bytes)).unwrap();
+        let [red, green, blue, alpha] = image.get_pixel(0, 0).0;
+
+        assert!(
+            red >= 253 && green <= 3 && blue <= 3,
+            "{red} {green} {blue}"
+        );
+        assert_eq!(alpha, 255);
+    }
 
     #[test]
     fn an_image_is_copied_the_right_way_up() {

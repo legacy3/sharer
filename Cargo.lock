@@ -8204,6 +8204,7 @@ dependencies = [
  "libwebp-sys2 0.2.0",
  "metastrip",
  "mime_guess",
+ "moxcms",
  "num-traits",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",

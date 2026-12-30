@@ -79,6 +79,7 @@ image = { version = "0.25.10", default-features = false, features = ["ico", "jpe
 # structures are too short, and libwebp writes beyond their end.
 libwebp-sys = { package = "libwebp-sys2", version = "0.2", features = ["static"], optional = true }
 mime_guess = "2"
+moxcms = "0.8.1"
 futures-util = "0.3"
 num-traits = { version = "0.2", optional = true }
 open = { version = "5", features = ["shellexecute-on-windows"], optional = true }

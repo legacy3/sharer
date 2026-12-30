@@ -136,6 +136,31 @@ fn a_region_becomes_a_picture_without_a_copy_of_it() {
 }
 
 #[test]
+fn a_picture_of_a_display_is_shown_in_srgb() {
+    use image::ImageEncoder as _;
+
+    let mut bytes = Vec::new();
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+    let profile = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+
+    encoder.set_icc_profile(profile).unwrap();
+    encoder
+        .write_image(&[234, 51, 35, 255], 1, 1, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    let picture = picture(&bytes, SMALL);
+    // The renderer takes blue first.
+    let [blue, green, red, alpha] = picture.levels[0].as_bytes(0).unwrap()[..4] else {
+        panic!("a pixel has four numbers");
+    };
+
+    assert!(
+        red >= 253 && green <= 3 && blue <= 3,
+        "{red} {green} {blue}"
+    );
+    assert_eq!(alpha, 255);
+}
+
+#[test]
 fn small_and_extremely_narrow_pictures_keep_every_pixel() {
     for (width, height) in [(1, 1), (64, 3), (200, 1), (1, 100)] {
         let picture = picture(&png(RgbaImage::new(width, height)), SMALL);
