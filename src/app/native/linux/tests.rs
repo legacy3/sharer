@@ -1,5 +1,7 @@
 //! The software driver, the X server, and what the window manager makes of a hidden window.
 
+mod screen;
+
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use x11rb::protocol::{

@@ -4,25 +4,37 @@
 //! It does not do so with the positions of windows and the rectangles that it captures.
 //! On a scaled desktop, a region would come from another place and in another size.
 
+mod pixels;
+
 use anyhow::{Context as _, Result};
 use image::RgbaImage;
+use num_traits::ToPrimitive as _;
 use x11rb::{
     connection::Connection as _,
+    errors::ReplyError,
     protocol::{
+        ErrorKind,
         randr::ConnectionExt as _,
         xfixes::{ConnectionExt as _, GetCursorImageReply},
-        xproto::{AtomEnum, ConnectionExt as _, ImageFormat, ImageOrder},
+        xproto::{AtomEnum, ConnectionExt as _, ImageFormat, MapState},
     },
     rust_connection::RustConnection,
 };
 
-use super::{ChosenRegion, DesktopBounds, DesktopRegion, DisplayLayout, Pointer, ScreenInUse};
+use self::pixels::Pixels;
+use super::{
+    ChosenRegion, DISPLAYS_CHANGED, DesktopBounds, DesktopRegion, DisplayLayout, Pointer,
+    ScreenInUse, all_windows, intersect_bounds, not_captured,
+};
 
 /// A connection to the X server of this session.
 #[derive(Debug)]
 pub(super) struct Desktop {
     connection: RustConnection,
     root: u32,
+    /// The whole desktop, as it was when the connection began.
+    whole: DesktopBounds,
+    pixels: Pixels,
     /// Whether the X server says what the pointer looks like.
     has_pointer: bool,
 }
@@ -30,7 +42,8 @@ pub(super) struct Desktop {
 /// One display of the X server.
 #[derive(Debug)]
 struct Monitor {
-    outputs: Vec<u32>,
+    /// The number of its name, for example `DP-1`.
+    name: u32,
     /// Its place on the desktop.
     bounds: DesktopBounds,
     is_main: bool,
@@ -39,7 +52,7 @@ struct Monitor {
 impl Desktop {
     /// Nothing on Wayland, where the positions of an X server mean something else.
     ///
-    /// Nothing either for displays with an unusual number of colors.
+    /// Nothing either for a screen with an unusual kind of pixels, such as a palette.
     /// `xcap` handles both.
     pub(super) fn connect() -> Option<Self> {
         if is_wayland() {
@@ -50,31 +63,41 @@ impl Desktop {
         let setup = connection.setup();
         let screen = setup.roots.get(screen)?;
         let root = screen.root;
-        let has_whole_bytes = matches!(screen.root_depth, 24 | 32)
-            && setup
-                .pixmap_formats
-                .iter()
-                .any(|format| format.depth == screen.root_depth && format.bits_per_pixel == 32);
+        let whole = DesktopBounds {
+            x: 0,
+            y: 0,
+            width: screen.width_in_pixels.into(),
+            height: screen.height_in_pixels.into(),
+        };
+        let pixels = Pixels::of(setup, screen)?;
 
         // The extension wants to be asked for its version before anything else.
         let has_pointer = connection
             .xfixes_query_version(5, 0)
             .is_ok_and(|version| version.reply().is_ok());
 
-        has_whole_bytes.then_some(Self {
+        Some(Self {
             connection,
             root,
+            whole,
+            pixels,
             has_pointer,
         })
     }
 
-    /// The display that shows this output.
-    pub(super) fn bounds(&self, output: u32) -> Result<DesktopBounds> {
+    /// A picture of every display without the pointer.
+    pub(super) fn freeze(&self) -> Result<Vec<(DesktopBounds, RgbaImage)>> {
         self.monitors()?
             .into_iter()
-            .find(|monitor| monitor.outputs.contains(&output))
-            .map(|monitor| monitor.bounds)
-            .context("the display is no longer connected")
+            .map(|monitor| {
+                let region = DesktopRegion::from_bounds(monitor.bounds);
+                let picture = self
+                    .capture(region, Pointer::Hidden)
+                    .with_context(|| not_captured(self.atom_name(monitor.name)))?;
+
+                Ok((monitor.bounds, picture))
+            })
+            .collect()
     }
 
     /// Whether the display on which a region was chosen is still the same.
@@ -126,6 +149,23 @@ impl Desktop {
             .then_some((pointer.root_x.into(), pointer.root_y.into()))
     }
 
+    /// The windows on the screen, from the topmost to the lowest.
+    ///
+    /// A window manager lists those of all virtual desktops.
+    /// Many unmap the ones that nobody sees. Mutter does not, so their numbers count as well.
+    pub(super) fn windows(&self) -> Result<Vec<xcap::Window>> {
+        let desktops = self.virtual_desktops();
+        let mut windows = all_windows()?;
+
+        windows.retain(|window| {
+            window.id().is_ok_and(|window| {
+                self.is_viewable(window) && desktops.can_show(self.virtual_desktop(window))
+            })
+        });
+
+        Ok(windows)
+    }
+
     /// Copy a rectangle of the desktop.
     ///
     /// The X server leaves the pointer out of it, so it is drawn on top here.
@@ -143,23 +183,10 @@ impl Desktop {
         let pointer = (pointer == Pointer::Shown && self.has_pointer)
             .then(|| self.connection.xfixes_get_cursor_image())
             .transpose()?;
-        let image = image
-            .reply()
-            .context("the X server did not return the region")?;
-        let is_blue_first = self.connection.setup().image_byte_order == ImageOrder::LSB_FIRST;
-        let mut pixels = image.data;
-
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            if is_blue_first {
-                pixel.swap(0, 2);
-            } else {
-                pixel.rotate_left(1);
-            }
-
-            pixel[3] = u8::MAX;
-        }
-
-        let mut picture = RgbaImage::from_raw(region.width, region.height, pixels)
+        let image = image.reply().map_err(not_captured_because)?;
+        let mut picture = self
+            .pixels
+            .picture(image.data, region.width, region.height)
             .context("the X server returned another size than requested")?;
 
         // A picture without a pointer is better than none.
@@ -181,48 +208,154 @@ impl Desktop {
         with_borders(client, frame, shadow)
     }
 
-    /// Four widths of a border: left, right, top and bottom. Zero if there is none.
-    fn extents(&self, window: u32, name: &str) -> [u32; 4] {
-        let read = || {
-            let atom = self
-                .connection
-                .intern_atom(true, name.as_bytes())
-                .ok()?
-                .reply()
-                .ok()?
-                .atom;
-            let property = self
-                .connection
-                .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 4)
-                .ok()?
-                .reply()
-                .ok()?;
-            let widths = property.value32()?.collect::<Vec<_>>();
-
-            <[u32; 4]>::try_from(widths).ok()
-        };
-
-        read().unwrap_or_default()
+    fn is_viewable(&self, window: u32) -> bool {
+        self.connection
+            .get_window_attributes(window)
+            .ok()
+            .and_then(|attributes| attributes.reply().ok())
+            .is_some_and(|attributes| attributes.map_state == MapState::VIEWABLE)
     }
 
+    /// The virtual desktop of a window, if the window manager has any.
+    fn virtual_desktop(&self, window: u32) -> Option<u32> {
+        self.numbers(window, "_NET_WM_DESKTOP", 1)?.first().copied()
+    }
+
+    fn virtual_desktops(&self) -> VirtualDesktops {
+        /// More than any window manager has. Every one takes two numbers.
+        const MOST: u32 = 1024;
+
+        let numbers = |name, most| self.numbers(self.root, name, most).unwrap_or_default();
+        let displays = self.monitors().unwrap_or_default();
+
+        VirtualDesktops {
+            current: numbers("_NET_CURRENT_DESKTOP", 1).first().copied(),
+            displays: numbers("_NET_DESKTOP_VIEWPORT", 2 * MOST)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|corner| {
+                    let corner = corner.map(|place| place.to_i32());
+
+                    displays.iter().position(|display| {
+                        corner == [Some(display.bounds.x), Some(display.bounds.y)]
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// Four widths of a border: left, right, top and bottom. Zero if there is none.
+    fn extents(&self, window: u32, name: &str) -> [u32; 4] {
+        self.numbers(window, name, 4)
+            .and_then(|widths| widths.try_into().ok())
+            .unwrap_or_default()
+    }
+
+    /// Read a property that holds numbers, but no more than `most` of them.
+    fn numbers(&self, window: u32, name: &str, most: u32) -> Option<Vec<u32>> {
+        let atom = self
+            .connection
+            .intern_atom(true, name.as_bytes())
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        let property = self
+            .connection
+            .get_property(false, window, atom, AtomEnum::CARDINAL, 0, most)
+            .ok()?
+            .reply()
+            .ok()?;
+
+        Some(property.value32()?.collect())
+    }
+
+    fn atom_name(&self, atom: u32) -> Option<String> {
+        let name = self.connection.get_atom_name(atom).ok()?.reply().ok()?.name;
+
+        String::from_utf8(name).ok()
+    }
+
+    /// The displays of the desktop, also those that no output belongs to.
+    ///
+    /// Outputs that show the same are one display.
     fn monitors(&self) -> Result<Vec<Monitor>> {
-        Ok(self
+        let mut displays = Vec::<Monitor>::new();
+
+        for monitor in self
             .connection
             .randr_get_monitors(self.root, true)?
             .reply()?
             .monitors
-            .into_iter()
-            .map(|monitor| Monitor {
-                outputs: monitor.outputs,
-                bounds: DesktopBounds {
-                    x: monitor.x.into(),
-                    y: monitor.y.into(),
-                    width: monitor.width.into(),
-                    height: monitor.height.into(),
-                },
-                is_main: monitor.primary,
-            })
-            .collect())
+        {
+            let bounds = DesktopBounds {
+                x: monitor.x.into(),
+                y: monitor.y.into(),
+                width: monitor.width.into(),
+                height: monitor.height.into(),
+            };
+            // The user can make a display that lies beyond the desktop, where nothing is.
+            let Some(bounds) = intersect_bounds(bounds, self.whole) else {
+                continue;
+            };
+
+            if let Some(same) = displays.iter_mut().find(|other| other.bounds == bounds) {
+                same.is_main |= monitor.primary;
+            } else {
+                displays.push(Monitor {
+                    name: monitor.name,
+                    bounds,
+                    is_main: monitor.primary,
+                });
+            }
+        }
+
+        Ok(displays)
+    }
+}
+
+/// What a window manager says about its virtual desktops.
+#[derive(Debug, Default)]
+pub(super) struct VirtualDesktops {
+    /// The one on the screen. If every display shows one of its own, that of the display in use.
+    pub(super) current: Option<u32>,
+    /// The display that each of them belongs to. Most window managers name the first one for all.
+    pub(super) displays: Vec<Option<usize>>,
+}
+
+impl VirtualDesktops {
+    /// Whether the numbers allow that a window of this virtual desktop is on the screen.
+    pub(super) fn can_show(&self, own: Option<u32>) -> bool {
+        /// Where a window belongs that is shown on every virtual desktop.
+        const EVERY_DESKTOP: u32 = u32::MAX;
+
+        // Awesome shows one on every display and does not say so, but it unmaps all others.
+        // Whoever leaves them mapped, like Mutter and KWin, gives all the numbers.
+        let Some((own, current)) = own.zip(self.current).filter(|_| !self.displays.is_empty())
+        else {
+            return true;
+        };
+        let display = |desktop: u32| *self.displays.get(desktop.to_usize()?)?;
+
+        own == current
+            || own == EVERY_DESKTOP
+            || display(own)
+                .zip(display(current))
+                .is_some_and(|(own, current)| own != current)
+    }
+}
+
+/// Why the X server gave no picture of a region.
+///
+/// It says that something does not match when the screen no longer has all of it.
+pub(super) fn not_captured_because(error: ReplyError) -> anyhow::Error {
+    match error {
+        ReplyError::X11Error(error) if error.error_kind == ErrorKind::Match => {
+            anyhow::anyhow!(DISPLAYS_CHANGED)
+        }
+
+        error => anyhow::Error::new(error).context("the X server did not return the region"),
     }
 }
 

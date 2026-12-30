@@ -91,6 +91,79 @@ fn a_window_includes_its_title_bar_but_not_its_shadow() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn a_window_of_another_virtual_desktop_is_not_on_the_screen() {
+    let can_show = |own, current, displays: &[Option<usize>]| {
+        let desktops = x11::VirtualDesktops {
+            current,
+            displays: displays.to_vec(),
+        };
+
+        desktops.can_show(own)
+    };
+
+    // Openbox and KWin name the first display for all of them, and Mutter only does it once.
+    for displays in [[Some(0); 3].as_slice(), &[Some(0)]] {
+        assert!(can_show(Some(1), Some(1), displays));
+        assert!(!can_show(Some(2), Some(1), displays));
+        assert!(!can_show(Some(0), Some(1), displays));
+        assert!(
+            can_show(Some(u32::MAX), Some(1), displays),
+            "on all of them"
+        );
+        assert!(
+            can_show(None, Some(1), displays),
+            "a window without a number"
+        );
+        assert!(can_show(Some(2), None, displays), "no virtual desktops");
+    }
+
+    // The first and the third one belong to the first display of i3, the second to another.
+    let displays = [Some(0), Some(1), Some(0)];
+
+    assert!(can_show(Some(1), Some(0), &displays));
+    assert!(can_show(Some(2), Some(1), &displays));
+    assert!(!can_show(Some(2), Some(0), &displays));
+    // Compiz has one large desktop, and its parts begin where there is no display.
+    assert!(!can_show(Some(1), Some(0), &[None, None]));
+    // Awesome does not say what the other displays show.
+    assert!(can_show(Some(1), Some(0), &[]));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_region_that_the_screen_has_lost_is_explained() {
+    use x11rb::{
+        errors::{ConnectionError, ReplyError},
+        protocol::ErrorKind,
+        x11_utils::X11Error,
+    };
+
+    let refused = |error_kind| {
+        let error = X11Error {
+            error_kind,
+            error_code: 8,
+            sequence: 7,
+            bad_value: 543,
+            minor_opcode: 0,
+            major_opcode: 73,
+            extension_name: None,
+            request_name: Some("GetImage"),
+        };
+
+        format!("{:#}", x11::not_captured_because(error.into()))
+    };
+    let lost = ReplyError::from(ConnectionError::UnknownError);
+
+    // The X server only says that something does not match.
+    assert_eq!(refused(ErrorKind::Match), DISPLAYS_CHANGED);
+
+    // Nobody knows why the others happen, so they keep their cause.
+    assert!(refused(ErrorKind::Alloc).contains("Alloc"));
+    assert!(format!("{:#}", x11::not_captured_because(lost)).contains("Unknown connection error"));
+}
+
+#[cfg(target_os = "linux")]
 mod pointer {
     use image::Rgba;
     use x11rb::protocol::xfixes::GetCursorImageReply;

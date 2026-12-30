@@ -107,7 +107,7 @@ impl ScreenInUse {
         let bounds = desktop.display_in_use(self).ok()?;
 
         Some(visible_window_regions(
-            &all_windows().ok()?,
+            &desktop.windows().ok()?,
             bounds,
             |window| super::visible_bounds(Some(&desktop), window),
         ))
