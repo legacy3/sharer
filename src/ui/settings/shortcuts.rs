@@ -563,7 +563,7 @@ fn held_keys(held: Modifiers) -> String {
         (Modifiers::CONTROL, "control"),
         (Modifiers::SHIFT, "shift"),
         (Modifiers::ALT, "alt"),
-        (Modifiers::SUPER, "super"),
+        (Modifiers::META, "super"),
     ];
 
     let names = NAMES

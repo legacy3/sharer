@@ -9,7 +9,7 @@ use futures_util::future::{Either, select};
 use gtk::{
     gdk::{self, prelude::DisplayExtManual as _},
     gio,
-    glib::{self, ToVariant as _},
+    glib::{self, prelude::ToVariant as _},
 };
 use x11rb::{protocol::xproto::ConnectionExt as _, rust_connection::RustConnection};
 

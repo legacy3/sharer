@@ -7,10 +7,12 @@ use num_traits::ToPrimitive as _;
 /// macOS draws its menu bar in one color, with every icon in it.
 ///
 /// Such a template has black shapes, and the system chooses their color.
-pub(super) const IS_TEMPLATE: bool = cfg!(target_os = "macos");
+const IS_TEMPLATE: bool = cfg!(target_os = "macos");
 
 /// One color, for the menu bar. It has room for 18 points, which are 36 pixels on most Macs.
 const TEMPLATE: (&[u8], u32) = (include_bytes!("../assets/macos/menu-bar.png"), 36);
+/// Its pixels for each point. Other systems choose the size of an icon themselves.
+const TEMPLATE_SCALE: f64 = 2.;
 const LOGO: (&[u8], u32) = (include_bytes!("../assets/sharer.png"), 32);
 
 /// The light of a running recording, brighter than the orange logo.
@@ -81,7 +83,7 @@ pub(super) fn tray_icon(look: Look) -> Result<tray_icon::Icon> {
 
     let (width, height) = picture.dimensions();
 
-    tray_icon::Icon::from_rgba(picture.into_raw(), width, height)
+    tray_icon::Icon::from_rgba_with_scale(picture.into_raw(), width, height, TEMPLATE_SCALE)
         .context("embedded logo has invalid dimensions")
 }
 

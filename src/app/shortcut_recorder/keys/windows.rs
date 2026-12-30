@@ -12,8 +12,7 @@ const VK_RETURN: u32 = 0x0d;
 /// Virtual keys that do not belong to a range. The names are those of `winuser.h`.
 ///
 /// `global-hotkey` also accepts `MediaPause`, which is the key of `Pause` to it.
-/// For `NumpadEqual` it would listen to the letter E.
-const NAMED: [(u32, Code); 44] = [
+const NAMED: [(u32, Code); 45] = [
     (0x08, Code::Backspace),
     (0x09, Code::Tab),
     (VK_RETURN, Code::Enter),
@@ -39,6 +38,7 @@ const NAMED: [(u32, Code); 44] = [
     (0x6f, Code::NumpadDivide),
     (0x90, Code::NumLock),
     (0x91, Code::ScrollLock),
+    (0x92, Code::NumpadEqual),
     (0xad, Code::AudioVolumeMute),
     (0xae, Code::AudioVolumeDown),
     (0xaf, Code::AudioVolumeUp),

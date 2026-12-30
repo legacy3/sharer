@@ -171,11 +171,10 @@ fn keys_that_cannot_be_a_shortcut_leave_the_draft_alone_and_delete_clears_it() {
     // The field keeps listening, so that another key can be tried at once.
     for (code, hint) in [
         (None, "This key cannot be used as a global shortcut"),
-        (Some(Code::Unidentified), "unsupported shortcut: "),
         (Some(Code::KeyC), "Ctrl+C is Copy in most apps"),
     ] {
         let modifiers = if cfg!(target_os = "macos") {
-            Modifiers::SUPER
+            Modifiers::META
         } else {
             Modifiers::CONTROL
         };

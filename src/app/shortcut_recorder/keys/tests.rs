@@ -12,7 +12,7 @@ use super::{
 };
 use crate::hotkeys::captured_shortcut;
 
-/// Every name that `global-hotkey` can parse, in its canonical spelling.
+/// Every name that a recorded key can have, in its canonical spelling.
 const ACCEPTED: &str = "
     Backquote Backslash BracketLeft BracketRight Comma Equal Minus Period Quote Semicolon Slash
     0 1 2 3 4 5 6 7 8 9 A B C D E F G H I J K L M N O P Q R S T U V W X Y Z
@@ -27,7 +27,7 @@ const ACCEPTED: &str = "
 /// Check that the keys give every accepted code but the `missing` ones, each only once, and
 /// that the saved spelling leads back to the same key.
 fn assert_covers(keys: impl IntoIterator<Item = Code>, missing: &[Code]) {
-    let modifiers = Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT | Modifiers::SUPER;
+    let modifiers = Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT | Modifiers::META;
     let mut reached = HashSet::new();
 
     for code in keys {
@@ -72,7 +72,7 @@ fn every_windows_shortcut_has_a_key() {
         (0..=0xff)
             .filter_map(|key| windows::code(key, main_block))
             .chain(windows::code(0x0d, number_pad)),
-        &[Code::MediaPause, Code::NumpadEqual],
+        &[Code::MediaPause],
     );
 }
 
@@ -193,15 +193,7 @@ mod linux {
             }
         });
 
-        assert_covers(
-            codes,
-            &[
-                Code::MediaPlayPause,
-                Code::NumLock,
-                Code::NumpadEnter,
-                Code::NumpadEqual,
-            ],
-        );
+        assert_covers(codes, &[Code::MediaPlayPause]);
     }
 
     #[test]

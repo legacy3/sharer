@@ -161,8 +161,8 @@ fn modifiers(is_down: impl Fn(VIRTUAL_KEY) -> bool) -> Modifiers {
         (VK_CONTROL, Modifiers::CONTROL),
         (VK_SHIFT, Modifiers::SHIFT),
         (VK_MENU, Modifiers::ALT),
-        (VK_LWIN, Modifiers::SUPER),
-        (VK_RWIN, Modifiers::SUPER),
+        (VK_LWIN, Modifiers::META),
+        (VK_RWIN, Modifiers::META),
     ]
     .into_iter()
     .filter_map(|(key, modifier)| is_down(key).then_some(modifier))

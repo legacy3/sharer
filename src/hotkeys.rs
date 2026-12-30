@@ -1,5 +1,8 @@
 //! Global shortcut registration and event mapping.
 
+#[cfg(all(test, target_os = "linux"))]
+mod x11_tests;
+
 use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow, bail};
@@ -82,7 +85,15 @@ impl Hotkeys {
         let refused = std::mem::take(&mut self.refused);
         let before = self.dead.clone();
 
-        self.claim(&refused);
+        if cfg!(target_os = "linux") {
+            // The window waits for every request to X11, and one for all of them together would
+            // only fail again as long as one key is taken.
+            for shortcut in refused {
+                self.claim_alone(shortcut);
+            }
+        } else {
+            self.claim(&refused);
+        }
 
         self.dead != before
     }
@@ -103,16 +114,16 @@ impl Hotkeys {
             return None;
         }
 
-        if self.manager.is_none() {
-            self.manager = connect();
-        }
-
-        let manager = self.manager.as_ref()?;
+        let manager = self.manager()?;
 
         match manager.register(keys) {
             Ok(()) => {
-                // It is registered again when the settings are saved.
-                let _ = manager.unregister(keys);
+                // On X11 the first request stays in a buffer until a second one needs an answer,
+                // and no other app could have the keys before that.
+                const REQUESTS: usize = if cfg!(target_os = "linux") { 2 } else { 1 };
+
+                // They are registered again when the settings are saved.
+                let _ = manager.unregister_all(&[keys; REQUESTS]);
 
                 None
             }
@@ -148,18 +159,14 @@ impl Hotkeys {
             return;
         }
 
-        if self.manager.is_none() {
-            self.manager = connect();
-        }
-
-        let manager = self.manager.as_ref();
-
         // On X11 every request takes a while, so all of them go together as long as that works.
-        let is_done = manager.is_some_and(|manager| {
+        let is_done = self.manager().is_some_and(|manager| {
             let keys = keys_of(wanted);
             let is_done = manager.register_all(&keys).is_ok();
 
             // It does not tell which one failed, and nobody can ask for the others twice.
+            // `global-hotkey` also keeps a media key that macOS did not let it watch, and would
+            // call it taken from then on.
             if !is_done {
                 for keys in keys {
                     let _ = manager.unregister(keys);
@@ -169,31 +176,50 @@ impl Hotkeys {
             is_done
         });
 
-        for shortcut in wanted {
-            let answer = if is_done {
-                Ok(())
-            } else {
-                manager.map_or(Err(None), |manager| {
-                    manager.register(shortcut.keys).map_err(Some)
-                })
-            };
-            let reason = match answer {
-                Ok(()) => {
-                    self.dead.remove(&shortcut.slot);
-                    self.working.push(*shortcut);
-                    continue;
-                }
+        if is_done {
+            for shortcut in wanted {
+                self.dead.remove(&shortcut.slot);
+            }
 
-                Err(Some(Error::AlreadyRegistered(_))) => {
-                    taken(shortcut.keys, windows_keeps_print_screen())
-                }
-
-                Err(_) => DeadShortcut::Unusable,
-            };
-
-            self.dead.insert(shortcut.slot, reason);
-            self.refused.push(*shortcut);
+            self.working.extend(wanted);
+        } else {
+            for shortcut in wanted {
+                self.claim_alone(*shortcut);
+            }
         }
+    }
+
+    /// Register one shortcut if it is free, and remember otherwise why it does nothing.
+    fn claim_alone(&mut self, shortcut: Shortcut) {
+        let answer = self.manager().map_or(Err(None), |manager| {
+            manager.register(shortcut.keys).map_err(Some)
+        });
+        let reason = match answer {
+            Ok(()) => {
+                self.dead.remove(&shortcut.slot);
+                self.working.push(shortcut);
+
+                return;
+            }
+
+            Err(Some(Error::AlreadyRegistered(_))) => {
+                taken(shortcut.keys, windows_keeps_print_screen())
+            }
+
+            Err(_) => DeadShortcut::Unusable,
+        };
+
+        self.dead.insert(shortcut.slot, reason);
+        self.refused.push(shortcut);
+    }
+
+    /// The connection to the system, which is made for the first request.
+    fn manager(&mut self) -> Option<&GlobalHotKeyManager> {
+        if self.manager.is_none() {
+            self.manager = connect();
+        }
+
+        self.manager.as_ref()
     }
 }
 
@@ -365,7 +391,7 @@ pub(super) fn captured_shortcut(modifiers: Modifiers, code: Code) -> Result<Opti
         (Modifiers::CONTROL, "control+"),
         (Modifiers::SHIFT, "shift+"),
         (Modifiers::ALT, "alt+"),
-        (Modifiers::SUPER, "super+"),
+        (Modifiers::META, "super+"),
     ] {
         if modifiers.contains(modifier) {
             shortcut.push_str(name);
@@ -407,7 +433,7 @@ pub(super) fn harmful_shortcut(modifiers: Modifiers, code: Code) -> Option<Strin
     }
 
     let has_command_key =
-        modifiers.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER);
+        modifiers.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META);
     let (purpose, way_out) = if matches!(code, Code::Backspace | Code::Delete) {
         ("deleting text", "Choose other keys.")
     } else if moves_cursor(code) && !modifiers.contains(Modifiers::CONTROL | Modifiers::ALT) {
@@ -426,7 +452,7 @@ pub(super) fn harmful_shortcut(modifiers: Modifiers, code: Code) -> Option<Strin
 /// With one command key it may be a command or a menu of any other program.
 pub(super) fn price_of_shortcut(shortcut: &str) -> Option<String> {
     let parsed = parse_shortcut("", shortcut).ok().flatten()?;
-    let is_common = [Modifiers::CONTROL, Modifiers::ALT, Modifiers::SUPER].contains(&parsed.mods)
+    let is_common = [Modifiers::CONTROL, Modifiers::ALT, Modifiers::META].contains(&parsed.mods)
         && types_text(parsed.key);
 
     is_common.then(|| {
@@ -444,7 +470,7 @@ fn belongs_to_system(modifiers: Modifiers, code: Code) -> bool {
         _ if cfg!(target_os = "macos") && takes_picture_of_macos(modifiers, code) => true,
         Code::Escape => true,
         Code::Delete => modifiers.contains(Modifiers::CONTROL | Modifiers::ALT),
-        Code::Tab | Code::Space if cfg!(target_os = "macos") => without_shift == Modifiers::SUPER,
+        Code::Tab | Code::Space if cfg!(target_os = "macos") => without_shift == Modifiers::META,
         Code::Tab | Code::Space | Code::F4 => without_shift == Modifiers::ALT,
         _ => false,
     }
@@ -452,7 +478,7 @@ fn belongs_to_system(modifiers: Modifiers, code: Code) -> bool {
 
 /// The screenshots of macOS itself. With Ctrl they go to the clipboard.
 fn takes_picture_of_macos(modifiers: Modifiers, code: Code) -> bool {
-    modifiers.difference(Modifiers::CONTROL) == Modifiers::SUPER | Modifiers::SHIFT
+    modifiers.difference(Modifiers::CONTROL) == Modifiers::META | Modifiers::SHIFT
         && matches!(
             code,
             Code::Digit3 | Code::Digit4 | Code::Digit5 | Code::Digit6
@@ -483,7 +509,7 @@ const COMMON_COMMANDS: [(Code, &str); 17] = [
 /// The command that nearly every program has on these keys, and what to press instead.
 fn common_command(modifiers: Modifiers, code: Code) -> Option<(&'static str, &'static str)> {
     const COMMAND: Modifiers = if cfg!(target_os = "macos") {
-        Modifiers::SUPER
+        Modifiers::META
     } else {
         Modifiers::CONTROL
     };
@@ -656,6 +682,21 @@ mod tests {
     }
 
     #[test]
+    fn the_key_of_the_system_keeps_its_saved_name() {
+        let held = Modifiers::META | Modifiers::SHIFT;
+        let saved = captured_shortcut(held, Code::Digit2).unwrap().unwrap();
+
+        assert_eq!(saved, "shift+super+2");
+
+        // Settings of every version have the first one, and `global-hotkey` writes the second one.
+        for spelling in ["super+shift+2", "meta+shift+2", "command+shift+2"] {
+            assert!(is_same_shortcut(&saved, spelling), "{spelling}");
+        }
+
+        assert!(price_of_shortcut("super+K").is_some());
+    }
+
+    #[test]
     fn keys_for_typing_are_refused_until_a_command_key_joins_them() {
         let refused = |modifiers, code| harmful_shortcut(modifiers, code);
 
@@ -681,7 +722,7 @@ mod tests {
     #[test]
     fn editing_commands_of_other_programs_are_refused() {
         let command = if cfg!(target_os = "macos") {
-            Modifiers::SUPER
+            Modifiers::META
         } else {
             Modifiers::CONTROL
         };
@@ -728,7 +769,7 @@ mod tests {
     #[test]
     fn keys_of_the_system_cannot_be_taken() {
         const COMMAND: Modifiers = if cfg!(target_os = "macos") {
-            Modifiers::SUPER
+            Modifiers::META
         } else {
             Modifiers::ALT
         };
@@ -759,12 +800,12 @@ mod tests {
 
     #[test]
     fn the_screenshots_of_macos_stay_with_macos() {
-        const BOTH: Modifiers = Modifiers::SUPER.union(Modifiers::SHIFT);
+        const BOTH: Modifiers = Modifiers::META.union(Modifiers::SHIFT);
 
         for code in [Code::Digit3, Code::Digit4, Code::Digit5, Code::Digit6] {
             assert!(takes_picture_of_macos(BOTH, code));
             assert!(takes_picture_of_macos(BOTH | Modifiers::CONTROL, code));
-            assert!(!takes_picture_of_macos(Modifiers::SUPER, code));
+            assert!(!takes_picture_of_macos(Modifiers::META, code));
         }
 
         // The defaults of ShareR lie beside them.

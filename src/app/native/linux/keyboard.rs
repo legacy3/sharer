@@ -248,7 +248,7 @@ fn global_modifiers(state: KeyButMask) -> Modifiers {
         (KeyButMask::CONTROL, Modifiers::CONTROL),
         (KeyButMask::SHIFT, Modifiers::SHIFT),
         (KeyButMask::MOD1, Modifiers::ALT),
-        (KeyButMask::MOD4, Modifiers::SUPER),
+        (KeyButMask::MOD4, Modifiers::META),
     ]
     .into_iter()
     .filter_map(|(mask, modifier)| state.contains(mask).then_some(modifier))
