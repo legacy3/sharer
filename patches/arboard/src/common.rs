@@ -45,6 +45,12 @@ pub enum Error {
 	/// converted to the appropriate format.
 	ConversionFailure,
 
+	/// Changed for ShareR: the program that owns the clipboard does not answer.
+	TimedOut,
+
+	/// Changed for ShareR: the contents are too large for the display server to pass on.
+	TooLarge,
+
 	/// Any error that doesn't fit the other error types.
 	///
 	/// The `description` field is only meant to help the developer and should not be relied on as a
@@ -59,6 +65,8 @@ impl std::fmt::Display for Error {
 			Error::ClipboardNotSupported => f.write_str("The selected clipboard is not supported with the current system configuration."),
 			Error::ClipboardOccupied => f.write_str("The native clipboard is not accessible due to being held by another party."),
 			Error::ConversionFailure => f.write_str("The image or the text that was about the be transferred to/from the clipboard could not be converted to the appropriate format."),
+			Error::TimedOut => f.write_str("The program that owns the clipboard does not answer."),
+			Error::TooLarge => f.write_str("The contents are too large for the display server to pass on."),
 			Error::Unknown { description } => f.write_fmt(format_args!("Unknown error while interacting with the clipboard: {description}")),
 		}
 	}
@@ -83,6 +91,8 @@ impl std::fmt::Debug for Error {
 			ClipboardNotSupported,
 			ClipboardOccupied,
 			ConversionFailure,
+			TimedOut,
+			TooLarge,
 			Unknown { .. }
 		);
 		f.write_fmt(format_args!("{name} - \"{self}\""))

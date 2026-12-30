@@ -29,7 +29,7 @@ use std::{
 use log::{error, trace, warn};
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use x11rb::{
-	connection::Connection,
+	connection::{Connection, RequestConnection as _},
 	protocol::{
 		xproto::{
 			Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property,
@@ -251,6 +251,14 @@ impl Inner {
 			return Err(Error::unknown("The clipboard handler thread seems to have stopped. Logging messages may reveal the cause. (See the `log` crate.)"));
 		}
 
+		// Changed for ShareR: one request has to carry all of the contents to the program that asks for
+		// them. If they do not fit, nobody could paste them, so the clipboard keeps what it has. A large
+		// request has 28 bytes of its own. The limit is a multiple of four, so the padding fits as well.
+		let room = self.server.conn.maximum_request_bytes().saturating_sub(28);
+		if data.iter().any(|data| data.bytes.len() > room) {
+			return Err(Error::TooLarge);
+		}
+
 		let server_win = self.server.win_id;
 
 		// Just setting the data, and the `serve_requests` will take care of the rest.
@@ -421,7 +429,9 @@ impl Inner {
 			}
 		}
 		log::info!("Time-out hit while reading the clipboard.");
-		Err(Error::ContentNotAvailable)
+		// Changed for ShareR: an owner that does not have this format says so. One that says nothing would
+		// be waited for again with every other format.
+		Err(Error::TimedOut)
 	}
 
 	fn atom_of(&self, selection: LinuxClipboardKind) -> Atom {
@@ -669,7 +679,13 @@ impl Inner {
 			trace!("Handling request for (probably) the clipboard contents.");
 			let data = self.selection_of(selection).data.read();
 			if let Some(data_list) = &*data {
-				success = match data_list.iter().find(|d| d.format == event.target) {
+				// Changed for ShareR: text is kept only as `UTF8_STRING`, but the list above offers it under
+				// two more names.
+				let is_text =
+					[self.atoms.UTF8_MIME_0, self.atoms.UTF8_MIME_1].contains(&event.target);
+				success = match data_list.iter().find(|d| {
+					d.format == event.target || (is_text && d.format == self.atoms.UTF8_STRING)
+				}) {
 					Some(data) => {
 						self.server
 							.conn

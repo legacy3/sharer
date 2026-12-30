@@ -138,6 +138,8 @@ The interface has names of its own. The same word means the same thing in every 
 - `accesskit_macos`: use a Mac with a Touch Bar, or one whose screen is mirrored to an iPad that shows the Touch Bar. Turn on VoiceOver, then close the window of ShareR and open it again, ten times. ShareR has to stay in the menu bar, and VoiceOver has to name the controls each time.
 - `cap-primitives`: run `cargo test --lib` on Windows with `TMP` set to a folder on a share, such as `\\localhost\C$\Temp`. Captures, recordings, and a damaged database have to get their names there.
 
+**Keep the repaired clipboard until arboard has the same.** `patches/arboard` is a copy of the crate that reads and writes the clipboard, and its `README.md` says what differs and when the copy can go. `tests/clipboard_lifetime.rs` plays another app under X11 and checks what ShareR reads and offers there. Check the rest by hand. On Windows, copy a text, and then a recording with **Copy file**: pasting into Notepad must insert nothing. In Sway, run `wl-copy --foreground test`, stop it with `pkill -STOP wl-copy`, and upload the clipboard: ShareR has to give up after ten seconds.
+
 **Say where a picture comes from.** `assets/example.jpg`, `assets/mark.svg`, and `assets/macos/menu-bar.png` were drawn for ShareR and are under its MIT License; the text in the example is set in Archivo. Add only pictures of which the same can be said, or keep their license beside them.
 
 ## Capture backends

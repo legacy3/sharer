@@ -780,6 +780,15 @@ impl<'clipboard> Set<'clipboard> {
 
 			global_unlock_checked(h_global);
 
+			// Changed for ShareR: otherwise the text or image from before stays beside the file, and many
+			// programs paste that one. Nothing is lost until the list is complete.
+			if let Err(e) = clipboard_win::raw::empty() {
+				GlobalFree(h_global);
+				return Err(Error::unknown(format!(
+					"Failed to empty the clipboard. Got error code: {e}"
+				)));
+			}
+
 			if SetClipboardData(CF_HDROP.into(), h_global as HANDLE).failure() {
 				GlobalFree(h_global);
 				return Err(last_error("SetClipboardData failed with error"));

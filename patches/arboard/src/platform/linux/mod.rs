@@ -50,6 +50,9 @@ fn encode_as_png(image: &ImageData) -> Result<Vec<u8>, Error> {
 
 fn paths_from_uri_list(uri_list: Vec<u8>) -> Vec<PathBuf> {
 	uri_list
+		// Changed for ShareR: PCManFM ends the list with a NUL, which is not a part of the last name.
+		.strip_suffix(b"\0")
+		.unwrap_or(&uri_list)
 		.split(|char| *char == b'\n')
 		.map(|line| line.strip_suffix(b"\r").unwrap_or(line))
 		.filter_map(|line| line.strip_prefix(b"file://"))

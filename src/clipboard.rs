@@ -226,7 +226,7 @@ fn copied_file(path: &Path) -> Result<UploadPayload> {
 /// What the clipboard has in one of its forms, if it has that one.
 ///
 /// An app often offers the same in several forms, so a broken one only counts as `failure`.
-/// While another app holds the clipboard, nobody knows what is in it.
+/// While another app holds the clipboard or does not answer, nobody knows what is in it.
 fn offered<T>(
     content: Result<T, arboard::Error>,
     failure: &mut Option<arboard::Error>,
@@ -238,6 +238,11 @@ fn offered<T>(
 
         Err(arboard::Error::ClipboardOccupied) => {
             bail!("{UNREAD}: another app is using it. Try again")
+        }
+
+        // It would not answer for the other forms either, and each of them takes as long.
+        Err(arboard::Error::TimedOut) => {
+            bail!("{UNREAD}: the app you copied from does not answer. Copy it again")
         }
 
         Err(error) => {
@@ -304,6 +309,11 @@ fn taken(result: Result<(), arboard::Error>) -> Result<()> {
     result.map_err(|error| match error {
         arboard::Error::ClipboardOccupied => {
             anyhow::anyhow!("another app is using the clipboard. Try again")
+        }
+
+        // An X server passes on 16 MiB. A photo that fills a large screen can have more.
+        arboard::Error::TooLarge => {
+            anyhow::anyhow!("it is too large for the clipboard. Use Copy file instead")
         }
 
         error => anyhow::Error::from(error).context("the clipboard did not take it"),
@@ -528,6 +538,12 @@ mod tests {
         assert_eq!(
             error.unwrap_err().to_string(),
             "The clipboard could not be read: another app is using it. Try again"
+        );
+        let error = offered::<()>(Err(arboard::Error::TimedOut), &mut failure);
+
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "The clipboard could not be read: the app you copied from does not answer. Copy it again"
         );
         let error = taken(Err(arboard::Error::ClipboardOccupied));
 

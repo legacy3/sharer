@@ -1,9 +1,15 @@
 use std::{
 	borrow::Cow,
 	io::Read,
+	os::fd::AsFd,
 	path::{Path, PathBuf},
+	time::{Duration, Instant},
 };
 
+use rustix::{
+	event::{poll, PollFd, PollFlags},
+	io::Errno,
+};
 use wl_clipboard_rs::{
 	copy::{self, Error as CopyError, MimeSource, MimeType, Options, ServeRequests, Source},
 	paste::{self, get_contents, Error as PasteError, Seat},
@@ -24,6 +30,9 @@ use crate::common::ImageData;
 const MIME_PNG: &str = "image/png";
 
 const MIME_URI: &str = "text/uri-list";
+
+/// How long a program may send nothing. It can take seconds until a large image is encoded.
+const SILENCE_LIMIT: Duration = Duration::from_secs(10);
 
 pub(crate) struct Clipboard {}
 
@@ -84,6 +93,33 @@ fn handle_paste_error(e: paste::Error) -> Error {
 	}
 }
 
+/// Changed for ShareR: a program that hangs does not close the pipe, and some compositors keep it open
+/// after a program has ended. The release waits for that forever.
+fn read_to_end(mut pipe: impl Read + AsFd, silence_limit: Duration) -> Result<Vec<u8>, Error> {
+	let mut contents = vec![];
+	let mut part = [0; 64 * 1024];
+	let mut deadline = Instant::now() + silence_limit;
+
+	loop {
+		let left = deadline.saturating_duration_since(Instant::now());
+		let left = left.try_into().map_err(into_unknown)?;
+
+		match poll(&mut [PollFd::new(&pipe, PollFlags::IN)], Some(&left)) {
+			Ok(0) => return Err(Error::TimedOut),
+			Ok(_) => {}
+			Err(Errno::INTR) => continue,
+			Err(error) => return Err(into_unknown(error)),
+		}
+
+		match pipe.read(&mut part).map_err(into_unknown)? {
+			0 => return Ok(contents),
+			length => contents.extend_from_slice(&part[..length]),
+		}
+
+		deadline = Instant::now() + silence_limit;
+	}
+}
+
 fn handle_clipboard_read<T, F: FnOnce(Vec<u8>) -> Result<T, Error>>(
 	selection: LinuxClipboardKind,
 	mime: paste::MimeType,
@@ -91,11 +127,7 @@ fn handle_clipboard_read<T, F: FnOnce(Vec<u8>) -> Result<T, Error>>(
 ) -> Result<T, Error> {
 	let result = get_contents(selection.try_into()?, Seat::Unspecified, mime);
 	match result {
-		Ok((mut pipe, _)) => {
-			let mut buffer = vec![];
-			pipe.read_to_end(&mut buffer).map_err(into_unknown)?;
-			into_requested_data(buffer)
-		}
+		Ok((pipe, _)) => into_requested_data(read_to_end(pipe, SILENCE_LIMIT)?),
 		Err(PasteError::ClipboardEmpty) | Err(PasteError::NoMimeType) => {
 			Err(Error::ContentNotAvailable)
 		}
@@ -258,5 +290,35 @@ impl Clipboard {
 		add_clipboard_exclusions(exclude_from_history, &mut sources);
 
 		opts.copy_multi(sources).map_err(handle_copy_error)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{io::Write as _, thread};
+
+	use super::*;
+
+	/// Changed for ShareR: a slow program is not cut off, and one that hangs is not waited for.
+	#[test]
+	fn only_silence_ends_the_wait() {
+		const LIMIT: Duration = Duration::from_secs(1);
+
+		let (reader, mut writer) = std::io::pipe().unwrap();
+		let slow = thread::spawn(move || {
+			for part in ["one, ", "two, ", "three"] {
+				thread::sleep(LIMIT / 2);
+				writer.write_all(part.as_bytes()).unwrap();
+			}
+		});
+
+		assert_eq!(read_to_end(reader, LIMIT).unwrap(), b"one, two, three");
+		slow.join().unwrap();
+
+		let (reader, mut writer) = std::io::pipe().unwrap();
+
+		writer.write_all(b"one, ").unwrap();
+		assert!(matches!(read_to_end(reader, LIMIT), Err(Error::TimedOut)));
+		assert!(writer.write_all(b"two").is_err(), "somebody still reads");
 	}
 }

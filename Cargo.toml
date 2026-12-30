@@ -62,7 +62,7 @@ desktop = [
 
 [dependencies]
 anyhow = "1"
-arboard = { version = "3.6.1", features = ["wayland-data-control"] }
+arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 async-channel = { version = "2.5", optional = true }
 base64 = "0.22"
 cap-std = "4.0.3"
@@ -150,6 +150,10 @@ divan = { version = "0.1.21", default-features = false }
 metastrip = "0.1.0"
 webp-animation = { version = "0.10.0", default-features = false, features = ["static"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Plays the other apps in the tests of the clipboard.
+x11rb = "0.13.2"
+
 [[bench]]
 name = "memory"
 harness = false
@@ -199,3 +203,6 @@ accesskit_macos = { path = "patches/accesskit_macos" }
 accesskit_unix = { path = "patches/accesskit_unix" }
 cap-primitives = { path = "patches/cap-primitives" }
 gpui_platform_windows = { path = "patches/gpui_platform_windows" }
+
+# The same for the clipboard, which ShareR uses itself.
+arboard = { path = "patches/arboard" }
