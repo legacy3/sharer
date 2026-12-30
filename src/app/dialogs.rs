@@ -75,3 +75,64 @@ pub(super) async fn pick_capture_folder(
 
     ask(Wanted::Folder(start), parent, cx).await
 }
+
+/// Wait for the choice in a dialog of this window while that is open.
+///
+/// What the dialog says after that comes too late, because another one can be open by then.
+#[cfg(any(target_os = "macos", all(test, feature = "driver")))]
+async fn while_open<T>(
+    window: AnyWindowHandle,
+    choice: impl Future<Output = Option<T>>,
+    cx: &AsyncApp,
+) -> Option<T> {
+    let (open, closed) = async_channel::bounded::<()>(1);
+    let _watch = cx.update(|cx| {
+        cx.on_window_closed(move |_, id| {
+            if id == window.window_id() {
+                open.close();
+            }
+        })
+    });
+
+    match select(pin!(choice), pin!(closed.recv())).await {
+        Either::Left((choice, _)) => choice,
+        Either::Right(_) => None,
+    }
+}
+
+#[cfg(all(test, feature = "driver"))]
+mod tests {
+    use futures_util::FutureExt as _;
+    use gpui_kit::{Empty, TestAppContext};
+
+    use super::*;
+
+    #[gpui_kit::test]
+    fn the_choice_in_a_dialog_of_a_window_counts_only_while_that_is_open(cx: &mut TestAppContext) {
+        let close = |window: AnyWindowHandle, cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+        };
+        let [window, other] = [(); 2].map(|()| cx.add_window(|_, _| Empty).into());
+        let [(choose, in_time), (choose_late, late)] = [(); 2].map(|()| {
+            let (choose, choice) = async_channel::bounded(1);
+            let dialog = cx.spawn(async move |cx| {
+                while_open(window, async { choice.recv().await.ok() }, &cx).await
+            });
+
+            (choose, dialog)
+        });
+
+        close(other, cx);
+        choose.try_send("chosen").unwrap();
+        cx.run_until_parked();
+        assert_eq!(in_time.now_or_never(), Some(Some("chosen")));
+        assert!(!late.is_ready(), "its window is still there");
+
+        close(window, cx);
+        assert_eq!(late.now_or_never(), Some(None));
+        assert!(choose_late.try_send("chosen").is_err(), "nobody waits");
+    }
+}

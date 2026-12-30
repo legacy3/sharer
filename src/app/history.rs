@@ -482,32 +482,30 @@ impl Desktop {
         });
     }
 
-    /// A job has changed this record. Its row tells that before the page is loaded again.
+    /// This record was stored. The rows tell that before the page is loaded again.
     ///
-    /// Otherwise it would offer for a moment what has just been done.
-    /// An older row would offer a new capture that has got the name of its lost file.
-    pub(super) fn renew_row(&mut self, entry: &HistoryEntry) {
-        let has_lost_path = |id| {
-            let stored = self.storage.history_entry(id);
+    /// Otherwise they would offer for a moment what has just been done.
+    /// `original` is what was known about the file before.
+    /// The first record of a capture takes the path from older ones, as in the storage.
+    pub(super) fn renew_rows(&mut self, entry: &HistoryEntry, original: Option<&HistoryEntry>) {
+        let path = Path::new(&entry.local_path);
 
-            matches!(stored, Ok(Some(stored)) if stored.local_path.is_empty())
-        };
+        match original {
+            None => self.forget_path(path, i64::MAX),
+            // It comes late, so another record of the same capture can have the path as well.
+            Some(original) if original.id == 0 => self.forget_path(path, entry.created_at),
+            Some(_) => {}
+        }
+
         let history = &mut self.state.history;
         let stamp = history.stamps.get(&entry.id);
+        let rows = history.rows.iter_mut().chain(&mut history.recent);
 
-        for row in history.rows.iter_mut().chain(&mut history.recent) {
-            if row.token.entry_id == entry.id {
-                *row = HistoryRow {
-                    file: row.file,
-                    ..row_from_entry(entry, stamp, row.token.generation)
-                };
-            } else if !row.local_path.is_empty()
-                && row.local_path == entry.local_path
-                && has_lost_path(row.token.entry_id)
-            {
-                row.local_path.clear();
-                row.file = LocalFile::default();
-            }
+        for row in rows.filter(|row| row.token.entry_id == entry.id) {
+            *row = HistoryRow {
+                file: row.file,
+                ..row_from_entry(entry, stamp, row.token.generation)
+            };
         }
     }
 
@@ -583,6 +581,17 @@ impl Desktop {
         let _ = self.follow_history();
     }
 
+    /// Take a file out of the rows from before `end`, as in the storage.
+    fn forget_path(&mut self, path: &Path, end: i64) {
+        let history = &mut self.state.history;
+        let rows = history.rows.iter_mut().chain(&mut history.recent);
+
+        for row in rows.filter(|row| row.created_at < end && Path::new(&row.local_path) == path) {
+            row.local_path.clear();
+            row.file = LocalFile::default();
+        }
+    }
+
     /// The file is deleted, as the user wanted. Its records must not claim it any longer.
     ///
     /// The list shows at once what is left of them.
@@ -597,22 +606,11 @@ impl Desktop {
                 self.history_entry_removed(*id);
             }
 
-            self.forget_path(path);
+            self.forget_path(path, i64::MAX);
         }
 
         self.withdraw_file(path);
         self.finish_local_deletion(cleanup.map(drop));
-    }
-
-    /// Take a file out of the rows, as out of the stored records.
-    fn forget_path(&mut self, path: &Path) {
-        let history = &mut self.state.history;
-        let rows = history.rows.iter_mut().chain(&mut history.recent);
-
-        for row in rows.filter(|row| Path::new(&row.local_path) == path) {
-            row.local_path.clear();
-            row.file = LocalFile::default();
-        }
     }
 
     /// The request that is shown, or the one that is still on its way.

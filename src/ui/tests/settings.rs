@@ -18,6 +18,7 @@ use gpui_kit::{
 use sharer::{
     config::{AppConfig, Appearance, CaptureNameMode},
     presentation::by_system,
+    upload::UploaderKind,
 };
 
 use super::harness::{TestApp, uploading, words};
@@ -364,7 +365,10 @@ fn the_title_of_a_window_is_only_shown_to_others_if_that_is_wanted(cx: &mut Test
     let mut app = on(cx, SettingsSection::Privacy);
 
     app.change(|desktop| {
-        desktop.edit_settings(|draft| draft.capture_naming.mode = CaptureNameMode::Friendly);
+        desktop.edit_settings(|draft| {
+            draft.uploader_kind = UploaderKind::Catbox;
+            draft.capture_naming.mode = CaptureNameMode::Friendly;
+        });
     });
     assert!(!app.offers("send-window-title"));
     assert_eq!(

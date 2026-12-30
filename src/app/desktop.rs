@@ -736,12 +736,6 @@ impl Desktop {
         self.finish_shortcut_recording();
         self.state.window = WindowPresence::Closed;
 
-        // On a Mac the dialog belongs to the window, and goes with it without an answer.
-        // Everywhere else it stays open or answers, so there must not be a second one yet.
-        if cfg!(target_os = "macos") {
-            self.pending.file_dialog = false;
-        }
-
         let was_asked = self.state.confirmation.take().is_some();
         let was_set_up = self.close_finished_encoder_setup();
 

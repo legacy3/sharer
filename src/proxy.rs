@@ -8,7 +8,10 @@ use std::{
 
 #[cfg(windows)]
 use hyper_util::client::proxy::matcher::Matcher;
+use reqwest::Proxy;
 use socket2::{Domain, Protocol, Socket, Type};
+#[cfg(windows)]
+use url::Url;
 
 use crate::upload::UploadRoute;
 
@@ -89,11 +92,24 @@ pub fn preferred_upload_route(require_proxy: bool) -> Result<UploadRoute, TorUna
 /// It is an ordinary one, named like `https=proxy.example:8080`.
 /// hyper-util 0.1.22 expects TLS from it, so every request through it would fail.
 /// Every other proxy that it finds is reached as its setting says.
+///
+/// The client begins at `address`, and may only follow redirects to HTTPS addresses.
+/// The settings can exclude some of these hosts, so they are asked about each one.
 #[must_use]
-pub fn windows_https_proxy(address: &str) -> Option<String> {
+pub fn windows_https_proxy(address: &str) -> Option<Proxy> {
     #[cfg(windows)]
     {
-        ordinary_https_proxy(&Matcher::from_env(), &Matcher::from_system(), address)
+        if !address.starts_with("https:") {
+            return None;
+        }
+
+        let setting = windows_registry::CURRENT_USER
+            .open(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+            .and_then(|settings| settings.get_string("ProxyServer"))
+            .ok()?;
+
+        ordinary_https_proxy(&setting, &Matcher::from_env(), Matcher::from_system())
+            .map(Proxy::custom)
     }
 
     #[cfg(not(windows))]
@@ -104,27 +120,47 @@ pub fn windows_https_proxy(address: &str) -> Option<String> {
     }
 }
 
-/// The address of a Windows proxy for HTTPS, spoken to without TLS.
+/// Return the proxy for each address if an entry for HTTPS in `setting` names it.
 ///
+/// Such an entry says nothing about TLS.
 /// A proxy from the environment, or one for all protocols, says itself how it is reached.
 ///
 /// hyper-util prefers `HTTPS_PROXY` to the entry for HTTPS, and that entry to `ALL_PROXY`.
 #[cfg(windows)]
-fn ordinary_https_proxy(environment: &Matcher, system: &Matcher, address: &str) -> Option<String> {
-    let without_tls = format!("http:{}", address.strip_prefix("https:")?);
-    let proxy_in = |settings: &Matcher, address: &str| {
-        Some(settings.intercept(&address.parse().ok()?)?.uri().clone())
-    };
-    let proxy = proxy_in(system, address);
+fn ordinary_https_proxy(
+    setting: &str,
+    environment: &Matcher,
+    system: Matcher,
+) -> Option<impl Fn(&Url) -> Option<String> + use<>> {
+    let with_scheme = |scheme: &str, host: &str| format!("{scheme}://{host}");
+    let proxy_in = |settings: &Matcher| {
+        // Nobody has a host with this name, so nobody excludes it.
+        let anywhere = with_scheme("https", "proxy.invalid").parse().ok()?;
 
-    if proxy == proxy_in(environment, address) || proxy == proxy_in(system, &without_tls) {
+        Some(settings.intercept(&anywhere)?.uri().clone())
+    };
+    let proxy = proxy_in(&system);
+
+    if proxy == proxy_in(environment) {
         return None;
     }
 
-    proxy?
-        .to_string()
-        .strip_prefix("https:")
-        .map(|host| format!("http:{host}"))
+    let entry = setting
+        .split(';')
+        .filter_map(|entry| entry.trim().strip_prefix("https="))
+        .find(|entry| {
+            let named = Matcher::builder().https(with_scheme("https", entry));
+
+            proxy == proxy_in(&named.build())
+        })?;
+    // The entry can have a login, which the matcher keeps apart.
+    let ordinary = with_scheme("http", entry);
+
+    Some(move |address: &Url| {
+        system.intercept(&address.as_str().parse().ok()?)?;
+
+        Some(ordinary.clone())
+    })
 }
 
 /// No local SOCKS5 endpoint is available on port 9050 or 9150.
@@ -172,40 +208,69 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn address(host: &str) -> Url {
+        Url::parse(&format!("https://{host}")).unwrap()
+    }
+
+    #[cfg(windows)]
     #[test]
     fn a_windows_proxy_for_https_is_reached_without_tls() {
-        let nothing = Matcher::builder().build();
-        // What hyper-util makes of `http=127.0.0.1:8080;https=127.0.0.1:8443`.
-        let settings = Matcher::builder()
-            .http("http://127.0.0.1:8080/")
-            .https("https://127.0.0.1:8443/")
-            .no("own.example")
-            .build();
-        let ordinary = |address| ordinary_https_proxy(&nothing, &settings, address);
+        for login in ["", "user:secret@"] {
+            let setting = format!("http=127.0.0.1:8080; https={login}127.0.0.1:8443");
+            // What hyper-util makes of it.
+            let settings = || {
+                Matcher::builder()
+                    .http("http://127.0.0.1:8080/")
+                    .https(format!("https://{login}127.0.0.1:8443/"))
+                    .build()
+            };
+            let nothing = Matcher::builder().build();
+            let proxy = ordinary_https_proxy(&setting, &nothing, settings()).unwrap();
 
-        assert_eq!(
-            ordinary("https://files.example/upload").as_deref(),
-            Some("http://127.0.0.1:8443/")
-        );
-        assert_eq!(ordinary("http://files.example/upload"), None);
-        assert_eq!(ordinary("https://own.example/upload"), None);
-        assert_eq!(
-            ordinary_https_proxy(&settings, &settings, "https://files.example/upload"),
-            None
-        );
+            assert_eq!(
+                proxy(&address("files.example")),
+                Some(format!("http://{login}127.0.0.1:8443"))
+            );
+            // `HTTPS_PROXY` names the same one, and wants TLS.
+            assert!(ordinary_https_proxy(&setting, &settings(), settings()).is_none());
+        }
+    }
+
+    /// A download is redirected from one of them to the other.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_proxy_for_https_is_left_out_for_each_excluded_host() {
+        let hosts = ["github.com", "assets.example"];
+
+        for excluded in hosts {
+            let settings = Matcher::builder()
+                .https("https://127.0.0.1:8443/")
+                .no(excluded)
+                .build();
+            let nothing = Matcher::builder().build();
+            let proxy = ordinary_https_proxy("https=127.0.0.1:8443", &nothing, settings).unwrap();
+
+            for host in hosts {
+                assert_eq!(proxy(&address(host)).is_none(), host == excluded, "{host}");
+            }
+        }
     }
 
     #[cfg(windows)]
     #[test]
     fn a_windows_proxy_for_everything_says_itself_if_it_wants_tls() {
-        let nothing = Matcher::builder().build();
-        let settings = Matcher::builder().all("https://127.0.0.1:8443").build();
+        let proxy = "https://127.0.0.1:8443";
+        // hyper-util reads no entry for HTTPS that has a scheme, and takes the other one.
+        let beside = "https=http://127.0.0.1:8443;https://127.0.0.1:8443";
 
-        for address in [
-            "https://files.example/upload",
-            "http://files.example/upload",
-        ] {
-            assert_eq!(ordinary_https_proxy(&nothing, &settings, address), None);
+        for setting in [proxy, beside] {
+            // `HTTP_PROXY` can name another one for addresses without TLS.
+            for http in ["", "http://127.0.0.1:8080"] {
+                let environment = || Matcher::builder().http(http);
+                let settings = environment().all(proxy).build();
+
+                assert!(ordinary_https_proxy(setting, &environment().build(), settings).is_none());
+            }
         }
     }
 
@@ -214,15 +279,12 @@ mod tests {
     fn a_windows_proxy_for_https_comes_before_all_proxy() {
         let environment = || Matcher::builder().all("socks5h://127.0.0.1:1080");
         let settings = environment().https("https://127.0.0.1:8443/").build();
+        let proxy =
+            ordinary_https_proxy("https=127.0.0.1:8443", &environment().build(), settings).unwrap();
 
         assert_eq!(
-            ordinary_https_proxy(
-                &environment().build(),
-                &settings,
-                "https://files.example/upload"
-            )
-            .as_deref(),
-            Some("http://127.0.0.1:8443/")
+            proxy(&address("files.example")).as_deref(),
+            Some("http://127.0.0.1:8443")
         );
     }
 }

@@ -4,6 +4,8 @@ use std::{
     thread,
 };
 
+use reqwest::StatusCode;
+
 use super::*;
 
 /// How long a stalled server says nothing before it hangs up.
@@ -519,6 +521,48 @@ fn an_address_with_a_login_takes_no_other_one() {
     }
 
     assert!(target("", "Authorization").validate().is_ok());
+}
+
+/// The own server gets one in its address, and a proxy wants one for itself.
+#[test]
+fn a_login_is_not_taken_for_a_key() {
+    let own = UploadTarget {
+        kind: UploaderKind::Custom,
+        custom_url: "https://fake-user:fake-password@uploads.example/upload".to_owned(),
+        ..UploadTarget::default()
+    };
+    let mut both = own.clone();
+
+    both.authorize_custom_header("X-Api-Key", "fake-token")
+        .unwrap();
+    assert!(both.validate().is_ok());
+
+    // It gets neither the login nor the saved header.
+    let public = UploadTarget {
+        kind: UploaderKind::Litterbox,
+        ..both.clone()
+    };
+    let refused = ("the host did not accept your login", true);
+    let either_refused = ("the host did not accept your login or key", true);
+    let on_the_way = ("the proxy asks for a login", false);
+
+    for (target, status, told) in [
+        (&own, StatusCode::UNAUTHORIZED, refused),
+        (&own, StatusCode::FORBIDDEN, refused),
+        (&both, StatusCode::UNAUTHORIZED, either_refused),
+        (&both, StatusCode::FORBIDDEN, either_refused),
+        (&own, StatusCode::PROXY_AUTHENTICATION_REQUIRED, on_the_way),
+        (
+            &public,
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            on_the_way,
+        ),
+    ] {
+        let error = target.refused(status, b"");
+        let words = Explanation::of(error.as_ref()).words;
+
+        assert_eq!((words.as_str(), is_key_refused(error.as_ref())), told);
+    }
 }
 
 #[test]

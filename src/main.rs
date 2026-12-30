@@ -271,26 +271,25 @@ fn send(
 
         Err(error) => {
             if let Some(mut capture) = only_copy {
-                screenshot = keep(&mut capture, &refuges, UploadPayload::move_generated)
-                    .path
-                    .map(|path| first_record(&capture.filename, &path));
+                let kept = keep(&mut capture, &refuges, UploadPayload::move_generated);
+
+                screenshot = tell_refusal(kept).map(|path| first_record(&capture.filename, &path));
             }
 
             return Err(failed_upload(error, screenshot, |entry| {
-                if entry.id == 0 {
-                    storage.insert_history(entry).map(drop)
-                } else if entry.is_unanswered() {
-                    storage.mark_unanswered(entry)
-                } else {
-                    Ok(())
+                // The first record says all that there is to say about an ordinary failure.
+                if entry.id != 0 && !entry.is_unanswered() {
+                    return Ok(());
                 }
+
+                storage.complete_history_upload(entry, &mut entry.clone())
             }));
         }
     };
 
     persist_and_write_upload_result(output, &entry, |entry| match &screenshot {
-        Some(first) if first.id != 0 => storage.complete_history_upload(first, &mut entry.clone()),
-        _ => storage.insert_history(entry).map(drop),
+        Some(first) => storage.complete_history_upload(first, &mut entry.clone()),
+        None => storage.insert_history(entry).map(drop),
     })?;
 
     if !cli.no_copy
@@ -346,12 +345,16 @@ fn save_screenshot(
 ) -> Option<PathBuf> {
     // The first refuge is the default folder. It takes the place of a folder without a full path.
     let chosen = (!capture_directory_needs_default(chosen)).then(|| PathBuf::from(chosen.trim()));
-    let Kept { path, refusal } = keep(
+
+    tell_refusal(keep(
         screenshot,
         chosen.iter().chain(refuges),
         UploadPayload::save_generated_copy,
-    );
+    ))
+}
 
+/// Say why a folder has not taken the screenshot. Returns where it is.
+fn tell_refusal(Kept { path, refusal }: Kept) -> Option<PathBuf> {
     if let Some(error) = refusal {
         let place = path
             .as_ref()

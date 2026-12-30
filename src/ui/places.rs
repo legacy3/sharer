@@ -841,10 +841,17 @@ pub(super) fn remedy(stage: FailureStage, config: &AppConfig) -> Option<(&'stati
             ))
         }
 
-        FailureStage::UploadKey => Some((
-            "Check the key\u{2026}",
-            field(Connection::of(config).key_field()),
-        )),
+        FailureStage::UploadKey => {
+            let key = Connection::of(config).key_field();
+            // An address has no key, only a login.
+            let label = if key == Some(HostField::Address) {
+                "Check the login\u{2026}"
+            } else {
+                "Check the key\u{2026}"
+            };
+
+            Some((label, field(key)))
+        }
 
         FailureStage::Upload | FailureStage::UploadTimedOut | FailureStage::UploadUnanswered => {
             Some(("Choose another host\u{2026}", hosts))

@@ -71,6 +71,7 @@ fn finish_upload(desktop: &mut Desktop) {
         upload_failure: None,
         undecided: None,
         unsaved: None,
+        original: None,
         lost_copy: None,
     };
 

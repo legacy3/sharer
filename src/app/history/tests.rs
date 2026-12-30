@@ -61,6 +61,7 @@ fn finish_job(fixture: &mut Fixture, entry: HistoryEntry) {
             upload_failure: None,
             undecided: None,
             unsaved: None,
+            original: None,
             lost_copy: None,
         }))),
         Instant::now(),

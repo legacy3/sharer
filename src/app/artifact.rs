@@ -263,14 +263,18 @@ impl Desktop {
             return Ok(JobSource::History(entry));
         }
 
-        Ok(JobSource::ExistingLocal(HistoryEntry::local(
-            path.file_name()
-                .context("it has no name")?
-                .to_string_lossy()
-                .into_owned(),
-            receipt.size_bytes,
-            path,
-        )))
+        Ok(JobSource::ExistingLocal(HistoryEntry {
+            // It tells which of two captures with the same name is the newer one.
+            created_at: receipt.created_at,
+            ..HistoryEntry::local(
+                path.file_name()
+                    .context("it has no name")?
+                    .to_string_lossy()
+                    .into_owned(),
+                receipt.size_bytes,
+                path,
+            )
+        }))
     }
 
     pub(super) fn row_upload_source(&self, row: &HistoryRow, found: Found) -> Result<JobSource> {

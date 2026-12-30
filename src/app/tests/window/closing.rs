@@ -9,7 +9,7 @@ use sharer::{
 };
 
 use super::{
-    super::support::{Fixture, forget_tray, processed},
+    super::support::{Fixture, forget_tray},
     PUBLIC_LINK, Step, UNSAVED_ENDPOINT, capture_complete, choose_region, failed, handle, opened,
     perform, record_region, remove_from_history, requested_region, row, saved_capture, succeeded,
     uploaded_capture,
@@ -18,7 +18,7 @@ use crate::{
     app::{
         desktop::{Desktop, DesktopEvent, Effect, TrayIcon},
         ffmpeg_setup::EncoderEvent,
-        job::{FailureStage, JobResult, JobSource, ProcessedUpload},
+        job::{FailureStage, JobResult, JobSource},
         quitting::BLOCKED_BY_ENCODER,
         slip::Slip,
         state::{
@@ -358,77 +358,62 @@ fn quitting_during_an_upload_offers_to_wait_for_the_link() {
     assert!(fixture.effects().is_empty());
 }
 
-/// A photo whose metadata nobody can remove, copied or from an older capture.
-fn undecided(fixture: &Fixture, is_capture: bool) -> DesktopEvent {
-    let failure = Failure::new(FailureStage::Metadata, "The metadata cannot be removed");
-    let photo = Some(Box::new(UploadPayload::from_bytes(
-        vec![1],
-        "photo.heic".to_owned(),
-        "image/heic".to_owned(),
-    )));
-
-    DesktopEvent::Job(if is_capture {
-        JobResult::Success(Box::new(ProcessedUpload {
-            upload_failure: Some(failure),
-            undecided: photo,
-            ..processed(saved_capture(fixture, "photo.heic"))
-        }))
-    } else {
-        JobResult::Error {
-            failure,
-            payload: photo,
-        }
-    })
-}
-
+/// "Discard and quit" would come under a click that was meant for "Quit when done".
 #[test]
-fn a_question_about_metadata_replaces_the_one_about_the_upload_that_is_over() {
-    for is_capture in [false, true] {
-        let start = || {
-            let mut fixture = opened(|_| {});
+fn the_end_of_an_upload_asks_nothing_in_the_place_of_the_question_about_it() {
+    let hold: fn(&mut Desktop) = |desktop| {
+        let capture = UploadPayload::from_bytes(
+            vec![1, 2, 3],
+            "capture.png".to_owned(),
+            "image/png".to_owned(),
+        );
 
-            fixture.upload_clipboard();
-            fixture.jobs.try_recv().unwrap();
-            fixture
-        };
-        let mut fixture = start();
+        desktop.hold(capture, FailureStage::Save);
+    };
+    let write_draft: fn(&mut Desktop) =
+        |desktop| desktop.edit_custom_endpoint(UNSAVED_ENDPOINT.to_owned());
+    let end_upload = |prepare: fn(&mut Desktop), is_minimized| {
+        let mut fixture = opened(|_| {});
 
+        prepare(&mut fixture.desktop);
+        fixture.upload_clipboard();
         fixture.desktop.quit_requested();
-        let result = undecided(&fixture, is_capture);
+        fixture.desktop.quit_when_done();
+        fixture.desktop.quit_requested();
+        perform(&mut fixture);
+        assert_eq!(asked(&fixture), "Quit before the upload is finished?");
+        fixture.desktop.window_minimized(is_minimized);
+        let entry = uploaded_capture(&fixture, "latest.png");
 
-        handle(&mut fixture, result);
-        assert_eq!(asked(&fixture), "Upload with metadata?");
-        fixture.desktop.answer_confirmation(false);
-        assert!(fixture.jobs.try_recv().is_err(), "nobody has agreed");
+        handle(&mut fixture, succeeded(entry));
+        // The click arrives now.
+        fixture.desktop.answer_confirmation(true);
+        fixture
+    };
+
+    for (prepare, question) in [
+        (hold, "Quit without this capture?"),
+        (write_draft, "Save your changes before you quit?"),
+    ] {
+        let mut fixture = end_upload(prepare, false);
+
+        assert!(fixture.effects().is_empty());
         assert!(fixture.desktop.state.confirmation.is_none());
 
-        // Every other question is still about something.
-        let mut fixture = start();
-
-        saved_capture(&fixture, "capture.png");
-        let token = row(&mut fixture, "capture.png");
-
-        fixture.desktop.ask_remove_history_entry(token);
-        let title = asked(&fixture);
-        let result = undecided(&fixture, is_capture);
-
-        handle(&mut fixture, result);
-        assert_eq!(asked(&fixture), title);
-
-        // Whoever has given the upload up decides about the draft, and about nothing else.
-        let mut fixture = start();
-
-        fixture
-            .desktop
-            .edit_custom_endpoint(UNSAVED_ENDPOINT.to_owned());
+        // The next request asks, so everything is still there.
         fixture.desktop.quit_requested();
-        fixture.desktop.answer_confirmation(true);
-        let result = undecided(&fixture, is_capture);
+        assert_eq!(asked(&fixture), question);
 
-        handle(&mut fixture, result);
-        perform(&mut fixture);
-        assert_asks_about_the_draft(&fixture);
+        // Whoever does not see the window learns that it is still there.
+        let mut fixture = end_upload(prepare, true);
+
+        assert!(matches!(fixture.effects()[..], [Effect::OfferWindow]));
+        assert!(fixture.desktop.state.confirmation.is_none());
     }
+
+    let mut fixture = end_upload(|_| {}, false);
+
+    assert!(matches!(fixture.effects()[..], [Effect::Quit]));
 }
 
 /// "Quit" after "Cancel upload" does not ask for the same decision again.

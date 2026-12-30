@@ -353,9 +353,7 @@ fn failed_and_cancelled_history_uploads_preserve_original_rows_files_and_local_a
         let result = process_job_with_history(
             receive_job(&fixture.jobs, false).unwrap(),
             &Arc::new(UploadProgress::new()),
-            callbacks(|_: &mut HistoryEntry, _: Option<&HistoryEntry>| {
-                panic!("a failed history upload must not persist a new row")
-            }),
+            callbacks(history_writer(|| Ok(fixture.open_storage()))),
         )
         .unwrap();
 
@@ -431,9 +429,16 @@ fn failed_and_cancelled_history_uploads_preserve_original_rows_files_and_local_a
     }
 }
 
+/// `SQLite` gives the number of a removed record to the next one. Only its name, size, and date
+/// tell them apart, so a record that has all of them in common would get the links.
 #[test]
 fn history_upload_preserves_new_links_when_original_changes_during_upload() {
-    for change in ["removed", "file gone", "uploaded", "id reused"] {
+    for change in [
+        "removed",
+        "file gone",
+        "uploaded",
+        "id reused for another name",
+    ] {
         let directory = tempfile::tempdir().unwrap();
         let storage = PlatformStorage::open_in(directory.path()).unwrap();
         let concurrent = PlatformStorage::open_in(directory.path()).unwrap();
@@ -474,7 +479,7 @@ fn history_upload_preserves_new_links_when_original_changes_during_upload() {
                                 .unwrap();
                         }
 
-                        "id reused" => {
+                        "id reused for another name" => {
                             concurrent.remove_history(original.id).unwrap();
                             let mut other = original.clone();
 
@@ -499,6 +504,9 @@ fn history_upload_preserves_new_links_when_original_changes_during_upload() {
             storage.history_entry(result.entry.id).unwrap().unwrap(),
             result.entry
         );
+
+        // Only the record that was uploaded meanwhile still has the file.
+        assert_eq!(result.entry.local_path.is_empty(), change != "uploaded");
 
         if change == "file gone" {
             assert_eq!(result.entry.id, original.id, "it is still the same record");
@@ -786,11 +794,15 @@ fn a_second_request_opens_no_second_file_dialog() {
         fixture.effects();
     }
 
-    // Only a Mac closes the dialog with the window, and nobody tells about that.
+    // The tray opens one that belongs to no window, so it is still waited for. One of the window
+    // itself counts as closed without a choice, see `while_open`.
     assert_eq!(asks(&mut fixture), 1);
+    fixture.desktop.window_shown();
     fixture.desktop.window_closed();
     fixture.effects();
-    assert_eq!(asks(&mut fixture), usize::from(cfg!(target_os = "macos")));
+    assert_eq!(asks(&mut fixture), 0);
+    fixture.desktop.file_chosen(Ok(None), &host);
+    assert_eq!(asks(&mut fixture), 1);
 }
 
 #[test]
@@ -1364,8 +1376,7 @@ fn an_upload_without_an_answer_is_remembered_as_perhaps_public() {
     let storage = PlatformStorage::open_in(directory.path()).unwrap();
     let original = local_history_capture(directory.path(), &storage);
     let run = |job: Job| {
-        let persist_history =
-            history_writer(&job.source, || PlatformStorage::open_in(directory.path()));
+        let persist_history = history_writer(|| PlatformStorage::open_in(directory.path()));
 
         process_job_with_history(
             job,

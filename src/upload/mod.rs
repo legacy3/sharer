@@ -140,8 +140,7 @@ impl UploadTarget {
         self.header_name
             .trim()
             .eq_ignore_ascii_case("authorization")
-            && parse_uploader_url(&self.custom_url)
-                .is_ok_and(|address| !address.username().is_empty() || address.password().is_some())
+            && self.has_login()
     }
 
     /// Validate endpoint, credential, and custom-header requirements.
@@ -173,10 +172,21 @@ impl UploadTarget {
             "{} requires a credential",
             self.kind.name()
         );
-        // A header does not take every letter, and here the credential can still be changed.
-        let _ = self.kind.headers(self)?;
+
+        if self.kind == UploaderKind::Imgur {
+            // Imgur gets its key in a header as it is, and a header does not take every letter. Here
+            // the key can still be changed.
+            let _ = self.kind.headers(self)?;
+        }
 
         Ok(())
+    }
+
+    /// Whether the address of the own server begins with a name or a password.
+    #[must_use]
+    pub fn has_login(&self) -> bool {
+        parse_uploader_url(&self.custom_url)
+            .is_ok_and(|address| !address.username().is_empty() || address.password().is_some())
     }
 }
 
@@ -566,8 +576,10 @@ impl UploadPayload {
             if let Some(name) = stays::format(&header) {
                 let is_harmless = match name {
                     "MP4" => self.inspect(tells_nothing)?,
-                    // Plain sound comes in the same containers, and only its name tells that.
-                    "WMV" | "RealMedia" => self.mime.starts_with("audio/"),
+                    // Plain sound comes in the same containers, and only a name of its own tells
+                    // that. A video that is called .mp3 is still a video.
+                    "WMV" => self.mime == "audio/x-ms-wma",
+                    "RealMedia" => self.mime == "audio/x-pn-realaudio",
                     _ => false,
                 };
 
@@ -678,8 +690,11 @@ impl UploadPayload {
 
             if let Some(Place(folder, recording)) = &source.recording {
                 // The last session may have ended while it was copied, and left a part behind.
-                // Its own name tells that from a part which another program is just writing.
-                part = format!(".{}.part", recording.display());
+                // The start of its own name tells that from a part which another program is just
+                // writing. The rest can be a title that this drive refuses.
+                let own = recording.file_prefix().unwrap_or_default();
+
+                part = format!(".{}.{}.part", own.display(), self.filename);
                 let _ = output.remove_file(&part);
 
                 // On another drive it has to be copied.
@@ -695,8 +710,16 @@ impl UploadPayload {
             }
         }
 
-        let (part, file) = create_new(&output, Path::new(&part))?;
-        let saved = self.write_to(file, hand_over).and_then(|()| {
+        let (part, mut file) = create_new(&output, Path::new(&part))?;
+
+        // A network drive can take every byte and tell only afterwards that it is full.
+        let written = self
+            .write_to(&mut file)
+            .and_then(|()| hand_over(&file).context("failed to write local capture"));
+
+        drop(file);
+
+        let saved = written.and_then(|()| {
             publish(&output, &filename, |name| {
                 output.rename(&part, &output, name)
             })
@@ -717,19 +740,7 @@ impl UploadPayload {
         }
     }
 
-    /// Write everything into a new file, and close it.
-    ///
-    /// A network drive can take every byte and tell only afterwards that it is full.
-    fn write_to<W>(&mut self, mut file: W, hand_over: fn(&W) -> std::io::Result<()>) -> Result<()>
-    where
-        W: Write,
-    {
-        self.copy_to(&mut file)?;
-
-        hand_over(&file).context("failed to write local capture")
-    }
-
-    fn copy_to(&mut self, file: &mut impl Write) -> Result<()> {
+    fn write_to(&mut self, file: &mut impl Write) -> Result<()> {
         match &mut self.body {
             PayloadBody::Bytes(bytes) => file
                 .write_all(bytes)
@@ -1219,10 +1230,7 @@ impl UploadClient {
                 let endpoint = target.kind.endpoint(target, 0)?;
 
                 match windows_https_proxy(endpoint.as_str()) {
-                    Some(url) => {
-                        builder.proxy(reqwest::Proxy::all(url).context("invalid system proxy")?)
-                    }
-
+                    Some(proxy) => builder.proxy(proxy),
                     None => builder,
                 }
             }

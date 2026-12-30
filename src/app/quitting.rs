@@ -249,14 +249,20 @@ impl Desktop {
             return;
         }
 
-        self.withdraw_work_question();
+        let was_asked = self.withdraw_work_question();
+
         self.withdraw_wait();
+
+        // A click can still be on its way to the question that is over. It must not agree to lose
+        // something, so only the next request to quit asks about that.
+        let must_wait = was_asked
+            && (self.state.settings.dirty || self.state.held_in_memory().next().is_some());
 
         match self.pending.quit.take() {
             Some(Quitting::Anyway) => self.quit_unless_drafting(),
 
             // Nobody would ever hear of a failure, and a capture could be lost with it.
-            Some(Quitting::WhenDone) if !self.state.status.tone.needs_attention() => {
+            Some(Quitting::WhenDone) if !must_wait && !self.state.status.tone.needs_attention() => {
                 self.quit_unless_drafting();
             }
 
@@ -284,14 +290,16 @@ impl Desktop {
         }
     }
 
-    /// The work that a question is about has ended by itself.
-    pub(super) fn withdraw_work_question(&mut self) {
-        self.state.confirmation.take_if(|question| {
+    /// The work that a question is about has ended by itself. Returns whether it was open.
+    fn withdraw_work_question(&mut self) -> bool {
+        let question = self.state.confirmation.take_if(|question| {
             matches!(
                 question.action,
                 ConfirmedAction::QuitDuringUpload | ConfirmedAction::StopRecordingAndQuit
             )
         });
+
+        question.is_some()
     }
 
     fn explain_encoder(&mut self) {

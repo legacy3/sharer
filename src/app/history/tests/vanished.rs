@@ -292,6 +292,7 @@ fn a_failed_upload_is_remembered_until_the_next_attempt() {
                 upload_failure: failure.map(|stage| Failure::new(stage, "the host is asleep")),
                 undecided: None,
                 unsaved: None,
+                original: None,
             }))),
             Instant::now(),
         );

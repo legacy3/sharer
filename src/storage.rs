@@ -250,7 +250,7 @@ impl PlatformStorage {
     /// These records lose the path, or they would offer and delete the new file as their own.
     /// So nothing slow may come in between: later, the path can belong to a newer capture.
     /// Everything else about them stays, above all the deletion link.
-    /// A second upload of a file is no new capture, and shares the path with the first one.
+    /// Whatever comes after this is for [`Self::complete_history_upload`].
     ///
     /// # Errors
     ///
@@ -290,49 +290,56 @@ impl PlatformStorage {
             .or_locked("failed to read history entry")
     }
 
-    /// Attach an upload receipt to an unchanged local-only record.
+    /// Record how an upload has ended, with its links if there are any.
     ///
-    /// Preserve a new receipt if its original record was changed or removed.
-    /// This avoids overwriting another row or losing returned deletion links.
-    /// A record whose file disappeared during the upload is still the same record.
-    /// It gets its path back, because only a look at the disk tells whether the file is gone.
-    /// If another record has the path by now, the file there is a newer capture.
-    /// Files on disk are never changed.
+    /// `original` is what was known about the file before. Its record gets the result.
+    /// If it is gone, was changed, was never stored, or has a link, the result is a new record.
+    /// So no link gets lost, and none takes the place of another one.
+    /// Its date stays that of the capture, or a second link would look like a newer capture.
+    ///
+    /// Somebody can take the file away meanwhile, and a newer capture can get its name.
+    /// So a record that has lost its path never gets it back.
+    /// A new one gets the path only if no record of another capture has it.
+    /// Only the records tell whose file it is, and that has two limits:
+    /// - If `original` has no record, nobody knows of a newer capture that was removed again.
+    ///   The new record gets the path to its file then.
+    /// - Records with the same path, name, size, and second are about the same capture here.
+    ///   `SQLite` gives the number of a removed record to the next one, which gets the links then.
+    ///
+    /// `uploaded` tells afterwards what is stored. Files on disk are never changed.
     ///
     /// # Errors
     ///
-    /// Returns an error for an ineligible original, an invalid receipt, or a database failure.
+    /// Returns an error for another path, an invalid size, or a database failure.
+    /// Nothing changes then.
     pub fn complete_history_upload(
         &self,
         original: &HistoryEntry,
         uploaded: &mut HistoryEntry,
     ) -> Result<()> {
+        const FAILURE: &str = "failed to update local capture history";
+
         anyhow::ensure!(
-            original.link.is_empty() && !original.local_path.is_empty(),
-            "only local-only history entries can be uploaded"
-        );
-        anyhow::ensure!(
-            !uploaded.link.is_empty() && uploaded.local_path == original.local_path,
+            uploaded.local_path == original.local_path,
             "history upload receipt must retain the original local path"
         );
         let original_size = i64::try_from(original.size_bytes)
             .context("original size exceeds SQLite's integer range")?;
         let uploaded_size = i64::try_from(uploaded.size_bytes)
             .context("upload size exceeds SQLite's integer range")?;
-        let updated = self
-            .connection
-            .borrow()
-            .execute(
+        let connection = self.connection.borrow();
+        // Another process can save a capture at any moment, also between two of these steps.
+        let transaction = Transaction::new_unchecked(&connection, TransactionBehavior::Immediate)
+            .or_locked(FAILURE)?;
+        let kept_path = transaction
+            .query_row(
                 "UPDATE upload_history
              SET original_name = ?1, size_bytes = ?2, link = ?3, delete_url = ?4, expires_at = ?5,
-                 uploaded_at = ?13, link_ends_at = ?14,
-                 local_path = CASE
-                     WHEN local_path = ''
-                         AND EXISTS (SELECT 1 FROM upload_history WHERE local_path = ?12)
-                     THEN '' ELSE ?12 END
+                 uploaded_at = ?13, link_ends_at = ?14
              WHERE id = ?6 AND created_at = ?7 AND original_name = ?8 AND size_bytes = ?9
                AND link = '' AND delete_url = ?10 AND expires_at = ?11
-               AND local_path IN (?12, '')",
+               AND local_path IN (?12, '')
+             RETURNING local_path",
                 params![
                     uploaded.filename,
                     uploaded_size,
@@ -349,40 +356,28 @@ impl PlatformStorage {
                     uploaded.uploaded_at,
                     uploaded.link_ends_at(),
                 ],
+                |row| row.get(0),
             )
-            .or_locked("failed to update local capture history")?;
+            .optional()
+            .or_locked(FAILURE)?;
+        let mut stored = uploaded.clone();
 
-        if updated == 0 {
-            uploaded.id = self.insert_history(uploaded)?;
+        if let Some(local_path) = kept_path {
+            stored.id = original.id;
+            stored.created_at = original.created_at;
+            stored.local_path = local_path;
         } else {
-            uploaded.id = original.id;
-            uploaded.created_at = original.created_at;
+            stored.created_at = original.created_at;
 
-            // The link is stored, so it does not matter if this cannot be read.
-            if let Ok(Some(stored)) = self.history_entry(original.id) {
-                uploaded.local_path = stored.local_path;
+            if !has_its_path(&transaction, original).or_locked(FAILURE)? {
+                stored.local_path.clear();
             }
+
+            stored.id = insert_record(&transaction, &stored)?;
         }
 
-        Ok(())
-    }
-
-    /// Remember that the host may have the file of a local-only record.
-    ///
-    /// A record that was removed or uploaded meanwhile stays as it is.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when `SQLite` cannot write the record.
-    pub fn mark_unanswered(&self, entry: &HistoryEntry) -> Result<()> {
-        self.connection
-            .borrow()
-            .execute(
-                "UPDATE upload_history SET uploaded_at = ?1
-                 WHERE id = ?2 AND created_at = ?3 AND link = ''",
-                params![entry.uploaded_at, entry.id, entry.created_at],
-            )
-            .or_locked("failed to update local capture history")?;
+        transaction.commit().or_locked(FAILURE)?;
+        *uploaded = stored;
 
         Ok(())
     }
@@ -532,7 +527,7 @@ impl PlatformStorage {
     ///
     /// A record that knows an upload loses the path and keeps everything else.
     /// Nothing is left of the others, see [`HistoryEntry::knows_an_upload`].
-    /// Only [`Self::insert_new_capture`] takes a path away as well, because its file is there now.
+    /// Only the first record of a new capture takes a path away as well, because its file is there.
     /// Nothing else may do this: a file that cannot be found can come back with its drive.
     ///
     /// # Errors
@@ -624,6 +619,50 @@ fn insert_record(connection: &Connection, entry: &HistoryEntry) -> Result<i64> {
         .or_locked("failed to append upload history")?;
 
     Ok(connection.last_insert_rowid())
+}
+
+/// Whether the path still leads to the file of `original`.
+///
+/// Only the records can tell that. The disk does not say which capture a file is.
+fn has_its_path(connection: &Connection, original: &HistoryEntry) -> rusqlite::Result<bool> {
+    if original.local_path.is_empty() {
+        return Ok(false);
+    }
+
+    if original.id != 0 {
+        // A newer capture takes the path away from its record, and without that nobody knows.
+        return connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM upload_history
+             WHERE id = ?1 AND created_at = ?2 AND original_name = ?3 AND size_bytes = ?4
+               AND local_path = ?5)",
+            params![
+                original.id,
+                original.created_at,
+                original.filename,
+                original.size_bytes,
+                original.local_path
+            ],
+            |row| row.get(0),
+        );
+    }
+
+    // No record has lost the path to its file yet. The name was free when that was made, so the
+    // files of older captures are gone. Every other one with the path is newer, or it is the same.
+    connection.execute(
+        "UPDATE upload_history SET local_path = '' WHERE local_path = ?1 AND created_at < ?2",
+        params![original.local_path, original.created_at],
+    )?;
+    connection.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM upload_history WHERE local_path = ?1
+           AND NOT (created_at = ?2 AND original_name = ?3 AND size_bytes = ?4))",
+        params![
+            original.local_path,
+            original.created_at,
+            original.filename,
+            original.size_bytes
+        ],
+        |row| row.get(0),
+    )
 }
 
 /// Take a path away from every record that has it. Everything else about them stays.

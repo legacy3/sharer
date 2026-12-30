@@ -769,10 +769,18 @@ fn the_way_out_leads_to_the_field_itself(cx: &mut TestAppContext) {
         }
     }
 
-    fn go(cx: &mut TestAppContext, change: impl FnOnce(&mut AppConfig), field: &str) {
+    fn with_login(header: impl FnOnce(&mut AppConfig)) -> impl FnOnce(&mut AppConfig) {
+        |config| {
+            header(config);
+            "https://user:password@files.example/upload".clone_into(&mut config.uploader_url);
+        }
+    }
+
+    fn go(cx: &mut TestAppContext, change: impl FnOnce(&mut AppConfig), label: &str, field: &str) {
         let mut app = TestApp::open_with(cx, change);
 
-        app.fail(FailureStage::UploadKey, "the host did not accept your key");
+        app.fail(FailureStage::UploadKey, "the host did not accept it");
+        assert_eq!(app.find("ended-attempt-action").label(), Some(label));
         app.click("ended-attempt-action");
         app.settle();
         assert_eq!(app.state(|state| state.page), Page::Settings);
@@ -780,11 +788,22 @@ fn the_way_out_leads_to_the_field_itself(cx: &mut TestAppContext) {
         app.close();
     }
 
-    go(cx, custom("X-Token", "old"), "header-value");
-    go(cx, custom("", ""), "header-value");
+    let key = "Check the key\u{2026}";
+    let login = "Check the login\u{2026}";
+
+    go(cx, custom("X-Token", "old"), key, "header-value");
+    go(cx, custom("", ""), key, "header-value");
+    go(cx, with_login(custom("", "")), login, "server-address");
+    go(
+        cx,
+        with_login(custom("X-Token", "old")),
+        key,
+        "header-value",
+    );
     go(
         cx,
         |config| config.uploader_kind = UploaderKind::Imgur,
+        key,
         "imgur-key",
     );
 }
@@ -916,6 +935,7 @@ fn a_warning_is_no_failed_upload(cx: &mut TestAppContext) {
         upload_failure: None,
         undecided: None,
         unsaved: None,
+        original: None,
         lost_copy: None,
     };
 
@@ -1212,6 +1232,7 @@ fn a_capture_with_a_link_can_still_be_saved_from_the_line_below_the_bench(cx: &m
             "capture.png".to_owned(),
             "image/png".to_owned(),
         ))),
+        original: None,
         lost_copy: None,
     };
 

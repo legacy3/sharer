@@ -295,10 +295,21 @@ impl<'a> Connection<'a> {
         !self.header_name.trim().is_empty() || !self.header_value.is_empty()
     }
 
-    /// Where the key for the chosen host is typed. The own server gets it in a header.
+    /// Where the key for the chosen host is typed.
+    ///
+    /// The own server gets it in a header, unless there is only a login in its address.
     pub(crate) fn key_field(&self) -> Option<HostField> {
         match self.kind? {
-            UploaderKind::Custom => Some(HostField::HeaderValue),
+            kind @ UploaderKind::Custom => {
+                let has_only_login = !self.has_header() && self.target(kind).has_login();
+
+                Some(if has_only_login {
+                    HostField::Address
+                } else {
+                    HostField::HeaderValue
+                })
+            }
+
             kind => HostField::key_of(kind),
         }
     }

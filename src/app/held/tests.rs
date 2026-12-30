@@ -151,7 +151,7 @@ fn destination(fixture: &Fixture) -> (Option<String>, Option<PathBuf>) {
 fn work_off(fixture: &mut Fixture) -> HistoryEntry {
     let job = fixture.jobs.try_recv().unwrap();
     let storage = fixture.open_storage();
-    let persist_history = history_writer(&job.source, || Ok(fixture.open_storage()));
+    let persist_history = history_writer(|| Ok(fixture.open_storage()));
     let result = process_job_with_history(
         job,
         &Arc::new(UploadProgress::new()),
@@ -1299,7 +1299,7 @@ fn end_session(fixture: &mut Fixture) -> Vec<HistoryEntry> {
                     "the job before it has the same cancellation"
                 );
                 let open = || PlatformStorage::open_in(&profile);
-                let persist_history = history_writer(&job.source, open);
+                let persist_history = history_writer(open);
 
                 process_job_with_history(
                     job,

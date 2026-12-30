@@ -72,11 +72,13 @@ fn newer_release(proxy_url: Option<&str>) -> Result<Option<UpdateInfo>> {
         .timeout(Duration::from_secs(8))
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none());
-    let system_proxy = windows_https_proxy(endpoint.as_str());
-    let builder = if let Some(proxy) = proxy_url.or(system_proxy.as_deref()) {
-        builder.proxy(reqwest::Proxy::all(proxy).context("invalid proxy URL")?)
-    } else {
-        builder
+    let proxy = match proxy_url {
+        Some(proxy) => Some(reqwest::Proxy::all(proxy).context("invalid proxy URL")?),
+        None => windows_https_proxy(endpoint.as_str()),
+    };
+    let builder = match proxy {
+        Some(proxy) => builder.proxy(proxy),
+        None => builder,
     };
     let client = builder.build().context("failed to create update client")?;
     let response = client

@@ -243,8 +243,7 @@ fn a_new_capture_is_the_only_one_with_its_path_however_late_it_is_saved() {
         } else {
             capture(is_saved.then_some(folder.as_path()), endpoint.as_deref())
         };
-        let persist_history =
-            history_writer(&job.source, || PlatformStorage::open_in(directory.path()));
+        let persist_history = history_writer(|| PlatformStorage::open_in(directory.path()));
         let result = process_job_with_history(
             job,
             &Arc::new(UploadProgress::new()),
@@ -389,7 +388,7 @@ fn a_capture_that_only_its_host_has_is_saved_once_there_is_a_folder() {
         let profile = fixture.directory.path().to_owned();
         let has_room = Cell::new(is_recorded);
         let work = |job: Job| {
-            let persist_history = history_writer(&job.source, || {
+            let persist_history = history_writer(|| {
                 anyhow::ensure!(has_room.replace(true), "this drive is full");
 
                 PlatformStorage::open_in(&profile)

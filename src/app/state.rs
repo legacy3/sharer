@@ -380,6 +380,8 @@ pub(crate) struct Failure {
     pub reason: String,
     /// What a host or a library wrote about it. It only helps to find the cause.
     pub details: Option<String>,
+    /// A question has told the reason, so nobody needs another message about it.
+    pub is_known: bool,
 }
 
 impl Failure {
@@ -388,6 +390,7 @@ impl Failure {
             stage,
             reason: reason.into(),
             details: None,
+            is_known: false,
         }
     }
 
@@ -558,12 +561,14 @@ impl std::fmt::Debug for Preview {
 pub(crate) struct Latest {
     pub receipt: Receipt,
     /// The entry with its link, if the history could not keep it.
-    pub unrecorded: Option<HistoryEntry>,
+    ///
+    /// The second one is what was known about the file before.
+    pub unrecorded: Option<(HistoryEntry, HistoryEntry)>,
     /// How the attempt that produced the receipt, or that failed without one, ended.
     pub outcome: Status,
     /// What the clipboard has of it, without being asked by a button.
     pub copied: Option<Told<Copied>>,
-    /// The newest attempt, if it was about something else and has ended without a result.
+    /// The newest attempt, if it has ended without a result or was about something else.
     ///
     /// Later messages, for example of the settings, do not change it.
     pub ended: Option<Failure>,

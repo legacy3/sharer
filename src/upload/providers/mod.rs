@@ -150,6 +150,14 @@ impl UploaderKind {
         }
     }
 
+    /// Whether the host gets a neutral name.
+    ///
+    /// It would show the real one to everybody with the link.
+    #[must_use]
+    pub const fn hides_names(self) -> bool {
+        matches!(self, Self::ImgFish)
+    }
+
     pub(super) const fn images_only(self) -> bool {
         match self {
             Self::Custom => custom::Custom::IMAGES_ONLY,
@@ -198,7 +206,7 @@ impl UploaderKind {
 
     /// The name of a file as the host gets it. The history keeps the real one.
     pub(super) fn name_for_host(self, filename: String) -> String {
-        if self == Self::ImgFish {
+        if self.hides_names() {
             img_fish::neutral_name(&filename)
         } else {
             filename

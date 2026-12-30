@@ -84,3 +84,28 @@ fn a_full_drive_is_no_reason_for_another_name() {
         assert_eq!(refusal.as_ref(), Some(&full));
     }
 }
+
+/// Until it is complete, the copy of a recording has a longer name than the recording itself.
+#[test]
+fn a_recording_whose_name_is_refused_is_copied_under_another_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().join("captures");
+    // Every drive takes this one, but none takes the longer one.
+    let title = format!("{}.webp", "a".repeat(240));
+    let draft = directory.path().join(format!("a1b2c3.{title}"));
+
+    std::fs::write(&draft, [4, 5, 6]).unwrap();
+    let mut recording = UploadPayload::from_recording(&draft, title).unwrap();
+    let kept = keep(
+        &mut recording,
+        [&folder],
+        UploadPayload::save_generated_copy,
+    );
+
+    assert!(kept.refusal.is_none(), "{:?}", kept.refusal);
+    let path = kept.path.unwrap();
+
+    assert_eq!(recording.filename, "recording.webp");
+    assert_eq!(path.file_name().unwrap(), "recording.webp");
+    assert_eq!(std::fs::read(path).unwrap(), [4, 5, 6]);
+}

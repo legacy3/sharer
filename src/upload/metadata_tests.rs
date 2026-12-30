@@ -327,6 +327,7 @@ fn a_video_or_photo_is_known_by_its_content_or_else_by_its_name() {
     let camcorder = packets(b"\x0e\xbf\x46\x22");
     let shifted = [&b"\x10"[..], &packets(b"")].concat();
     let windows_media = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9";
+    let real_media = b".RMF\0\0\0\x12";
     let drawing = br#"<svg inkscape:export-filename="/home/somebody/plan.png"/>"#;
     // More text than ShareR reads to find out what a file is.
     let light = [
@@ -344,6 +345,13 @@ fn a_video_or_photo_is_known_by_its_content_or_else_by_its_name() {
         ("dashcam.txt", &packets(b""), "MPEG files"),
         ("clip.wmv", windows_media, "WMV files"),
         ("clip.txt", windows_media, "WMV files"),
+        ("clip.rm", real_media, "RealMedia files"),
+        // The names of other sounds do not make one out of a video.
+        ("clip.mp3", windows_media, "WMV files"),
+        ("clip.wav", windows_media, "WMV files"),
+        ("clip.ra", windows_media, "WMV files"),
+        ("clip.mp3", real_media, "RealMedia files"),
+        ("clip.wma", real_media, "RealMedia files"),
         ("photo.crw", b"II\x1a\0\0\0HEAPCCDR", "CRW files"),
         ("plan.svg", drawing, "SVG files"),
         ("photo.hdr", &light, "Radiance HDR files"),
@@ -388,7 +396,9 @@ fn sources_texts_and_sounds_lead_to_no_question() {
         ("short.ts", &table.as_bytes()[..380]),
         ("drawing.xpm", b"/* XPM */\nstatic char *drawing[] = {\n"),
         ("song.wma", b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9"),
+        ("SONG.WMA", b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9"),
         ("song.ra", b".RMF\0\0\0\x12"),
+        ("song.ram", b".RMF\0\0\0\x12"),
         ("song.ogg", b"OggS\0\x02\0\0\0\0"),
         ("song.mp3", b"ID3\x04\0\0\0\0"),
         ("song.mpa", b"\xff\xfd\x84\x04\x55\x33"),

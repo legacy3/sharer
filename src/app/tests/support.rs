@@ -309,6 +309,7 @@ pub(in crate::app) fn processed(entry: HistoryEntry) -> ProcessedUpload {
         upload_failure: None,
         undecided: None,
         unsaved: None,
+        original: None,
     }
 }
 

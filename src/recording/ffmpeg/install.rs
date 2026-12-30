@@ -186,10 +186,10 @@ async fn download(
         .user_agent(concat!("ShareR/", env!("CARGO_PKG_VERSION")));
     let proxy = match preferred_upload_route(require_proxy)? {
         UploadRoute::Direct => windows_https_proxy(source.archive_url),
-        UploadRoute::Socks5(proxy) => Some(proxy),
+        UploadRoute::Socks5(proxy) => Some(reqwest::Proxy::all(proxy)?),
     };
     let builder = match proxy {
-        Some(proxy) => builder.proxy(reqwest::Proxy::all(proxy)?),
+        Some(proxy) => builder.proxy(proxy),
         None => builder,
     };
     let client = builder

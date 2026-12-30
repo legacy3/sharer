@@ -74,6 +74,11 @@ impl Desktop {
 
             JobResult::Success(mut upload) => {
                 let was_quitting = self.pending.quit.is_some();
+
+                if let Some(failure) = &mut upload.upload_failure {
+                    self.explain_metadata(failure);
+                }
+
                 let question = upload
                     .undecided
                     .take()
@@ -171,47 +176,44 @@ impl Desktop {
     ///
     /// Once another result comes, nothing else has it, nor the link to delete the upload.
     pub(super) fn record_latest(&mut self) -> anyhow::Result<()> {
-        let latest = &mut self.state.latest;
-        let Some(entry) = &latest.unrecorded else {
+        let Some((mut entry, original)) = self.state.latest.unrecorded.clone() else {
             return Ok(());
         };
 
-        latest.receipt.entry_id = self.storage.insert_history(entry)?;
+        self.storage
+            .complete_history_upload(&original, &mut entry)?;
+        self.renew_rows(&entry, Some(&original));
+        let latest = &mut self.state.latest;
+
+        latest.receipt.entry_id = entry.id;
         latest.receipt.history_saved = true;
         latest.unrecorded = None;
         // That was the last of them, see [`upload_problems`].
         latest.receipt.problems.pop();
 
+        // Another capture can have the name by now, or the first record is gone.
+        // The file itself may still be there, so nothing says that it is not.
+        if entry.local_path.is_empty() {
+            self.withdraw_latest_file(Path::new(&original.local_path));
+        }
+
         Ok(())
     }
 
     /// A local file was deleted. It may belong to the latest result.
-    pub(super) fn local_file_removed(&mut self, path: &std::path::Path) {
-        let receipt = &mut self.state.latest.receipt;
-
-        // Row identifiers can be reused, the path is the identity of the file.
-        if receipt.local_path.is_empty() || std::path::Path::new(&receipt.local_path) != path {
+    pub(super) fn local_file_removed(&mut self, path: &Path) {
+        if !self.withdraw_latest_file(path) {
             return;
         }
 
-        receipt.filename = receipt.display_name();
-        receipt.local_path.clear();
-        self.forget_landing();
         self.state.latest.file_is_gone = true;
         self.state.latest.outcome.append(LOCAL_FILE_GONE);
-
-        // Answers to actions elsewhere are not about this file.
-        if matches!(&self.state.notice, Some(notice) if notice.area == NoticeArea::Latest) {
-            self.state.notice = None;
-        }
 
         if !self.state.work.is_busy() {
             self.state
                 .status
                 .amend(|status| status.append(LOCAL_FILE_GONE));
         }
-
-        self.refresh_preview();
     }
 
     /// What one host has refused says nothing about the next one, or about another key.
@@ -233,8 +235,33 @@ impl Desktop {
         }
     }
 
+    /// Stop offering a file with the latest result. Returns whether it did that until now.
+    fn withdraw_latest_file(&mut self, path: &Path) -> bool {
+        let receipt = &mut self.state.latest.receipt;
+
+        // Row identifiers can be reused, the path is the identity of the file.
+        if receipt.local_path.is_empty() || Path::new(&receipt.local_path) != path {
+            return false;
+        }
+
+        receipt.filename = receipt.display_name();
+        receipt.local_path.clear();
+        self.forget_landing();
+
+        // Answers to actions elsewhere are not about this file.
+        if matches!(&self.state.notice, Some(notice) if notice.area == NoticeArea::Latest) {
+            self.state.notice = None;
+        }
+
+        self.refresh_preview();
+
+        true
+    }
+
     /// The worker has no result, although not always because something went wrong.
-    fn job_failed(&mut self, failure: Failure, payload: Option<Box<UploadPayload>>) {
+    fn job_failed(&mut self, mut failure: Failure, payload: Option<Box<UploadPayload>>) {
+        self.explain_metadata(&mut failure);
+
         match (failure.stage, payload) {
             (FailureStage::Unseen, Some(text)) => {
                 self.state.work = Work::Idle;
@@ -383,7 +410,7 @@ impl Desktop {
         };
 
         if entry.id != 0 {
-            self.renew_row(&entry);
+            self.renew_rows(&entry, None);
         }
 
         self.replace_latest(Latest {
@@ -487,10 +514,13 @@ impl Desktop {
         let detail = upload_detail(&upload, uploaded);
         let problems = upload_problems(&upload);
         let is_complete = problems.is_empty() && upload.refused_folder.is_none();
-        let upload_failure = upload
+        let mut upload_failure = upload
             .upload_failure
             .clone()
             .filter(|failure| failure.stage != FailureStage::UploadCancelled);
+        let is_here = upload.local_copy.is_some();
+        // Without its file nothing can try that again, and maybe there is no result to show.
+        let ended = upload_failure.take_if(|_| !is_here);
         let history_saved = upload.history_warning.is_none();
 
         self.remember_failed_upload(
@@ -507,13 +537,22 @@ impl Desktop {
             Some(FailureStage::UploadCancelled) if is_complete => Tone::Neutral,
             Some(_) | None => Tone::Caution,
         };
-        let entry = upload.entry;
+        let mut entry = upload.entry;
 
-        if history_saved {
-            self.renew_row(&entry);
+        // A link does not make the capture newer. The history knows that, if it could take it.
+        if let Some(original) = &upload.original {
+            entry.created_at = original.created_at;
         }
 
-        let unrecorded = (!history_saved && !entry.link.is_empty()).then(|| entry.clone());
+        if history_saved {
+            self.renew_rows(&entry, upload.original.as_ref());
+        }
+
+        let unrecorded = (!history_saved && !entry.link.is_empty()).then(|| {
+            let original = upload.original.unwrap_or_else(|| entry.clone());
+
+            (entry.clone(), original)
+        });
         let copied = upload.copied.map(|copied| self.teller.tell(copied));
 
         self.replace_latest(Latest {
@@ -527,10 +566,16 @@ impl Desktop {
             },
             unrecorded,
             copied,
+            ended,
             excerpt,
             ..Latest::default()
         });
-        let outcome = Status::new(tone, result_status(uploaded, failure), detail);
+        let headline = match failure {
+            // Nobody knows whether it is saved here.
+            Some(failure) if !is_here => failure.status(),
+            _ => result_status(uploaded, failure),
+        };
+        let outcome = Status::new(tone, headline, detail);
 
         self.tell(if failure == Some(FailureStage::UploadCancelled) {
             outcome.of_kind(StatusKind::UploadCancelled)

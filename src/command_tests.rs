@@ -248,106 +248,153 @@ fn answer_after(listener: &std::net::TcpListener, answer: &str, act: impl FnOnce
     io::Write::write_all(&mut stream, answer.as_bytes()).unwrap();
 }
 
+/// The sizes tell the captures with one name apart.
+const EARLIER: u64 = 5;
+const OWN: u64 = 3;
+const NEWER: u64 = 4;
+
+fn screenshot(path: &Path, size: u64) -> HistoryEntry {
+    HistoryEntry::local("screenshot.png".to_owned(), size, path)
+}
+
+/// Send a screenshot while something happens, and return every record that is there afterwards.
+///
 /// The file of an earlier one with the same name was taken away outside of `ShareR`.
+fn send_while(
+    answer: &str,
+    is_refused_first: bool,
+    act: impl FnOnce(&PlatformStorage, &Path) + Send,
+) -> (Result<()>, Vec<HistoryEntry>) {
+    let directory = tempfile::tempdir().unwrap();
+    let open = || PlatformStorage::open_in(directory.path()).unwrap();
+    let change_database = |change: &str| {
+        rusqlite::Connection::open(directory.path().join("sharer.sqlite3"))
+            .unwrap()
+            .execute_batch(change)
+            .unwrap();
+    };
+    let storage = open();
+    let folder = directory.path().join("captures");
+    let path = monthly_capture_directory(&folder).join("screenshot.png");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = AppConfig {
+        uploader_kind: UploaderKind::Custom,
+        uploader_url: format!("http://{}/upload", listener.local_addr().unwrap()),
+        capture_directory: folder.to_string_lossy().into_owned(),
+        ..AppConfig::default()
+    };
+    let earlier = HistoryEntry {
+        created_at: 1,
+        uploaded_at: 1,
+        link: "https://files.example/earlier".to_owned(),
+        delete_url: "https://files.example/delete/earlier".to_owned(),
+        ..screenshot(&path, EARLIER)
+    };
+
+    storage.insert_history(&earlier).unwrap();
+
+    if is_refused_first {
+        change_database(
+            "CREATE TRIGGER refuse_entry BEFORE INSERT ON upload_history
+             BEGIN SELECT RAISE(ABORT, 'injected database failure'); END;",
+        );
+    }
+
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            answer_after(&listener, answer, || {
+                change_database("DROP TRIGGER IF EXISTS refuse_entry");
+                act(&open(), &path);
+            });
+        });
+
+        send(
+            &Cli::try_parse_from(["ShareR", "--screenshot", "--no-copy"]).unwrap(),
+            &storage,
+            &config,
+            &config.upload_target(),
+            UploadPayload::from_bytes(
+                vec![1, 2, 3],
+                "screenshot.png".to_owned(),
+                "image/png".to_owned(),
+            ),
+            &mut Vec::new(),
+        )
+    });
+
+    (result, storage.history_page(0, 10).unwrap())
+}
+
+/// Its file is taken away as well, and another process saves a capture with the free name.
 #[test]
 fn a_screenshot_is_recorded_before_it_travels_and_learns_how_that_ended() {
     const LINK: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n\
         {\"data\":{\"originalName\":\"a\",\"size\":3,\"link\":\"https://files.example/new\",\
         \"deleteLink\":\"https://files.example/delete/new\",\"expiresAt\":\"\"}}";
     const REFUSED: &str = "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n";
+    const SHARED: (&str, &str, bool) = (
+        "https://files.example/new",
+        "https://files.example/delete/new",
+        false,
+    );
+    const SHARED_EARLIER: (&str, &str, bool) = (
+        "https://files.example/earlier",
+        "https://files.example/delete/earlier",
+        false,
+    );
 
-    for (case, answer) in [
-        ("uploaded", LINK),
-        ("taken away during the upload", LINK),
-        ("not recorded at first", LINK),
-        ("refused by the host", REFUSED),
-        ("not answered", ""),
+    for (is_refused_first, has_newer, removed, owner) in [
+        (false, false, &[][..], Some(OWN)),
+        (false, false, &[OWN], None),
+        (false, true, &[], Some(NEWER)),
+        (false, true, &[OWN], Some(NEWER)),
+        (false, true, &[NEWER], None),
+        (false, true, &[OWN, NEWER], None),
+        // The database could not take the first record, so there is none to remove.
+        (true, false, &[], Some(OWN)),
+        (true, true, &[], Some(NEWER)),
     ] {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = PlatformStorage::open_in(directory.path()).unwrap();
-        let folder = directory.path().join("captures");
-        let path = monthly_capture_directory(&folder).join("screenshot.png");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let config = AppConfig {
-            uploader_kind: UploaderKind::Custom,
-            uploader_url: format!("http://{}/upload", listener.local_addr().unwrap()),
-            capture_directory: folder.to_string_lossy().into_owned(),
-            ..AppConfig::default()
-        };
-        let local = HistoryEntry::local("screenshot.png".to_owned(), 3, &path);
-        let mut earlier = HistoryEntry {
-            uploaded_at: 1,
-            link: "https://files.example/earlier".to_owned(),
-            delete_url: "https://files.example/delete/earlier".to_owned(),
-            ..local.clone()
-        };
+        for answer in [LINK, REFUSED, ""] {
+            let case = format!("{is_refused_first}, {has_newer}, {removed:?}, {answer:?}");
+            let (result, records) = send_while(answer, is_refused_first, |storage, path| {
+                if has_newer {
+                    storage
+                        .insert_new_capture(&screenshot(path, NEWER))
+                        .unwrap();
+                }
 
-        earlier.id = storage.insert_history(&earlier).unwrap();
-
-        if case == "not recorded at first" {
-            rusqlite::Connection::open(directory.path().join("sharer.sqlite3"))
-                .unwrap()
-                .execute_batch(
-                    "CREATE TRIGGER refuse_entry BEFORE INSERT ON upload_history
-                     WHEN NEW.link = ''
-                     BEGIN SELECT RAISE(ABORT, 'injected database failure'); END;",
-                )
-                .unwrap();
-        }
-
-        let result = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                answer_after(&listener, answer, || {
-                    if case == "taken away during the upload" {
-                        PlatformStorage::open_in(directory.path())
-                            .unwrap()
-                            .insert_new_capture(&local)
-                            .unwrap();
+                for record in storage.history_page(0, 10).unwrap() {
+                    if removed.contains(&record.size_bytes) {
+                        storage.remove_history(record.id).unwrap();
                     }
-                });
+                }
             });
+            let with_file = records
+                .iter()
+                .filter(|record| !record.local_path.is_empty())
+                .map(|record| record.size_bytes);
+            let links = |size| {
+                let records = records
+                    .iter()
+                    .filter(move |record| record.size_bytes == size);
 
-            send(
-                &Cli::try_parse_from(["ShareR", "--screenshot", "--no-copy"]).unwrap(),
-                &storage,
-                &config,
-                &config.upload_target(),
-                UploadPayload::from_bytes(
-                    vec![1, 2, 3],
-                    local.filename.clone(),
-                    "image/png".to_owned(),
-                ),
-                &mut Vec::new(),
-            )
-        });
-        let mut records = storage.history_page(0, 10).unwrap();
-
-        records.sort_by_key(|record| record.id);
-        let paths: Vec<_> = records.iter().map(|record| &*record.local_path).collect();
-        let path = &*local.local_path;
-        let expected = match case {
-            "taken away during the upload" => &["", "", path][..],
-            // Nobody knows any more whose file it is.
-            "not recorded at first" => &[path, path],
-            _ => &["", path],
-        };
-
-        assert_eq!(paths, expected, "{case}");
-        assert_eq!(records[0].link, earlier.link, "{case}");
-        assert_eq!(records[0].delete_url, earlier.delete_url, "{case}");
-        assert_eq!(result.is_ok(), answer == LINK, "{case}: {result:?}");
-        assert_eq!(
-            (&*records[1].link, &*records[1].delete_url),
-            if answer == LINK {
-                (
-                    "https://files.example/new",
-                    "https://files.example/delete/new",
-                )
+                records
+                    .map(|record| (&*record.link, &*record.delete_url, record.is_unanswered()))
+                    .collect::<Vec<_>>()
+            };
+            // An ordinary failure tells nothing new about a record that somebody has removed.
+            let expected = if answer == LINK {
+                vec![SHARED]
+            } else if answer == REFUSED && removed.contains(&OWN) {
+                Vec::new()
             } else {
-                ("", "")
-            },
-            "{case}"
-        );
-        assert_eq!(records[1].is_unanswered(), answer.is_empty(), "{case}");
+                vec![("", "", answer.is_empty())]
+            };
+
+            assert_eq!(result.is_ok(), answer == LINK, "{case}: {result:?}");
+            assert_eq!(Vec::from_iter(with_file), Vec::from_iter(owner), "{case}");
+            assert_eq!(links(OWN), expected, "{case}");
+            assert_eq!(links(EARLIER), [SHARED_EARLIER], "{case}");
+        }
     }
 }

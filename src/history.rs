@@ -75,6 +75,8 @@ impl HistoryCounts {
 #[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct HistoryEntry {
     pub id: i64,
+    /// When the capture was made, or when another file was uploaded.
+    /// A second link to the same capture does not change that.
     #[serde(default)]
     pub created_at: i64,
     /// When the link was issued. Zero in records that were never uploaded or are very old.

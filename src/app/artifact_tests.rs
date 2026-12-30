@@ -307,8 +307,14 @@ fn unpersisted_artifact_keeps_its_original_file_and_history_after_upload_cancell
         JobCallbacks {
             refuges: &[],
             persist_history: |entry: &mut HistoryEntry, original: Option<&HistoryEntry>| {
-                assert!(original.is_none());
-                entry.id = fixture.desktop.storage.insert_history(entry).unwrap();
+                let original = original.unwrap();
+
+                assert_eq!(original.id, 0);
+                fixture
+                    .desktop
+                    .storage
+                    .complete_history_upload(original, entry)
+                    .unwrap();
                 None
             },
             capture_complete: || {},
@@ -406,7 +412,10 @@ fn malformed_existing_artifact_preserves_local_receipt_when_metadata_cleanup_fai
 
     for source in [
         JobSource::History(entry.clone()),
-        JobSource::ExistingLocal(entry.clone()),
+        JobSource::ExistingLocal(HistoryEntry {
+            id: 0,
+            ..entry.clone()
+        }),
     ] {
         let persisted = matches!(source, JobSource::History(_));
         let callbacks_run = Cell::new(0);
@@ -424,7 +433,7 @@ fn malformed_existing_artifact_preserves_local_receipt_when_metadata_cleanup_fai
                 refuges: &[],
                 persist_history: |entry: &mut HistoryEntry, original: Option<&HistoryEntry>| {
                     assert!(!persisted);
-                    assert!(original.is_none());
+                    assert_eq!(original.unwrap().id, 0);
                     callbacks_run.set(callbacks_run.get() + 1);
                     entry.id = 42;
                     None

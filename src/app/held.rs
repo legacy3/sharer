@@ -272,10 +272,9 @@ impl Desktop {
         let latest = &self.state.latest;
         // A new capture without a folder is one of them, and its next attempt tells more.
         // But that one uploads nothing, so it cannot tell why there is no link.
-        // A question has already told that metadata cannot be removed.
+        // Whoever was asked about the metadata of a file knows why that was not sent.
         let failure = latest.ended.clone().filter(|failure| {
-            (!latest.is_held || failure.stage.is_about_the_host())
-                && failure.stage != FailureStage::Metadata
+            (!latest.is_held || failure.stage.is_about_the_host()) && !failure.is_known
         });
 
         self.try_held(HeldRetry::Unasked);
