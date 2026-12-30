@@ -238,7 +238,7 @@ fn quitting_waits_until_a_file_is_complete() {
         handle(&mut fixture, failed(FailureStage::Save, "The disk is full"));
         assert!(matches!(
             perform(&mut fixture).as_slice(),
-            [Effect::ShowWindow]
+            [Effect::OfferWindow]
         ));
         assert!(!fixture.desktop.quits_when_done());
     }

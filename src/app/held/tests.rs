@@ -421,7 +421,7 @@ fn a_window_that_never_opens_ends_nothing_before_every_capture_is_saved() {
         }
 
         assert_eq!(held(&fixture), NONE);
-        assert!(matches!(fixture.effects()[..], [Effect::ShowWindow]));
+        assert!(matches!(fixture.effects()[..], [Effect::OfferWindow]));
         assert!(matches!(fail_window(&mut fixture)[..], [Effect::Abort(_)]));
     }
 }
@@ -518,7 +518,7 @@ fn recordings_of_the_last_session_do_not_keep_another_start_from_opening_the_win
                 fixture
                     .effects()
                     .iter()
-                    .any(|effect| matches!(effect, Effect::ShowWindow))
+                    .any(|effect| matches!(effect, Effect::OfferWindow))
             );
             assert!(matches!(fail_window(&mut fixture)[..], [Effect::Abort(_)]));
             assert_eq!(held(&fixture).is_empty(), is_saved);

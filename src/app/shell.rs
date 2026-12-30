@@ -34,7 +34,7 @@ use sharer::{
 };
 
 use self::{
-    afterglow::{Afterglow, CAPTURE_HIDE_DELAY, CLOSE_ANIMATION},
+    afterglow::{Afterglow, CAPTURE_HIDE_DELAY, CLOSE_ANIMATION, Fade, MENU_FADE, SLIP_FADE},
     filming::{Filmed, stand_beside},
     whereabouts::{Whereabouts, remember_place},
 };
@@ -163,6 +163,8 @@ struct Shell {
     standing: Standing,
     /// Open while the main window was asked for and is not on the screen yet.
     arrival: Arrival,
+    /// Set while a closed window waits for a display, because there is none.
+    display_watch: Option<Subscription>,
     slip: SlipWindow,
     tray: Option<TrayHost>,
     ticking: bool,
@@ -220,6 +222,7 @@ pub(super) fn start(cx: &mut App, launch: Launch) {
         whereabouts: Whereabouts::default(),
         standing: Standing::InFront,
         arrival: async_channel::bounded(1).1,
+        display_watch: None,
         slip: SlipWindow::default(),
         tray: None,
         ticking: false,
@@ -227,7 +230,7 @@ pub(super) fn start(cx: &mut App, launch: Launch) {
         is_shielded: false,
         filmed: None,
         selection: None,
-        afterglow: Afterglow::default(),
+        afterglow: Afterglow::under(cx.compositor_name()),
         renderer: Some(renderer),
         requests: requests.clone(),
         failure,
@@ -277,11 +280,10 @@ fn forward<T>(
                 );
 
                 // The menu is about to close, and so is the box that some icons are in.
-                if matches!(
-                    event,
-                    DesktopEvent::TrayMenu(_) | DesktopEvent::TrayClick(_)
-                ) {
-                    leave_an_afterglow(CAPTURE_HIDE_DELAY, cx);
+                match event {
+                    DesktopEvent::TrayMenu(_) => let_fade(MENU_FADE, cx),
+                    DesktopEvent::TrayClick(_) => leave_an_afterglow(CAPTURE_HIDE_DELAY, cx),
+                    _ => {}
                 }
 
                 note_minimized(cx);
@@ -431,7 +433,9 @@ fn tick(cx: &mut App) -> bool {
 
 async fn perform(effect: Effect, cx: &mut AsyncApp) {
     match effect {
-        Effect::ShowWindow => present_window(cx).await,
+        Effect::ShowWindow => present_window(true, cx).await,
+
+        Effect::OfferWindow => present_window(false, cx).await,
 
         Effect::RestoreWindow => restore_window(cx).await,
 
@@ -507,10 +511,16 @@ fn visible_window(cx: &AsyncApp) -> Option<AnyWindowHandle> {
 
 /// Open the main window, or bring it to the front.
 pub(crate) fn show_window(cx: &mut App) {
-    cx.spawn(async move |cx| present_window(cx).await).detach();
+    cx.spawn(async move |cx| present_window(false, cx).await)
+        .detach();
 }
 
-async fn present_window(cx: &mut AsyncApp) {
+/// Show the main window. Unless it `is_asked` for, the program in use may stay in front of it.
+async fn present_window(is_asked: bool, cx: &mut AsyncApp) {
+    if !is_asked && cx.update(wait_for_a_display) {
+        return;
+    }
+
     let (arriving, arrival) = async_channel::bounded(1);
     let current = cx.update_global(|shell: &mut Shell, _| {
         let next = match &shell.window {
@@ -521,6 +531,7 @@ async fn present_window(cx: &mut AsyncApp) {
         };
 
         shell.arrival = arrival;
+        shell.display_watch = None;
 
         std::mem::replace(&mut shell.window, next)
     });
@@ -528,9 +539,9 @@ async fn present_window(cx: &mut AsyncApp) {
     match current {
         MainWindow::Opening => return,
 
-        MainWindow::Closed => open_window(cx).await,
+        MainWindow::Closed => open_window(is_asked, cx).await,
 
-        MainWindow::Open(handle) => raise_window(handle, cx),
+        MainWindow::Open(handle) => raise_window(handle, is_asked, cx),
 
         MainWindow::Hidden(handle, hiding) => {
             // A recording may have begun or ended while the window was away.
@@ -541,7 +552,7 @@ async fn present_window(cx: &mut AsyncApp) {
                 Hiding::Veiled => lift_veil(handle, cx),
             }
 
-            raise_window(handle, cx);
+            raise_window(handle, is_asked, cx);
         }
     }
 
@@ -569,7 +580,7 @@ fn announce_arrival(arriving: async_channel::Sender<()>, cx: &AsyncApp) {
     .detach();
 }
 
-async fn open_window(cx: &mut AsyncApp) {
+async fn open_window(is_asked: bool, cx: &mut AsyncApp) {
     prepare_first_frame(cx).await;
 
     let opening = cx.update(|cx| {
@@ -615,7 +626,7 @@ async fn open_window(cx: &mut AsyncApp) {
     match opening.await.context(rescue::WindowFailure) {
         Ok((handle, _)) => {
             cx.update_global(|shell: &mut Shell, _| shell.window = MainWindow::Open(handle));
-            raise_window(handle, cx);
+            raise_window(handle, is_asked, cx);
             explain_renderer(handle, cx);
             whereabouts::watch_new_window(handle, cx);
         }
@@ -652,11 +663,11 @@ fn look_at_desktop(cx: &AsyncApp) -> Task<()> {
     })
 }
 
-fn raise_window(handle: AnyWindowHandle, cx: &mut AsyncApp) {
+fn raise_window(handle: AnyWindowHandle, is_asked: bool, cx: &mut AsyncApp) {
     shield_window(cx);
 
     if let Some((_, Some(window))) = cx.update(native_window) {
-        window.come_here();
+        window.come_here(is_asked);
     }
 
     cx.update(|cx| {
@@ -695,8 +706,34 @@ async fn restore_window(cx: &mut AsyncApp) {
     if was_behind(cx) && put_back(cx, |_| true) {
         cx.update(|cx| act(cx, Desktop::window_put_back));
     } else {
-        present_window(cx).await;
+        present_window(false, cx).await;
     }
+}
+
+/// Leave a closed window closed until there is a display for it. Returns whether that is so.
+///
+/// Nobody has asked for it just now, and some compositors crash over a window without a display.
+fn wait_for_a_display(cx: &mut App) -> bool {
+    let is_closed = matches!(cx.global::<Shell>().window, MainWindow::Closed);
+
+    if !is_closed || !cx.displays().is_empty() {
+        return false;
+    }
+
+    let watch = cx.observe_displays(|_, cx| {
+        // A capture brings the window back by itself.
+        if cx.displays().is_empty() || desktop(cx).read(cx).is_picturing() {
+            return;
+        }
+
+        if cx.global_mut::<Shell>().display_watch.take().is_some() {
+            show_window(cx);
+        }
+    });
+
+    cx.global_mut::<Shell>().display_watch = Some(watch);
+
+    true
 }
 
 fn was_behind(cx: &AsyncApp) -> bool {
@@ -1017,7 +1054,7 @@ fn close_slip(cx: &mut AsyncApp) {
     if let Some(handle) = handle {
         let _ = handle.update(cx, |_, window, _| window.remove_window());
 
-        cx.update(|cx| leave_an_afterglow(CLOSE_ANIMATION, cx));
+        cx.update(|cx| let_fade(SLIP_FADE, cx));
     }
 }
 
@@ -1026,6 +1063,13 @@ fn leave_an_afterglow(duration: Duration, cx: &mut App) {
     let now = cx.background_executor().now();
 
     cx.global_mut::<Shell>().afterglow.extend(now, duration);
+}
+
+/// A slip or a menu leaves the screen now, for which some desktops take longer.
+fn let_fade(fade: Fade, cx: &mut App) {
+    let now = cx.background_executor().now();
+
+    cx.global_mut::<Shell>().afterglow.extend_by(now, fade);
 }
 
 /// Wait for whatever is about to appear, because nobody can take it away before.
@@ -1135,23 +1179,34 @@ fn window_vanished(cx: &mut App, id: WindowId) {
     if is_main {
         shell.window = MainWindow::Closed;
         act(cx, Desktop::window_closed);
+        leave_an_afterglow(CLOSE_ANIMATION, cx);
     } else if matches!(shell.slip, SlipWindow::Open(handle) if handle.window_id() == id) {
         shell.slip = SlipWindow::Closed;
         act(cx, Desktop::dismiss_slip);
+        let_fade(SLIP_FADE, cx);
     } else {
         // Whoever has closed it knows whether it can be seen for longer.
-        return leave_an_afterglow(CAPTURE_HIDE_DELAY, cx);
+        leave_an_afterglow(CAPTURE_HIDE_DELAY, cx);
     }
-
-    leave_an_afterglow(CLOSE_ANIMATION, cx);
 }
 
 /// Take everything of `ShareR` off the screen, and wait until it has faded away.
 ///
 /// Returns whether that includes a window that was still on its way when the capture began.
 /// The controller could not know of it, and it has to come back as well.
+/// So does a window that waits for a display.
 async fn leave_the_screen(absence: Absence, cx: &mut AsyncApp) -> bool {
-    cx.update(|cx| act(cx, Desktop::dismiss_slip));
+    let was_waiting = cx.update(|cx| {
+        let was_waiting = cx.global_mut::<Shell>().display_watch.take().is_some();
+
+        if was_waiting {
+            act(cx, Desktop::window_held_back);
+        }
+
+        act(cx, Desktop::dismiss_slip);
+        was_waiting
+    });
+
     close_slip(cx);
 
     let has_window_come = welcome_windows(cx).await;
@@ -1168,7 +1223,7 @@ async fn leave_the_screen(absence: Absence, cx: &mut AsyncApp) -> bool {
 
     fade_away(cx).await;
 
-    has_window_come
+    has_window_come || was_waiting
 }
 
 async fn capture_screen(mut capture: ScreenCapture, cx: &mut AsyncApp) {

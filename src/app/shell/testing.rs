@@ -66,6 +66,7 @@ impl TestDesktop {
             whereabouts: Whereabouts::default(),
             standing: Standing::InFront,
             arrival: async_channel::bounded(1).1,
+            display_watch: None,
             slip: SlipWindow::default(),
             tray: None,
             ticking: false,

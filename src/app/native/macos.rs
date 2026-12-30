@@ -263,7 +263,7 @@ impl NativeWindow {
 
     /// The system goes to the desktop of a window that it is told to show.
     #[expect(clippy::unused_self, reason = "window managers of X11 do not")]
-    pub(in crate::app) const fn come_here(&self) {}
+    pub(in crate::app) const fn come_here(&self, _is_asked: bool) {}
 
     /// What gpui says is right here.
     #[expect(clippy::unused_self, reason = "X11 has to be asked")]

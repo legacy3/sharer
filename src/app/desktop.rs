@@ -86,8 +86,10 @@ pub(crate) enum DesktopEvent {
 /// Work for the platform layer, performed after the controller has finished its decision.
 #[derive(Debug)]
 pub(crate) enum Effect {
-    /// Open the main window, or bring it to the front.
+    /// Open the main window, or bring it to the front. The user has just asked for it.
     ShowWindow,
+    /// Open it for news that nobody has asked for. It may have to wait behind other programs.
+    OfferWindow,
     /// Bring back the window that a capture had hidden.
     RestoreWindow,
     /// The same, unless the window would cover the region that is being recorded.
@@ -359,7 +361,10 @@ impl Desktop {
         // One failure can have more than one reason to bring up the window.
         let is_repeated = matches!(
             (self.effects.last(), &effect),
-            (Some(Effect::ShowWindow), Effect::ShowWindow)
+            (
+                Some(Effect::ShowWindow | Effect::OfferWindow),
+                Effect::OfferWindow
+            ) | (Some(Effect::ShowWindow), Effect::ShowWindow)
         );
 
         if !is_repeated {
@@ -370,8 +375,13 @@ impl Desktop {
     /// Hand the queued platform work to the caller.
     pub(crate) fn take_effects(&mut self) -> Vec<Effect> {
         if self.is_window_due() {
-            self.pending.window = None;
-            self.request(Effect::ShowWindow);
+            let reason = self.pending.window.take();
+
+            self.request(if reason == Some(WindowReason::Asked) {
+                Effect::ShowWindow
+            } else {
+                Effect::OfferWindow
+            });
         }
 
         std::mem::take(&mut self.effects)
@@ -715,6 +725,11 @@ impl Desktop {
         self.introduce_tray();
     }
 
+    /// A capture keeps a window away that was about to open. It comes back like a hidden one.
+    pub(crate) const fn window_held_back(&mut self) {
+        self.state.window = WindowPresence::Hidden;
+    }
+
     /// The window is gone. Release what only it needed.
     pub(crate) fn window_closed(&mut self) {
         // Without the field that listens, nothing would ever register the shortcuts again.
@@ -790,11 +805,7 @@ impl Desktop {
     /// Whether a window that had to wait comes now.
     pub(super) fn is_window_due(&self) -> bool {
         // The recorder may still take a last frame while the file is finished.
-        let is_filming = match self.state.work {
-            Work::Recording(_) => self.can_stop_unseen(),
-            Work::Encoding => true,
-            _ => false,
-        };
+        let is_filming = matches!(self.state.work, Work::Recording(_) | Work::Encoding);
         let is_clear = match self.pending.window {
             Some(WindowReason::Asked) => true,
             Some(WindowReason::WayBack) => self.is_unreachable() && !is_filming,

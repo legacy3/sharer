@@ -4,7 +4,7 @@
 //! It stays and is empty, or it is closed and opened again.
 
 use gpui_kit::{
-    Decorations, TestAppContext, VisualTestContext, WindowHandle, WindowVisibility,
+    Decorations, DisplayId, TestAppContext, VisualTestContext, WindowHandle, WindowVisibility,
     test::TestWindowExt as _,
 };
 use image::{Rgba, RgbaImage};
@@ -21,7 +21,7 @@ use crate::{
         slip::Slip,
         state::{Failure, RecordingWork, SelectionPurpose, UiState, UploadWork, Work},
     },
-    tray::TrayAction,
+    tray::{TrayAction, TrayClick},
     ui::{picture::render_image, selection::RegionOverlay},
 };
 
@@ -411,7 +411,8 @@ fn a_window_that_was_not_there_does_not_come_back(cx: &mut TestAppContext) {
 fn the_overlay_does_not_wait_for_a_window_that_stays_minimized(cx: &mut TestAppContext) {
     // A minimized window is not hidden for a capture, so for the shell it is open all the time.
     let mut stage = Stage::begin_with(cx, SelectionPurpose::Screenshot, |_, cx| {
-        cx.spawn(async move |cx| open_window(cx).await).detach();
+        cx.spawn(async move |cx| open_window(false, cx).await)
+            .detach();
     });
     let window = stage.main_window();
 
@@ -458,6 +459,7 @@ fn a_tool_without_overlays_hears_that_nobody_waits_for_it(cx: &mut TestAppContex
 #[derive(Clone, Copy, Debug)]
 enum Sight {
     Nothing,
+    TrayClick,
     TrayMenu,
     Slip,
     Window,
@@ -471,12 +473,16 @@ impl Sight {
         match self {
             Self::Nothing => {}
 
-            Self::TrayMenu => {
+            Self::TrayClick | Self::TrayMenu => {
                 let (tray, events) = async_channel::unbounded();
+                let event = if matches!(self, Self::TrayClick) {
+                    DesktopEvent::TrayClick(TrayClick::Released)
+                } else {
+                    DesktopEvent::TrayMenu(TrayAction::Region)
+                };
 
                 cx.update(|cx| forward(cx, events, |event| event));
-                tray.try_send(DesktopEvent::TrayMenu(TrayAction::Region))
-                    .unwrap();
+                tray.try_send(event).unwrap();
             }
 
             Self::Slip => {
@@ -486,7 +492,7 @@ impl Sight {
             }
 
             Self::Window => {
-                cx.spawn(async move |cx| open_window(&mut cx.clone()).await)
+                cx.spawn(async move |cx| open_window(false, &mut cx.clone()).await)
                     .detach();
             }
 
@@ -507,7 +513,7 @@ impl Sight {
 
     const fn windows(self) -> usize {
         match self {
-            Self::Nothing | Self::TrayMenu => 0,
+            Self::Nothing | Self::TrayClick | Self::TrayMenu => 0,
             Self::Slip | Self::Window | Self::FullScreen | Self::WindowAndTrayMenu => 1,
         }
     }
@@ -515,19 +521,33 @@ impl Sight {
 
 #[gpui_kit::test]
 fn nothing_of_sharer_is_left_when_the_desktop_is_frozen(cx: &mut TestAppContext) {
-    for (sight, delay) in [
+    // Compositors of X11 fade a slip and a menu, but not a window that asks them not to.
+    let sights = [
         // A shortcut takes the moment in which it was pressed.
-        (Sight::Nothing, Duration::ZERO),
-        (Sight::TrayMenu, CAPTURE_HIDE_DELAY),
-        (Sight::Slip, CLOSE_ANIMATION),
-        (Sight::Window, CAPTURE_HIDE_DELAY),
-        (Sight::FullScreen, CLOSE_ANIMATION),
-        (Sight::WindowAndTrayMenu, CAPTURE_HIDE_DELAY),
-    ] {
+        (Sight::Nothing, Duration::ZERO, Duration::ZERO),
+        (Sight::TrayClick, CAPTURE_HIDE_DELAY, CAPTURE_HIDE_DELAY),
+        (Sight::TrayMenu, CAPTURE_HIDE_DELAY, MENU_FADE.on_x11),
+        (Sight::Slip, CLOSE_ANIMATION, SLIP_FADE.on_x11),
+        (Sight::Window, CAPTURE_HIDE_DELAY, CAPTURE_HIDE_DELAY),
+        (Sight::FullScreen, CLOSE_ANIMATION, CLOSE_ANIMATION),
+        (
+            Sight::WindowAndTrayMenu,
+            CAPTURE_HIDE_DELAY,
+            MENU_FADE.on_x11,
+        ),
+    ];
+
+    for (sight, delay, compositor) in sights
+        .into_iter()
+        .flat_map(|(sight, usual, on_x11)| [(sight, usual, "Wayland"), (sight, on_x11, "X11")])
+    {
         let test = cx.update(|cx| {
             ui::init(cx);
 
-            TestDesktop::start(cx, |_| {})
+            let test = TestDesktop::start(cx, |_| {});
+
+            cx.global_mut::<Shell>().afterglow = Afterglow::under(compositor);
+            test
         });
 
         sight.appear(cx);
@@ -614,7 +634,7 @@ fn a_capture_waits_for_what_is_about_to_open_and_takes_it_away(cx: &mut TestAppC
             if is_slip {
                 show_slip(&mut cx).await;
             } else {
-                present_window(&mut cx).await;
+                present_window(true, &mut cx).await;
             }
         })
         .detach();
@@ -868,7 +888,7 @@ fn a_window_in_full_screen_is_closed_and_comes_back_in_full_screen(cx: &mut Test
     assert!(!cx.windows().contains(&window));
 
     for is_large in [true, false] {
-        cx.spawn(async move |cx| present_window(&mut cx.clone()).await)
+        cx.spawn(async move |cx| present_window(true, &mut cx.clone()).await)
             .detach();
         cx.run_until_parked();
 
@@ -881,6 +901,142 @@ fn a_window_in_full_screen_is_closed_and_comes_back_in_full_screen(cx: &mut Test
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 0);
     }
+}
+
+/// The only display goes to sleep or is unplugged, and with it goes the recording.
+///
+/// The window was closed for the recording. Returns the display.
+fn recorded_until_the_display_went_away(cx: &mut TestAppContext) -> (TestDesktop, DisplayId) {
+    let (test, _) = open_main_window(cx);
+    let display = cx.update(|cx| cx.displays()[0].id());
+    let left = leaving(Absence::Recording, cx);
+
+    cx.run_until_parked();
+    cx.executor().advance_clock(CLOSE_ANIMATION);
+    cx.run_until_parked();
+    assert!(left.try_recv().is_ok());
+    cx.simulate_display_removed(display);
+    come_back(cx);
+    assert_eq!(cx.windows(), [], "there is no place for a window");
+
+    (test, display)
+}
+
+fn come_back(cx: &mut TestAppContext) {
+    cx.spawn(async move |cx| restore_window(&mut cx.clone()).await)
+        .detach();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_closed_window_comes_back_as_soon_as_there_is_a_display(cx: &mut TestAppContext) {
+    let (_test, display) = recorded_until_the_display_went_away(cx);
+
+    // The controller and the end of a selection can both ask for it.
+    come_back(cx);
+    cx.simulate_display_added(display, None);
+    cx.run_until_parked();
+
+    let windows = cx.windows();
+
+    assert_eq!(windows.len(), 1);
+    // Whatever happens to the displays later has nothing to do with it.
+    cx.spawn(async move |cx| close_window(&mut cx.clone()))
+        .detach();
+    cx.run_until_parked();
+    cx.simulate_display_removed(display);
+    cx.simulate_display_added(display, None);
+    cx.run_until_parked();
+    assert_eq!(cx.windows(), []);
+}
+
+#[gpui_kit::test]
+fn whoever_asks_for_the_window_does_not_wait_for_a_display(cx: &mut TestAppContext) {
+    let (_test, display) = recorded_until_the_display_went_away(cx);
+
+    cx.spawn(async move |cx| present_window(true, &mut cx.clone()).await)
+        .detach();
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+
+    // It was closed again, so nothing is left to wait for, and no capture brings it back.
+    cx.spawn(async move |cx| close_window(&mut cx.clone()))
+        .detach();
+    cx.run_until_parked();
+    let left = leaving(Absence::Recording, cx);
+
+    cx.executor().advance_clock(CLOSE_ANIMATION);
+    cx.run_until_parked();
+    assert_eq!(left.try_recv(), Ok(false));
+    cx.simulate_display_added(display, None);
+    cx.run_until_parked();
+    assert_eq!(cx.windows(), []);
+}
+
+/// A command has started `ShareR` for a recording, and only its end brings the first window.
+#[gpui_kit::test]
+fn a_window_that_was_never_open_waits_for_a_display_as_well(cx: &mut TestAppContext) {
+    for is_captured in [false, true] {
+        let _test = cx.update(|cx| {
+            ui::init(cx);
+
+            TestDesktop::start(cx, |_| {})
+        });
+        let display = cx.update(|cx| cx.displays()[0].id());
+
+        cx.simulate_display_removed(display);
+        cx.spawn(async move |cx| perform(Effect::OfferWindow, &mut cx.clone()).await)
+            .detach();
+        cx.run_until_parked();
+        assert_eq!(cx.windows(), [], "there is no place for a window");
+
+        if is_captured {
+            let left = leaving(Absence::Picture, cx);
+
+            cx.run_until_parked();
+            assert_eq!(left.try_recv(), Ok(true), "it has to come back afterwards");
+        }
+
+        cx.simulate_display_added(display, None);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().is_empty(), is_captured);
+
+        // The end of the capture asks for it. Otherwise it is there already.
+        come_back(cx);
+        assert_eq!(cx.windows().len(), 1);
+        close_windows(cx);
+    }
+}
+
+/// Otherwise the window would be in the picture, or would not come back any more.
+#[gpui_kit::test]
+fn a_capture_takes_care_of_a_window_that_waits_for_a_display(cx: &mut TestAppContext) {
+    let (_test, display) = recorded_until_the_display_went_away(cx);
+    let left = leaving(Absence::Recording, cx);
+
+    cx.executor().advance_clock(CLOSE_ANIMATION);
+    cx.run_until_parked();
+    assert_eq!(left.try_recv(), Ok(true), "it has to come back afterwards");
+    cx.simulate_display_added(display, None);
+    cx.run_until_parked();
+    assert_eq!(cx.windows(), []);
+
+    // The displays can also come back just before the capture begins with its work.
+    cx.simulate_display_removed(display);
+    come_back(cx);
+    cx.update(|cx| {
+        act(cx, |desktop| {
+            desktop.state.work = Work::Selecting(SelectionPurpose::Recording);
+        });
+    });
+    cx.simulate_display_added(display, None);
+    cx.run_until_parked();
+    assert_eq!(cx.windows(), []);
+
+    let left = leaving(Absence::Recording, cx);
+
+    cx.run_until_parked();
+    assert_eq!(left.try_recv(), Ok(true));
 }
 
 /// Somebody who works with another program calls for a capture, and gets the keyboard back.

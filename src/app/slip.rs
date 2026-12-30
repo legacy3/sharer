@@ -38,7 +38,7 @@ impl Desktop {
     /// The application has started without a window, so nobody hears of dead shortcuts there.
     pub(crate) fn started_hidden(&mut self) {
         if !self.state.settings.dead_shortcuts.is_empty() && !self.put_slip(Slip::DeadShortcuts) {
-            self.request(Effect::ShowWindow);
+            self.request(Effect::OfferWindow);
         }
     }
 
@@ -69,13 +69,16 @@ impl Desktop {
 
     /// The slip has been read, or its window is gone.
     ///
-    /// A refusal can have taken the place of the only slip that ends the recording.
+    /// It can have been the only way to end the recording, or a refusal in the place of that.
     pub(crate) fn dismiss_slip(&mut self) {
-        let was_refusal = self.says_to_wait();
+        let was_way_out = matches!(
+            self.state.slip.as_deref(),
+            Some(Slip::Refused(_) | Slip::Recording)
+        );
 
         self.close_slip();
 
-        if was_refusal && !self.can_stop_unseen() && !self.state.window.is_open() {
+        if was_way_out && !self.can_stop_unseen() && !self.state.window.is_open() {
             self.tell_of_recording();
         }
     }
@@ -89,12 +92,9 @@ impl Desktop {
         self.close_slip();
 
         match slip {
-            Some(Slip::Failure | Slip::Refused(_) | Slip::DeadShortcuts) => {
-                self.request(Effect::ShowWindow);
-            }
-
+            Some(Slip::Refused(_)) => self.request(Effect::ShowWindow),
+            Some(Slip::Failure | Slip::DeadShortcuts) => self.request(Effect::OfferWindow),
             Some(Slip::Recording) => self.keep_a_way_out(),
-
             Some(Slip::Result | Slip::Sending | Slip::StillRunning) | None => {}
         }
     }
@@ -191,8 +191,11 @@ impl Desktop {
 
         self.pending.told_failure = Some(serial);
 
-        if self.is_covered() || !self.put_slip(Slip::Failure) {
+        if self.state.confirmation.is_some() {
+            // Nothing goes on without an answer, and the user has just started the upload.
             self.request(Effect::ShowWindow);
+        } else if self.is_covered() || !self.put_slip(Slip::Failure) {
+            self.request(Effect::OfferWindow);
         }
     }
 
@@ -249,7 +252,12 @@ impl Desktop {
     /// It may cover the region then.
     fn keep_a_way_out(&mut self) {
         if self.state.work.is_recording() && !self.can_stop_unseen() {
-            self.request(Effect::RestoreWindow);
+            // Only a window that a capture has hidden can be restored.
+            self.request(if self.state.window == WindowPresence::Closed {
+                Effect::OfferWindow
+            } else {
+                Effect::RestoreWindow
+            });
         }
     }
 
@@ -266,7 +274,7 @@ impl Desktop {
             || self
                 .effects
                 .iter()
-                .any(|effect| matches!(effect, Effect::ShowWindow));
+                .any(|effect| matches!(effect, Effect::ShowWindow | Effect::OfferWindow));
 
         if !is_away || is_coming || !self.config.behavior.show_notifications {
             return false;

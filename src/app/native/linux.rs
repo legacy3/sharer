@@ -37,13 +37,15 @@ use sharer::capture::CapturedScreen;
 use uuid::Uuid;
 use x11rb::{
     connection::Connection as _,
+    errors::ReplyError,
     properties::{WmSizeHints, WmSizeHintsSpecification},
     protocol::{
+        ErrorKind,
         randr::ConnectionExt as _,
         xproto::{
-            AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask,
-            Gravity, InputFocus, MapState, PropMode, StackMode, UNMAP_NOTIFY_EVENT,
-            UnmapNotifyEvent,
+            AtomEnum, CONFIGURE_REQUEST_EVENT, ClientMessageEvent, ConfigWindow,
+            ConfigureRequestEvent, ConfigureWindowAux, ConnectionExt as _, EventMask, Gravity,
+            InputFocus, MapState, PropMode, StackMode, UNMAP_NOTIFY_EVENT, UnmapNotifyEvent,
         },
     },
     rust_connection::RustConnection,
@@ -92,6 +94,10 @@ const SETTLE_INTERVAL: Duration = Duration::from_millis(10);
 /// How often to look at what the window manager made of a returned window.
 const COMEBACK_CHECKS: u32 = 30;
 const ATTENTION: &str = "_NET_WM_STATE_DEMANDS_ATTENTION";
+/// Says who asks for something.
+///
+/// Window managers follow a program only where they see fit, but they always follow a pager.
+const FROM_PAGER: u32 = 2;
 /// Where a window belongs that is shown on every virtual desktop.
 const EVERY_DESKTOP: u32 = u32::MAX;
 
@@ -391,9 +397,6 @@ impl X11 {
 
     /// Bring a window of another virtual desktop to the one on the screen.
     fn bring_here(&self, window: u32) -> Result<()> {
-        /// Window managers follow a program only within its own desktop, but always a pager.
-        const FROM_PAGER: u32 = 2;
-
         if !self.is_elsewhere(window) {
             return Ok(());
         }
@@ -404,6 +407,18 @@ impl X11 {
         let message = ClientMessageEvent::new(32, window, desktop, [current, FROM_PAGER, 0, 0, 0]);
 
         self.tell_window_manager(message)
+    }
+
+    /// Put a window in front of all others and give it the keyboard. It may be minimized.
+    fn bring_to_front(&self, window: u32) -> Result<()> {
+        let request = self.atom("_NET_ACTIVE_WINDOW")?;
+
+        self.tell_window_manager(ClientMessageEvent::new(
+            32,
+            window,
+            request,
+            [FROM_PAGER, x11rb::CURRENT_TIME, 0, 0, 0],
+        ))
     }
 
     /// Read a property that holds one number.
@@ -550,17 +565,54 @@ impl X11 {
 
     /// Ask the window manager to put a window right below another one.
     fn stand_behind(&self, window: u32, in_front: u32) -> Result<()> {
-        /// Window managers follow a program only within its own windows, but always a pager.
-        const FROM_PAGER: u32 = 2;
+        let request = self.atom("_NET_RESTACK_WINDOW")?;
+
+        // Xfwm4 takes no notice of the message.
+        if !self.lists(self.root, "_NET_SUPPORTED", request)? {
+            return self.restack(window, in_front);
+        }
 
         let message = ClientMessageEvent::new(
             32,
             window,
-            self.atom("_NET_RESTACK_WINDOW")?,
+            request,
             [FROM_PAGER, in_front, StackMode::BELOW.into(), 0, 0],
         );
 
         self.tell_window_manager(message)
+    }
+
+    /// Do the same with nothing but the core protocol, which every window manager knows.
+    ///
+    /// It may still decline. Nothing happens if one of the two windows is gone by now.
+    fn restack(&self, window: u32, in_front: u32) -> Result<()> {
+        let place = ConfigureWindowAux::new()
+            .sibling(in_front)
+            .stack_mode(StackMode::BELOW);
+
+        match self.connection.configure_window(window, &place)?.check() {
+            // Each window lies in a frame of its own, and only the window manager can move that.
+            // ICCCM 4.1.5 asks for this message then.
+            Err(ReplyError::X11Error(error)) if error.error_kind == ErrorKind::Match => self
+                .tell_window_manager(ConfigureRequestEvent {
+                    response_type: CONFIGURE_REQUEST_EVENT,
+                    stack_mode: StackMode::BELOW,
+                    sequence: 0,
+                    parent: self.root,
+                    window,
+                    sibling: in_front,
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                    border_width: 0,
+                    value_mask: ConfigWindow::SIBLING | ConfigWindow::STACK_MODE,
+                }),
+
+            Ok(()) | Err(ReplyError::X11Error(_)) => Ok(()),
+
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Put a window between the others again, unless it is there. Forgets whatever it corrects.
@@ -581,8 +633,9 @@ impl X11 {
             .any(|other| above.contains(other))
         {
             let mut in_front = window;
+            let there = |other: &u32| windows.contains(other);
 
-            for other in surroundings.behind.drain(..).rev() {
+            for other in surroundings.behind.drain(..).rev().filter(there) {
                 self.stand_behind(other, in_front)?;
                 in_front = other;
             }
@@ -610,21 +663,26 @@ impl X11 {
 
     /// Whether the window manager says this about a window.
     fn has_state(&self, window: u32, state: u32) -> Result<bool> {
-        let states = self
+        self.lists(window, "_NET_WM_STATE", state)
+    }
+
+    /// Whether a property of a window is a list with this name in it.
+    fn lists(&self, window: u32, property: &str, name: u32) -> Result<bool> {
+        let names = self
             .connection
             .get_property(
                 false,
                 window,
-                self.atom("_NET_WM_STATE")?,
+                self.atom(property)?,
                 AtomEnum::ATOM,
                 0,
                 u32::MAX,
             )?
             .reply()?;
 
-        Ok(states
+        Ok(names
             .value32()
-            .is_some_and(|mut states| states.any(|other| other == state)))
+            .is_some_and(|mut names| names.any(|other| other == name)))
     }
 
     /// Whether a window is minimized. Mutter keeps it mapped then, to show it in small.
@@ -632,6 +690,20 @@ impl X11 {
         self.atom("_NET_WM_STATE_HIDDEN")
             .and_then(|hidden| self.has_state(window, hidden))
             .unwrap_or_default()
+    }
+
+    /// Ask for no animation when a window goes away, because a capture would show it.
+    fn skip_animation(&self, window: u32) -> Result<()> {
+        self.connection.change_property32(
+            PropMode::REPLACE,
+            window,
+            self.atom(WITHOUT_ANIMATION)?,
+            AtomEnum::CARDINAL,
+            &[1],
+        )?;
+        self.connection.flush()?;
+
+        Ok(())
     }
 
     /// Unmap a window, and let the window manager forget it.
@@ -644,13 +716,7 @@ impl X11 {
             AtomEnum::CARDINAL,
             &[0],
         )?;
-        self.connection.change_property32(
-            PropMode::REPLACE,
-            window,
-            self.atom(WITHOUT_ANIMATION)?,
-            AtomEnum::CARDINAL,
-            &[1],
-        )?;
+        self.skip_animation(window)?;
         self.connection.unmap_window(window)?;
 
         // A minimized window is unmapped already. The server reports no change for it, so
@@ -756,7 +822,7 @@ impl X11 {
         ))
     }
 
-    fn tell_window_manager(&self, message: ClientMessageEvent) -> Result<()> {
+    fn tell_window_manager(&self, message: impl Into<[u8; 32]>) -> Result<()> {
         self.connection.send_event(
             false,
             self.root,
@@ -1268,8 +1334,13 @@ impl NativeWindow {
     /// Come to the virtual desktop that the user looks at.
     ///
     /// Window managers would only let the taskbar point at a window that wants to be shown.
-    pub(in crate::app) fn come_here(&self) {
+    /// One that `is_asked` for also comes to the front.
+    pub(in crate::app) fn come_here(&self, is_asked: bool) {
         let _ = self.x11.bring_here(self.id);
+
+        if is_asked {
+            let _ = self.x11.bring_to_front(self.id);
+        }
     }
 
     /// Where the content begins. After some changes gpui takes the frame for the desktop.
@@ -1292,8 +1363,9 @@ impl NativeWindow {
     }
 
     /// Finish the window of a slip. X11 cannot keep it out of a recording.
-    #[expect(clippy::unused_self, reason = "other platforms have more to do")]
-    pub(in crate::app) const fn float(&self, _is_recording: bool) {}
+    pub(in crate::app) fn float(&self, _is_recording: bool) {
+        let _ = self.x11.skip_animation(self.id);
+    }
 
     /// X11 has no way to keep a window out of a recording.
     #[expect(clippy::unused_self, reason = "other platforms can do it")]

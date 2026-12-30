@@ -59,6 +59,7 @@ fn told(fixture: &mut Fixture) -> (Option<Slip>, String) {
             Effect::ShowSlip => "show",
             Effect::CloseSlip => "close",
             Effect::ShowWindow => "window",
+            Effect::OfferWindow => "offer",
             _ => "other",
         })
         .collect::<Vec<_>>();
@@ -126,6 +127,26 @@ fn a_recording_without_a_window_is_told_on_the_desktop() {
 
     press(&mut fixture, TrayAction::Recording);
     assert!(!is_pictured(&fixture), "nobody looks at it");
+}
+
+/// Its display can be unplugged, or somebody closes it.
+#[test]
+fn a_recording_never_loses_the_only_way_to_end_it() {
+    let mut fixture = Fixture::with_config(|config| config.shortcuts.recording.clear());
+
+    handle(&mut fixture, DesktopEvent::Tray(TrayIcon::Unseen));
+    fixture.effects();
+    record_region(&mut fixture);
+    assert_told(&mut fixture, Some(Slip::Recording), "show");
+    fixture.desktop.dismiss_slip();
+    assert_told(&mut fixture, Some(Slip::Recording), "close show");
+
+    // The display that is left is recorded as a whole.
+    fixture.desktop.dismiss_slip();
+    fixture.effects();
+    fixture.desktop.slip_failed();
+    assert_told(&mut fixture, None, "close offer");
+    assert_eq!(fixture.desktop.state.window, WindowPresence::Shown);
 }
 
 #[test]
@@ -512,12 +533,13 @@ fn without_notifications_whatever_must_be_seen_opens_the_window() {
     assert_told(&mut fixture, None, "");
     begin_capture(&mut fixture);
     handle(&mut fixture, failed(FailureStage::Save, "The disk is full"));
-    assert_told(&mut fixture, None, "window");
+    // The user goes on with something else, and has not asked for it.
+    assert_told(&mut fixture, None, "offer");
 }
 
 #[test]
 fn a_hidden_start_tells_about_shortcuts_that_do_nothing() {
-    for (shows, effects) in [(true, "show"), (false, "window")] {
+    for (shows, effects) in [(true, "show"), (false, "offer")] {
         let mut fixture = waiting(|config| config.behavior.show_notifications = shows);
 
         fixture.desktop.started_hidden();
@@ -563,7 +585,7 @@ fn only_what_must_be_seen_opens_the_window_where_no_slip_can_be_shown() {
     handle(&mut fixture, failed(FailureStage::Upload, "No connection"));
     assert_told(&mut fixture, Some(Slip::Failure), "show");
     fixture.desktop.slip_failed();
-    assert_told(&mut fixture, None, "close window");
+    assert_told(&mut fixture, None, "close offer");
 }
 
 #[test]

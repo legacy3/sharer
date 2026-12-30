@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 
 use self::arrangement::Arrangement;
-use super::{Selection, Table, desk::Desk, hint};
+use super::{Decision, Selection, Table, desk::Desk, hint};
 use crate::{
     app::native::held_keys,
     ui::{
@@ -82,7 +82,7 @@ pub(crate) struct RegionOverlay {
     arrangement: Arrangement,
     hint: hint::Spot,
     foot: Pixels,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl RegionOverlay {
@@ -105,6 +105,14 @@ impl RegionOverlay {
 
                     overlay.desk.update(cx, |desk, _| desk.begin_keys(&held));
                 }
+            }),
+            // Some compositors close an overlay on their own, and nothing else would tell that.
+            cx.on_release(|overlay, cx| {
+                overlay.desk.update(cx, |desk, cx| {
+                    if !desk.is_decided() {
+                        desk.decide(Decision::Left, cx);
+                    }
+                });
             }),
         ];
 

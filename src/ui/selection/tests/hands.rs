@@ -1141,6 +1141,48 @@ fn a_new_display_interrupts_the_selection(cx: &mut TestAppContext) {
     assert_eq!(desk.outcome(), Outcome::Interrupted);
 }
 
+/// Some compositors close an overlay without asking, for example with Alt+F4.
+#[gpui_kit::test]
+fn an_overlay_that_goes_away_by_itself_ends_the_selection(cx: &mut TestAppContext) {
+    for (count, gone) in [(1, 0), (2, 0), (2, 1)] {
+        let mut desk = if count == 1 {
+            Desk::open(cx)
+        } else {
+            Desk::open_on_two(cx)
+        };
+
+        desk.on(gone, |window, _| window.remove_window());
+        desk.cx.run_until_parked();
+        assert_eq!(desk.outcome(), Outcome::Left, "{gone} of {count}");
+
+        // The others follow, and nobody decides twice.
+        for overlay in desk.overlays {
+            let _ = overlay.update(desk.cx, |_, window, _| window.remove_window());
+        }
+
+        desk.cx.run_until_parked();
+        assert!(desk.selection.decision.try_recv().is_err());
+    }
+}
+
+#[gpui_kit::test]
+fn overlays_that_close_after_the_choice_do_not_take_it_back(cx: &mut TestAppContext) {
+    let mut desk = Desk::open_on_two(cx);
+
+    desk.point_at(400, 300);
+    desk.press("enter");
+    assert_eq!(desk.outcome(), chosen(0, (320, 240), (640, 240)));
+
+    for overlay in desk.overlays {
+        overlay
+            .update(desk.cx, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+
+    desk.cx.run_until_parked();
+    assert!(desk.selection.decision.try_recv().is_err());
+}
+
 /// The color of a frame says where the capture goes, before a single word is read.
 #[gpui_kit::test]
 fn a_public_frame_has_the_color_of_the_public(cx: &mut TestAppContext) {

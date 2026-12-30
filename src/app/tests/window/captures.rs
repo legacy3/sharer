@@ -563,7 +563,7 @@ fn a_minimized_window_stays_minimized() {
         assert!(
             perform(&mut fixture)
                 .iter()
-                .all(|effect| !matches!(effect, Effect::ShowWindow))
+                .all(|effect| !matches!(effect, Effect::ShowWindow | Effect::OfferWindow))
         );
         assert_eq!(fixture.desktop.state.slip.as_deref(), Some(&slip));
         assert_eq!(fixture.desktop.state.window, WindowPresence::Minimized);
@@ -1020,7 +1020,7 @@ fn quitting_during_a_capture_keeps_the_picture() {
         .screen_captured(capture, Err(anyhow::anyhow!("no display was found")));
     assert!(matches!(
         perform(&mut fixture).as_slice(),
-        [Effect::ShowWindow]
+        [Effect::OfferWindow]
     ));
     assert_eq!(fixture.desktop.state.status.headline, "Capture failed");
 }
@@ -1232,7 +1232,10 @@ fn a_missing_tray_opens_a_hidden_application_and_says_why() {
             let effects = perform(&mut fixture);
             let state = &fixture.desktop.state;
 
-            assert_eq!(matches!(effects.as_slice(), [Effect::ShowWindow]), !is_open);
+            assert_eq!(
+                matches!(effects.as_slice(), [Effect::OfferWindow]),
+                !is_open
+            );
             assert_eq!(effects.is_empty(), is_open);
             assert!(!state.tray_available);
             assert_eq!(state.window, WindowPresence::Shown);
@@ -1270,7 +1273,7 @@ fn news_about_a_missing_tray_disturbs_no_picture() {
     fixture.desktop.region_cancelled(&region);
     assert!(matches!(
         perform(&mut fixture).as_slice(),
-        [Effect::ShowWindow]
+        [Effect::OfferWindow]
     ));
 }
 
@@ -1305,7 +1308,7 @@ fn a_missing_tray_opens_no_window_into_a_recording() {
     // The window tells what a slip would have told.
     assert!(matches!(
         perform(&mut fixture).as_slice(),
-        [Effect::ShowWindow]
+        [Effect::OfferWindow]
     ));
     assert!(fixture.desktop.state.slip.is_none());
 
@@ -1344,16 +1347,102 @@ fn a_missing_tray_opens_no_window_into_a_recording() {
         [Effect::CloseSlip]
     ));
 
-    // Without a shortcut nothing else can end the recording.
-    let mut fixture = Fixture::with_config(|config| config.shortcuts.recording.clear());
+    // Without a shortcut nothing but the slip can end the recording, so it stays.
+    // The news can also come before the region is chosen.
+    for is_selecting in [true, false] {
+        let mut fixture = Fixture::with_config(|config| config.shortcuts.recording.clear());
 
-    record_region(&mut fixture);
-    perform(&mut fixture);
-    handle(&mut fixture, DesktopEvent::Tray(TrayIcon::Unseen));
-    assert!(matches!(
-        perform(&mut fixture).as_slice(),
-        [Effect::ShowWindow]
-    ));
+        if is_selecting {
+            handle(
+                &mut fixture,
+                DesktopEvent::Asked(Request::Start(Task::Region)),
+            );
+            let mut region = requested_region(&mut fixture);
+
+            region.purpose = SelectionPurpose::Recording;
+            handle(&mut fixture, DesktopEvent::Tray(TrayIcon::Unseen));
+            choose_region(&mut fixture, &region);
+        } else {
+            record_region(&mut fixture);
+        }
+
+        assert!(matches!(
+            perform(&mut fixture).as_slice(),
+            [Effect::ShowSlip]
+        ));
+
+        if !is_selecting {
+            handle(&mut fixture, DesktopEvent::Tray(TrayIcon::Unseen));
+        }
+
+        assert!(perform(&mut fixture).is_empty());
+        assert!(fixture.desktop.is_slip_needed());
+        fixture.desktop.toggle_recording();
+        assert_eq!(fixture.desktop.state.work, Work::Encoding);
+        assert!(matches!(
+            perform(&mut fixture).as_slice(),
+            [Effect::CloseSlip]
+        ));
+
+        let entry = saved_capture(&fixture, "capture.webp");
+
+        handle(&mut fixture, capture_complete(false));
+        handle(&mut fixture, succeeded(entry));
+        assert!(matches!(
+            perform(&mut fixture).as_slice(),
+            [Effect::OfferWindow]
+        ));
+    }
+}
+
+/// A command has started the application for this recording, and it has never had a window.
+#[test]
+fn a_recording_without_a_slip_brings_a_window_that_was_never_open() {
+    for (has_slips, has_tray) in [(true, false), (false, false), (false, true)] {
+        let case = format!("slips {has_slips}, tray {has_tray}");
+        let mut fixture = Fixture::with_config(|config| {
+            config.behavior.show_notifications = has_slips;
+            config.shortcuts.recording.clear();
+        });
+
+        handle(
+            &mut fixture,
+            DesktopEvent::Tray(if has_tray {
+                TrayIcon::Ready
+            } else {
+                TrayIcon::Unseen
+            }),
+        );
+        // The news about the tray have come while the region was selected.
+        fixture.effects();
+        fixture.desktop.window_closed();
+        record_region(&mut fixture);
+
+        if has_slips {
+            assert!(matches!(fixture.effects().as_slice(), [Effect::ShowSlip]));
+            // The whole display is recorded, so it has no place.
+            fixture.desktop.slip_failed();
+        }
+
+        let effects = perform(&mut fixture);
+
+        assert_eq!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::OfferWindow)),
+            !has_tray,
+            "{case}: {effects:?}"
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RestoreWindow)),
+            "{case}: it does nothing for a closed window"
+        );
+        // It has a button that ends the recording, and does not come a second time.
+        handle(&mut fixture, capture_complete(false));
+        assert!(perform(&mut fixture).is_empty(), "{case}");
+    }
 }
 
 #[test]
@@ -1483,7 +1572,7 @@ fn another_start_waits_for_the_end_of_an_upload() {
     handle(&mut fixture, succeeded(entry));
     assert!(matches!(
         fixture.effects().as_slice(),
-        [Effect::CloseSlip, Effect::ShowWindow]
+        [Effect::CloseSlip, Effect::OfferWindow]
     ));
     fail_window(&mut fixture);
     assert!(matches!(fixture.effects().as_slice(), [Effect::Abort(_)]));

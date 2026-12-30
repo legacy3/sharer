@@ -262,7 +262,7 @@ impl Desktop {
 
             // Whoever wanted to quit sees in the window why `ShareR` is still there.
             Some(Quitting::WhenDone) if self.state.window != WindowPresence::Shown => {
-                self.request(Effect::ShowWindow);
+                self.request(Effect::OfferWindow);
             }
 
             Some(Quitting::WhenDone) => {}
@@ -270,7 +270,7 @@ impl Desktop {
             // Now nothing would be lost any more if it does not open.
             None if self.held.is_empty() && self.pending.saved_unseen.is_some() => {
                 self.pending.saved_unseen = None;
-                self.request(Effect::ShowWindow);
+                self.request(Effect::OfferWindow);
             }
 
             None => {

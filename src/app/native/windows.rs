@@ -410,7 +410,7 @@ impl NativeWindow {
     /// Bring the window to the front before gpui does it.
     ///
     /// Windows goes to the virtual desktop of the window by itself.
-    pub(in crate::app) fn come_here(&self) {
+    pub(in crate::app) fn come_here(&self, _is_asked: bool) {
         take_the_keyboard(self.0);
     }
 

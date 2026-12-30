@@ -79,7 +79,8 @@ impl Native {
             scale: 1.,
             is_left_out: false,
         };
-        let opening = bars(scene.region, room).into_iter().map(|bar| {
+        let pixels = screens.get(screen)?.selector_dimensions();
+        let opening = bars(clearing(scene, pixels), room).into_iter().map(|bar| {
             cx.update(|cx| {
                 cx.open_window(bar_options(bar, scene.display), |window, cx| {
                     window.set_input_region(Some(&[]));
@@ -129,6 +130,20 @@ pub(super) fn another(
         .iter()
         .filter_map(|screen| Some(display_of(screen, displays)?.id()))
         .find(|display| *display != recorded)
+}
+
+/// What the line leaves free on a display of so many pixels.
+///
+/// A unit can stand for a part of a pixel, and the compositor rounds the edge of a bar then.
+/// So that edge can lie inside the region, and the recording would show it.
+fn clearing(scene: Scene, (width, height): (u32, u32)) -> PhysicalBounds {
+    let (across, down) = scene.extent;
+
+    if width.is_multiple_of(across) && height.is_multiple_of(down) {
+        scene.region
+    } else {
+        scene.region.dilate(1)
+    }
 }
 
 impl RecordingFrame {
@@ -286,5 +301,86 @@ fn bar_options(bar: PhysicalBounds, display: DisplayId) -> WindowOptions {
         }),
         focus: false,
         ..overlay_options()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn area(x: i32, y: i32, width: u32, height: u32) -> PhysicalBounds {
+        PhysicalBounds {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn line_around(
+        region: PhysicalBounds,
+        extent: (u32, u32),
+        pixels: (u32, u32),
+    ) -> Vec<PhysicalBounds> {
+        let scene = Scene {
+            display: DisplayId::new(1),
+            extent,
+            region,
+        };
+        let room = Room {
+            display: area(0, 0, extent.0, extent.1),
+            scale: 1.,
+            is_left_out: false,
+        };
+
+        bars(clearing(scene, pixels), room)
+    }
+
+    #[test]
+    fn the_line_keeps_away_from_a_region_whose_edges_are_no_whole_pixels() {
+        let region = area(100, 100, 400, 300);
+        let touching = [
+            area(97, 97, 406, 3),
+            area(97, 400, 406, 3),
+            area(97, 100, 3, 300),
+            area(500, 100, 3, 300),
+        ];
+        let apart = [
+            area(96, 96, 408, 3),
+            area(96, 401, 408, 3),
+            area(96, 99, 3, 302),
+            area(501, 99, 3, 302),
+        ];
+
+        for (extent, pixels, expected) in [
+            ((1280, 800), (1280, 800), touching),
+            ((640, 512), (1280, 1024), touching),
+            // 1.1, 1.25, 1.5, and 1.75
+            ((1164, 727), (1280, 800), apart),
+            ((1024, 640), (1280, 800), apart),
+            ((1280, 720), (1920, 1080), apart),
+            ((1097, 617), (1920, 1080), apart),
+            // The other axis may come out even.
+            ((640, 640), (1280, 800), apart),
+            ((1024, 800), (1280, 800), apart),
+        ] {
+            assert_eq!(
+                line_around(region, extent, pixels),
+                expected,
+                "{pixels:?} pixels in {extent:?} units"
+            );
+        }
+    }
+
+    #[test]
+    fn the_line_ends_where_the_display_does() {
+        let (extent, pixels) = ((1024, 640), (1280, 800));
+
+        assert_eq!(line_around(area(0, 0, 1024, 640), extent, pixels), []);
+        // Two units are left on the left side, and one of them stays free.
+        assert_eq!(
+            line_around(area(2, 0, 1021, 640), extent, pixels),
+            [area(0, 0, 1, 640)]
+        );
     }
 }
