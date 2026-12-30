@@ -25,8 +25,13 @@ pub(crate) const CAPTURE_OUTPUT_REQUIRED: &str = by_system(
     "Save captures on this Mac, upload them, or both.",
     "Save captures on this PC, upload them, or both.",
 );
-const ACCESS_REQUIRED: &str = "Allow ShareR under Privacy & Security, Screen Recording. \
-     Then quit ShareR and start it again.";
+/// macOS can take an update for another program. The switch is still on then, but does nothing.
+/// Without an entry in the list, macOS asks again only for a capture.
+///
+/// The slip has room for three lines of this.
+pub(crate) const ACCESS_REQUIRED: &str = "Allow ShareR under Privacy & Security, Screen \
+     Recording. Then quit ShareR and start it again. If it is already allowed there, quit it, \
+     remove it from the list, start it, and capture again.";
 pub(super) const WORKER_STOPPED: &str = "The background worker has stopped. Restart ShareR.";
 /// The button has named another host than the one that would get the file now.
 pub(super) const HOST_CHANGED: &str = "The upload host has changed. Start the upload again.";

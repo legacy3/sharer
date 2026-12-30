@@ -1611,6 +1611,7 @@ fn a_shortcut_without_permission_brings_up_the_explanation() {
         &mut fixture,
         FailureStage::Access.status(),
         "Allow ShareR under Privacy & Security, Screen Recording. Then quit ShareR and start it \
-         again.",
+         again. If it is already allowed there, quit it, remove it from the list, start it, and \
+         capture again.",
     );
 }

@@ -17,6 +17,7 @@ use core_graphics::{
 };
 use image::RgbaImage;
 use num_traits::ToPrimitive as _;
+use objc2_core_graphics::kCGColorSpaceSRGB;
 use screencapturekit::{
     cm::SCFrameStatus,
     prelude::*,
@@ -157,14 +158,7 @@ impl RegionCapturer {
             f64::from(region.width()),
             f64::from(region.height()),
         );
-        let configuration = SCStreamConfiguration::new()
-            .with_width(width)
-            .with_height(height)
-            .with_source_rect(source_rect)
-            .with_pixel_format(PixelFormat::BGRA)
-            .with_capture_resolution_type(SCCaptureResolutionType::Best)
-            .with_shows_cursor(shows_pointer)
-            .with_queue_depth(2);
+        let configuration = recording_configuration(source_rect, (width, height), shows_pointer);
         let mailbox = Arc::new(FrameMailbox::default());
         let error_mailbox = Arc::clone(&mailbox);
         let delegate = ErrorHandler::new(move |error| error_mailbox.set_error(error.to_string()));
@@ -234,6 +228,33 @@ impl Drop for RegionCapturer {
     fn drop(&mut self) {
         let _ = self.stream.stop_capture();
     }
+}
+
+/// What a recording asks the system for.
+///
+/// The length of the queue is left to the system, which wants room for at least three frames.
+/// The mailbox always holds on to one of them.
+/// The frames would come in the colors of the display, but a recording is saved as sRGB.
+fn recording_configuration(
+    source_rect: CGRect,
+    (width, height): (u32, u32),
+    shows_pointer: bool,
+) -> SCStreamConfiguration {
+    SCStreamConfiguration::new()
+        .with_width(width)
+        .with_height(height)
+        .with_source_rect(source_rect)
+        .with_pixel_format(PixelFormat::BGRA)
+        .with_color_space_name(&srgb())
+        .with_capture_resolution_type(SCCaptureResolutionType::Best)
+        .with_shows_cursor(shows_pointer)
+}
+
+/// The name of sRGB in Core Graphics.
+#[expect(unsafe_code, reason = "Core Graphics has it only as a C constant")]
+fn srgb() -> String {
+    // SAFETY: the constant is there as soon as Core Graphics is loaded, and never changes.
+    unsafe { kCGColorSpaceSRGB }.to_string()
 }
 
 /// Where the pointer is, in points of the desktop.
@@ -528,9 +549,10 @@ mod tests {
     use screencapturekit::{
         cm::{CMSampleBuffer, CMSampleBufferExt, CMTime},
         cv::CVPixelBuffer,
+        prelude::{CGRect, SCStreamConfiguration},
     };
 
-    use super::{FrameMailbox, scaled_dimension};
+    use super::{FrameMailbox, recording_configuration, scaled_dimension, srgb};
 
     fn frame(width: usize) -> CMSampleBuffer {
         let buffer = CVPixelBuffer::create(width, 1, u32::from_be_bytes(*b"BGRA")).unwrap();
@@ -572,6 +594,23 @@ mod tests {
                     .contains("permission revoked")
             );
         }
+    }
+
+    #[test]
+    fn recording_leaves_the_length_of_the_queue_to_the_system() {
+        let configuration = recording_configuration(CGRect::new(0., 0., 8., 8.), (8, 8), true);
+
+        assert_eq!(
+            configuration.queue_depth(),
+            SCStreamConfiguration::new().queue_depth()
+        );
+    }
+
+    #[test]
+    fn recording_asks_for_the_colors_in_which_it_is_saved() {
+        let configuration = recording_configuration(CGRect::new(0., 0., 8., 8.), (8, 8), true);
+
+        assert_eq!(configuration.color_space_name(), Some(srgb()));
     }
 
     #[test]

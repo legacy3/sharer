@@ -18,6 +18,7 @@ use sharer::{
 use super::harness::{LINK, TestApp, plain_shortcuts, recording, uploading, words};
 use crate::{
     app::{
+        capture::ACCESS_REQUIRED,
         desktop::DesktopEvent,
         job::{FailureStage, JobResult, JobSource, ProcessedUpload},
         picture_file::{HDR_JPEG, Picture},
@@ -553,10 +554,12 @@ fn a_deletion_link_without_a_record_comes_first(cx: &mut TestAppContext) {
 fn without_access_to_the_screen_the_page_leads_to_the_system(cx: &mut TestAppContext) {
     let mut app = TestApp::open(cx);
 
-    app.fail(FailureStage::Access, ASLEEP);
+    app.resize((640., 460.));
+    app.fail(FailureStage::Access, ACCESS_REQUIRED);
 
-    assert!(app.shows("ended-attempt"));
+    assert!(app.tells_screen_reader(ACCESS_REQUIRED));
     assert!(app.says("Open System Settings"));
+    assert!(app.find("ended-attempt-action").bounds().bottom() < px(460.));
 }
 
 #[gpui_kit::test]
