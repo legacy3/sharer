@@ -1,12 +1,12 @@
 {
-    "version": "0.2.0",
+    "version": "0.2.1",
     "description": "A lightweight cross-platform capture, clipboard, and file uploader",
     "homepage": "https://github.com/legacy3/sharer",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/legacy3/sharer/releases/download/v0.2.0/sharer-windows-x86_64.zip",
-            "hash": "6a40f7889c4fd170b73fad29a0ac7de8c3af9d351cd39bffc6761a3f9abfa609",
+            "url": "https://github.com/legacy3/sharer/releases/download/v0.2.1/sharer-windows-x86_64.zip",
+            "hash": "09e8fc417595bcf4fdce2ad7cf59e849580991ecf5fb310fc5f2ebbd0aa54af1",
             "extract_dir": "sharer-windows-x86_64"
         }
     },
